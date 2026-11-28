@@ -242,7 +242,7 @@ pub(super) fn leak_pass(
     let _ = fs::remove_file(&dump);
     let _ = fs::remove_dir_all(pe.capture_dir());
     let command = format!("GOTOOLCHAIN={toolchain} {}", manifest.run.argv.join(" "));
-    let spec = pe.exec_spec(
+    let mut spec = pe.exec_spec(
         timeout,
         &command,
         &[
@@ -250,6 +250,9 @@ pub(super) fn leak_pass(
             ("DLA_GO_LEAK_ONLY", "1".to_owned()),
         ],
     );
+    // A pass stopped at the finish line would read as "ended without an exit code": it
+    // runs to its timeout instead, which is reported as one.
+    spec.finish = None;
     let res = exec(ctx, &spec)?;
     run.processes += 1;
     let log_rel = paths.rel(ctx, &spec.log);

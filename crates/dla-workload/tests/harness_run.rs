@@ -3586,7 +3586,7 @@ fn a_first_run_that_exited_nonzero_or_a_longer_run_that_failed_is_not_cached_as_
     let out = run_points(&fx.ctx, &m, &opts).unwrap();
     assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
     // The first process is clean and the longer one fails: the first profile is kept, and the
-    // longer run is tried again at the next run.
+    // failed attempt is remembered, so it is not tried again.
     cover_wrapper(
         &wrapper,
         &counter,
@@ -3595,15 +3595,71 @@ fn a_first_run_that_exited_nonzero_or_a_longer_run_that_failed_is_not_cached_as_
     let out = run_points(&fx.ctx, &m, &opts).unwrap();
     assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
     assert_eq!(sidecar(&fx)["longer_asked"], 0, "{:?}", out.limitations);
+    assert_eq!(sidecar(&fx)["failed"].as_array().unwrap().len(), 1);
+    // The long call would fail again: it is not made.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "that run failed in an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    // Not even when it would work now.
     cover_wrapper(&wrapper, &counter, "");
     let out = run_points(&fx.ctx, &m, &opts).unwrap();
-    assert_eq!(processes(&counter), 7, "{:?}", out.limitations);
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
     assert!(
         has_note(&out, "was reused from an earlier run of this driver"),
         "{:?}",
         out.limitations
     );
-    assert!(sidecar(&fx)["longer_asked"].as_u64().unwrap() > 0);
+    assert_eq!(sidecar(&fx)["longer_asked"], 0);
+    // The flag takes both again.
+    let flag = RunOptions {
+        no_cover_cache: true,
+        ..RunOptions::default()
+    };
+    run_points(&fx.ctx, &m, &flag).unwrap();
+    assert_eq!(processes(&counter), 8);
+}
+
+#[test]
+fn a_driver_stopped_at_the_finish_line_is_not_credited_with_an_earlier_drivers_coverage() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, mut m, wrapper, counter) = cover_cache_fixture();
+    cover_wrapper(&wrapper, &counter, "");
+    let profile = fx.hdir.join("cov/p1-fresh-cover.out");
+    let opts = RunOptions::default();
+    m.run.env.push((s("DLA_EXIT_GRACE_SECS"), s("1")));
+    write_manifest(&fx, &m);
+    run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(profile.is_file());
+    assert!(fx.hdir.join("cov/p1-fresh-cover.key.json").exists());
+    // The same driver stopped at the finish line: its cached profile is a clean one, kept.
+    let hang = "#!/bin/sh\nfor i in 1 2 3 4; do printf '{\"dla_harness\":1,\"runtime\":\"go\",\"phase\":\"checkpoint\",\"pid\":%s,\"x\":%s,\"t_ms\":%s}\\n' $$ $((i*10)) $((i*5)) >> \"$DLA_HARNESS_OUT\"; done\nsleep 300\n";
+    fs::write(&wrapper, hang).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(
+        has_note(&out, "the coverage process was not run"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(profile.is_file(), "{:?}", out.limitations);
+    // An edited driver is another driver: the earlier profile is not its coverage.
+    let src = fx.hdir.join("driver/zz_dla_driver_test.go");
+    let mut text = fs::read_to_string(&src).unwrap();
+    text.push_str("\n// edited\n");
+    fs::write(&src, text).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(
+        has_note(&out, "the coverage process was not run"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(!profile.exists(), "{:?}", out.limitations);
+    assert!(!fx.hdir.join("cov/p1-fresh-cover.key.json").exists());
 }
 
 #[test]
@@ -3715,6 +3771,24 @@ fn the_run_record_names_the_drivers_that_hung_at_exit() {
     let raw = fs::read_to_string(fx.hdir.join("run-S1.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["hung_at_exit"], serde_json::json!(["p1-native"]), "{v}");
+    // A driver stopped at the finish line is not a failed process: the runtime still counts
+    // as run.
+    let ev = fx.ctx.ledger().unwrap().evidence().last().unwrap().clone();
+    assert_eq!(ev.result["failed_processes"], 0, "{}", ev.result);
+}
+
+#[test]
+fn a_stale_node_report_is_removed_before_the_run() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Node, &hang_script(4, ""), 40);
+    let stale = fx.hdir.join("logs/p1-native.node-report.json");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, "STALE-REPORT").unwrap();
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let _ = out;
+    assert!(!stale.exists(), "the old report was left in place");
 }
 
 #[test]

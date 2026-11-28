@@ -209,9 +209,12 @@ pub struct RunArgs {
     #[arg(long, value_name = "TOOL", value_parser = str::parse::<NativeTool>, conflicts_with = "capture")]
     tool: Option<NativeTool>,
     /// Go and Rust drivers: take the coverage processes again instead of reusing the cached
-    /// profile of the same driver, step and key mode. The cache sees an edit of the driver and
-    /// of the source, module and lock files of the scratch copy (`vendor/` too); it does not
-    /// see a toolchain change, generated sources or the environment: use this flag after one.
+    /// profile of the same driver, step and key mode. The cache sees an edit of the driver, of
+    /// the toolchain version line, and of the Go, Rust, C, C++ and assembly sources and the
+    /// module, lock and toolchain files of the scratch copy (`vendor/` too, 32 levels deep,
+    /// a `target` directory only where it holds Cargo output). It does not see other files
+    /// (embedded data, generated sources), a different build flag in the environment, or
+    /// a toolchain edit that keeps its version line: use this flag after one.
     #[arg(long)]
     no_cover_cache: bool,
 }

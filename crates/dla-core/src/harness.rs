@@ -219,6 +219,58 @@ pub struct CommandSpec {
 /// (`dlaTrack`). The trend reads it, the run warns on it, and the Go templates must carry it.
 pub const GO_UNTRACKED_MARK: &str = "no tracked object of type ";
 
+/// The text a `not_wired` detail carries when the probe had a tracked object but could not read a
+/// size from the field (a map type with no length).
+pub const WIRING_NO_SIZE_MARK: &str = "could not read the field";
+
+/// The text a `not_wired` detail carries when no `probe <path>:` limitation said why it read nothing.
+pub const WIRING_UNRECORDED_MARK: &str = "read nothing and no reason was recorded";
+
+/// Why a probe read nothing under the one verdict `not_wired`. Read it from the detail with
+/// [`WiringCause::of_detail`]; every text that explains the verdict takes its words from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WiringCause {
+    /// No object of the probe's type was tracked (`dlaTrack` was never called for it).
+    Untracked,
+    /// The object was tracked but the field has no size the probe can read.
+    NoSize,
+    /// The probe read nothing and no reason was recorded.
+    Unrecorded,
+}
+
+impl WiringCause {
+    /// The cause a `not_wired` detail says. An empty or unknown detail is [`Self::Unrecorded`].
+    pub fn of_detail(detail: &str) -> Self {
+        if detail.contains(WIRING_NO_SIZE_MARK) {
+            Self::NoSize
+        } else if detail.contains(GO_UNTRACKED_MARK) {
+            Self::Untracked
+        } else {
+            Self::Unrecorded
+        }
+    }
+
+    /// What was not measured, and why, in one phrase.
+    pub fn not_measured(self) -> &'static str {
+        match self {
+            Self::Untracked => "not measured: the probe was never wired",
+            Self::NoSize => "not measured: the probe cannot read a size of that field kind",
+            Self::Unrecorded => "not measured: the probe read nothing and no reason was recorded",
+        }
+    }
+
+    /// What to do about it. Only the untracked cause is a `dlaTrack` fix.
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::Untracked => "call dlaTrack(<your T>) in setup of the driver",
+            Self::NoSize => {
+                "the target needs another reading (a site or a count column), not another driver"
+            }
+            Self::Unrecorded => "read the limitations of the run for why the probe read nothing",
+        }
+    }
+}
+
 /// What a probe reads.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]

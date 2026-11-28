@@ -277,6 +277,13 @@ pub struct Miss {
     pub writers: Vec<crate::trend::WriterCount>,
 }
 
+impl Miss {
+    /// Why the probe read nothing, for a `not_wired` reading.
+    pub fn wiring_cause(&self) -> crate::harness::WiringCause {
+        crate::harness::WiringCause::of_detail(&self.detail)
+    }
+}
+
 /// The one sentence that says why a target stays pending after drivers missed its adding lines
 /// with the same set-up. `guard` is the first guard line already computed for the target, as
 /// `line N: <text>`.
@@ -1536,16 +1543,26 @@ pub const NO_COVERAGE: &str = "the run has no coverage data, so whether its code
 pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
     let _ = run_id;
     let focus = if q.focus && q.missed.is_empty() && !q.second.is_empty() {
-        " The next batch is a second look: one flat run of one driver settled these candidates, and budget is left, so they get a harness of their own (3 targets at most) with a different driver (other call orders, objects derived from derived objects, failing and cancelling paths, overlapping lifetimes) and a VARIES.txt line per target; `dla harness run` refuses hooks equal to an earlier harness's."
+        " The next batch is a second look: one flat run of one driver settled these candidates, and budget is left, so they get a harness of their own (3 targets at most) with a different driver (other call orders, objects derived from derived objects, failing and cancelling paths, overlapping lifetimes) and a VARIES.txt line per target; `dla harness run` refuses hooks equal to an earlier harness's.".to_owned()
     } else if q.focus
         && !q.missed.is_empty()
         && q.missed.values().all(|m| m.verdict == Verdict::NotWired)
     {
-        " The next batch is a focus batch: the best-ranked pending candidate was not measured, its probe was never wired: call dlaTrack(<your T>) in setup of the driver and run again (at most 3 targets, no siblings)."
+        // The cause of the best-ranked one (the first) leads; the text names that cause only.
+        let cause = q
+            .missed
+            .values()
+            .next()
+            .map_or(crate::harness::WiringCause::Unrecorded, Miss::wiring_cause);
+        format!(
+            " The next batch is a focus batch: the best-ranked pending candidate was {}; {} (at most 3 targets, no siblings).",
+            cause.not_measured(),
+            cause.advice()
+        )
     } else if q.focus {
-        " The next batch is a focus batch: the best-ranked pending candidate was missed by an earlier harness, so it gets a harness of its own (at most 3 targets, no siblings); a target no driver can reach is given up only with a reason: dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\"."
+        " The next batch is a focus batch: the best-ranked pending candidate was missed by an earlier harness, so it gets a harness of its own (at most 3 targets, no siblings); a target no driver can reach is given up only with a reason: dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\".".to_owned()
     } else {
-        ""
+        String::new()
     };
     let unknown = if q.no_coverage.is_empty() {
         String::new()
@@ -1837,12 +1854,16 @@ impl ReportFacts {
             (_, Some(_)) => "; missed once, no focus harness".to_owned(),
             _ => match self.index.wiring_miss(id) {
                 Some(m) if self.index.standing(id) == Standing::Settled(Why::NotWired) => format!(
-                    "; not measured: the probe was never wired (read not_wired by two drivers, {} the last): call dlaTrack(<T>) in setup of the driver",
-                    m.harness
+                    "; {} (read not_wired by two drivers, {} the last): {}",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
                 ),
                 Some(m) => format!(
-                    "; not measured: the probe was never wired in {}: call dlaTrack(<T>) in setup and run it again",
-                    m.harness
+                    "; {} in {}: {}",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
                 ),
                 None => String::new(),
             },
@@ -1867,7 +1888,7 @@ mod tests {
         let miss = |verdict| Miss {
             harness: "H1".into(),
             verdict,
-            detail: String::new(),
+            detail: format!("was never wired: {}T", crate::harness::GO_UNTRACKED_MARK),
             writers: Vec::new(),
         };
         let mut q = RuntimeQueue {
@@ -1878,9 +1899,39 @@ mod tests {
         q.missed.insert(FindingId::new(1), miss(Verdict::NotWired));
         let text = steps(&q, "r");
         assert!(
-            text.contains("its probe was never wired") && !text.contains("missed by an earlier"),
+            text.contains("the probe was never wired")
+                && text.contains("dlaTrack")
+                && !text.contains("missed by an earlier"),
             "{text}"
         );
+        // A field with no size, or no recorded reason, is not a dlaTrack fix.
+        for detail in [
+            "probe P1 (p.T.f) could not read the field (type M has no length)",
+            "probe P1 (p.T.f) read nothing and no reason was recorded",
+        ] {
+            q.missed.insert(
+                FindingId::new(1),
+                Miss {
+                    detail: detail.into(),
+                    ..miss(Verdict::NotWired)
+                },
+            );
+            let text = steps(&q, "r");
+            assert!(
+                text.contains("not measured") && !text.contains("dlaTrack"),
+                "{text}"
+            );
+            assert!(!text.contains("never wired"), "{text}");
+            let item = crate::view::queue_item(&q);
+            assert!(
+                item.description.contains("Not measured, the probe")
+                    && !item.description.contains("dlaTrack")
+                    && !item.description.contains("never wired"),
+                "{}",
+                item.description
+            );
+        }
+        q.missed.insert(FindingId::new(1), miss(Verdict::NotWired));
         // A real miss among them keeps the usual words.
         q.missed
             .insert(FindingId::new(2), miss(Verdict::NotExecuted));
@@ -1972,6 +2023,11 @@ mod tests {
         }
 
         fn trend(&self, t: &str, series: &str, verdicts: &[(u32, Verdict)]) {
+            self.trend_detail(t, series, verdicts, crate::harness::GO_UNTRACKED_MARK);
+        }
+
+        /// `trend`, with `detail` as the detail of every `not_wired` target.
+        fn trend_detail(&self, t: &str, series: &str, verdicts: &[(u32, Verdict)], detail: &str) {
             let r = TrendReport {
                 schema_version: 1,
                 id: t.into(),
@@ -1984,7 +2040,11 @@ mod tests {
                         finding: FindingId::new(*n),
                         verdict: *v,
                         column: None,
-                        detail: String::new(),
+                        detail: if *v == Verdict::NotWired {
+                            detail.to_owned()
+                        } else {
+                            String::new()
+                        },
                         declared: true,
                         writers: Vec::new(),
                     })
@@ -2765,6 +2825,38 @@ mod tests {
             Index::of(&run.reload()).standing(&f1),
             Standing::Settled(Why::Moved)
         );
+    }
+
+    #[test]
+    fn the_targeted_text_of_a_field_with_no_size_gives_no_dlatrack_advice() {
+        let (run, _) = Run::new(1);
+        let driver = hook_driver("a = 1", "u(1)");
+        run.harness(&manifest("H1", &[1], true));
+        let d = run.dir.path().join("harness").join("H1").join("driver");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("dla_harness.py"), &driver).unwrap();
+        run.series("S1", "H1");
+        let digest = crate::harness::driver_digest(run.dir.path(), "H1").unwrap();
+        std::fs::write(
+            run.dir.path().join("harness/H1/run-S1.json"),
+            json!({"series": ["S1"], "driver_digest": digest,
+                   "setup_digest": crate::harness::setup_digest(run.dir.path(), "H1")})
+            .to_string(),
+        )
+        .unwrap();
+        run.trend_detail(
+            "T1",
+            "S1",
+            &[(1, NW)],
+            "probe P1 (p.T.f) could not read the field (type M has no length)",
+        );
+        let facts = ReportFacts::of(&run.reload()).unwrap();
+        let t = facts.targeted(&FindingId::new(1)).unwrap();
+        assert!(
+            t.contains("cannot read a size") && t.contains("a site or a count column"),
+            "{t}"
+        );
+        assert!(!t.contains("dlaTrack") && !t.contains("never wired"), "{t}");
     }
 
     #[test]

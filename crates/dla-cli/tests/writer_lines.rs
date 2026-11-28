@@ -535,6 +535,52 @@ fn a_rust_cache_without_the_current_writer_line_is_taken_again() {
 }
 
 #[test]
+fn a_rust_longer_coverage_run_that_failed_is_not_taken_and_not_tried_again() {
+    if !rust_ready() {
+        return;
+    }
+    let r = Proj::new(rust_threshold_project, "rust");
+    let gen_out = r.dla(&["harness", "gen", "--lang", "rust", "--driver", "--next"]);
+    let edit = r.p.join(gen_out.json["summary"]["edit"].as_str().unwrap());
+    // A coverage process (it has a profile file name in its environment) that is asked for more
+    // than a thousand units exits 1 after the profile of the units it did is written.
+    let unit = "static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n    if std::env::var_os(\"LLVM_PROFILE_FILE\").is_some() && DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 1000 {\n        std::process::exit(1);\n    }\n    ringed::submit(key as u32);";
+    fs::write(
+        &edit,
+        rust_fill(NO_SETUP, unit)(fs::read_to_string(&edit).unwrap()),
+    )
+    .unwrap();
+    let hdir = r.run_dir.join("harness/H1");
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(hdir.join("harness.json")).unwrap()).unwrap();
+    let step = manifest["step"].as_u64().unwrap();
+    let said = |series: &str| fs::read_to_string(hdir.join(format!("run-{series}.json"))).unwrap();
+    let first = r.run_series("H1");
+    let text = said(&first);
+    assert!(text.contains("could not be taken again at"), "{text}");
+    assert!(!text.contains("was taken again at"), "{text}");
+    // The counts of the first process stay.
+    let rec = r.executed("H1", &first);
+    assert_eq!(rec["fresh_units"], step, "{rec}");
+    let side: Value = serde_json::from_str(
+        &fs::read_to_string(hdir.join("cov/p1-fresh-cover.key.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(side["failed"].as_array().unwrap().len(), 1, "{side}");
+    assert_eq!(side["longer_asked"], 0, "{side}");
+    // The next run reuses the first counts and does not try the longer run again.
+    let build_log = hdir.join("logs/p1-fresh-cover-long.log");
+    let tried = mtime(&build_log);
+    let second = r.run_series("H1");
+    let text = said(&second);
+    assert!(
+        text.contains("that run failed in an earlier run of this driver"),
+        "{text}"
+    );
+    assert_eq!(mtime(&build_log), tried);
+}
+
+#[test]
 fn a_rust_writer_that_ran_in_one_step_is_not_counted_again() {
     if !rust_ready() {
         return;

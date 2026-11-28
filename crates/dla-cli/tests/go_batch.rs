@@ -386,7 +386,7 @@ fn a_focus_batch_stays_inside_one_package() {
         {
             let first = trend["next"][0].as_str().unwrap();
             assert!(
-                first.starts_with("not measured, probe never wired: ")
+                first.starts_with("not measured: the probe was never wired for ")
                     && first.contains("dlaTrack"),
                 "{trend}"
             );

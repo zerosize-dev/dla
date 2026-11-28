@@ -12,9 +12,12 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Mutex,
 };
 
 use dla_core::harness::HarnessManifest;
+use dla_core::runtime::Runtime;
 use dla_core::series::KeyMode;
 use dla_core::toolctx::ToolCtx;
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,9 @@ pub(super) struct CoverKey {
     pub build: String,
     /// A stamp of the source files of the scratch copy.
     pub work: String,
+    /// The version line of the toolchain (`go version`, `rustc -V`).
+    #[serde(default)]
+    pub toolchain: String,
 }
 
 /// One longer run that finished (the audit trail of the sidecar).
@@ -67,6 +73,10 @@ pub(super) struct Cached {
     pub longer_asked: u64,
     /// The longer runs that finished.
     pub longer: Vec<LongerRun>,
+    /// The longer runs that failed (`did` is 0). One is not tried again for the same units and
+    /// targets while the key holds.
+    #[serde(default)]
+    pub failed: Vec<LongerRun>,
     /// The note the last longer run left in its run record.
     pub note: Option<String>,
 }
@@ -81,6 +91,7 @@ impl Cached {
             units: step,
             longer_asked: 0,
             longer: Vec::new(),
+            failed: Vec::new(),
             note: None,
         }
     }
@@ -101,6 +112,25 @@ impl Cached {
 }
 
 impl Cached {
+    /// Records a longer run that failed, so that it is not tried again for the same units and
+    /// targets.
+    pub fn record_failed(&mut self, asked: u64, targets: &[String]) {
+        if !self.has_failed(asked, targets) {
+            self.failed.push(LongerRun {
+                asked,
+                did: 0,
+                targets: targets.to_vec(),
+            });
+        }
+    }
+
+    /// Whether a longer run for `asked` units and these targets failed before.
+    pub fn has_failed(&self, asked: u64, targets: &[String]) -> bool {
+        self.failed
+            .iter()
+            .any(|f| f.asked == asked && f.targets == targets)
+    }
+
     /// The units the last longer run was asked for (not capped by what it did).
     pub fn last_asked(&self) -> u64 {
         self.longer.last().map_or(self.longer_asked, |l| l.asked)
@@ -117,20 +147,28 @@ pub(super) enum LongerPlan {
     /// A target needs one, but one was taken at `did` units (asked `asked`) and the line still
     /// counted 0: it is not taken again.
     Settled { did: u64, asked: u64 },
+    /// A target needs one, but one for these units and targets failed in an earlier run: it is
+    /// not tried again.
+    Failed,
 }
 
 /// The plan for a longer run. `missed` is what [`super::run`]'s `longer_cover` found in the
-/// counts at hand; `asked_units` the units this run asks; the other two come from the sidecar.
+/// counts at hand; `asked_units` the units this run asks; the others come from the sidecar.
 pub(super) fn longer_plan(
     missed: &Option<Vec<String>>,
     asked_units: u64,
     cached_longer_asked: u64,
     cached_units: u64,
+    failed_before: bool,
 ) -> LongerPlan {
     if missed.is_none() {
         LongerPlan::None
     } else if asked_units > cached_longer_asked {
-        LongerPlan::Run
+        if failed_before {
+            LongerPlan::Failed
+        } else {
+            LongerPlan::Run
+        }
     } else {
         LongerPlan::Settled {
             did: cached_units,
@@ -156,6 +194,8 @@ pub(super) fn cover_key(
     mode: KeyMode,
 ) -> Option<CoverKey> {
     let digest = dla_core::harness::driver_digest(&ctx.run_dir, &manifest.id)?;
+    // No version line, no reuse: a changed toolchain could not be seen.
+    let toolchain = toolchain_version(manifest.runtime, work)?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv(
         &mut h,
@@ -178,14 +218,55 @@ pub(super) fn cover_key(
         mode: mode.as_str().to_owned(),
         build: format!("{h:016x}"),
         work: work_stamp(work),
+        toolchain,
     })
 }
 
-/// Directories the stamp does not walk: version control, build output and dependency caches.
-/// `vendor/` is walked: a Go module may vendor what the coverage covers.
-const SKIPPED_DIRS: [&str; 4] = [".git", "target", "node_modules", "cov-build"];
+/// The version line of the toolchain that builds the driver, asked once per run for a scratch
+/// copy. `None` when it cannot be read.
+fn toolchain_version(runtime: Runtime, work: &Path) -> Option<String> {
+    static SEEN: Mutex<Vec<(String, PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+    let name = runtime.as_str().to_owned();
+    let mut seen = SEEN.lock().ok()?;
+    if let Some((_, _, v)) = seen.iter().find(|(n, w, _)| *n == name && w == work) {
+        return v.clone();
+    }
+    let (tool, arg) = match runtime {
+        Runtime::Go => ("go", "version"),
+        Runtime::Rust => ("rustc", "-V"),
+        _ => return None,
+    };
+    let v = Command::new(tool)
+        .arg(arg)
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    seen.push((name, work.to_path_buf(), v.clone()));
+    v
+}
+
+/// Directories the stamp does not walk: version control and dependency caches. `vendor/` is
+/// walked: a Go module may vendor what the coverage covers. A `target` directory is skipped
+/// only next to a `Cargo.toml` (it holds build output there).
+const SKIPPED_DIRS: [&str; 3] = [".git", "node_modules", "cov-build"];
 /// Extensions of the files the stamp reads.
-const STAMPED: [&str; 7] = ["go", "rs", "mod", "sum", "toml", "lock", "work"];
+const STAMPED: [&str; 13] = [
+    "go", "rs", "mod", "sum", "toml", "lock", "work", "c", "h", "cc", "cpp", "s", "S",
+];
+/// Files the stamp reads by name.
+const STAMPED_NAMES: [&str; 4] = [
+    "build.rs",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "go.work.sum",
+];
+/// How many directory levels the stamp walks down.
+const MAX_DEPTH: u32 = 32;
 
 /// The largest file the stamp reads; a larger one counts by size and modification time.
 const MAX_READ: u64 = 8 << 20;
@@ -202,14 +283,16 @@ pub(super) fn work_stamp(work: &Path) -> String {
             let Ok(ft) = e.file_type() else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
-                if depth < 8 && !SKIPPED_DIRS.contains(&name.as_str()) {
+                let cargo_output = name == "target" && dir.join("Cargo.toml").is_file();
+                if depth < MAX_DEPTH && !cargo_output && !SKIPPED_DIRS.contains(&name.as_str()) {
                     stack.push((e.path(), depth + 1));
                 }
             } else if ft.is_file()
-                && Path::new(&name)
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| STAMPED.contains(&x))
+                && (STAMPED_NAMES.contains(&name.as_str())
+                    || Path::new(&name)
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| STAMPED.contains(&x)))
             {
                 let (len, mtime) = e.metadata().map_or((0, 0), |m| {
                     let t = m
@@ -282,6 +365,8 @@ pub(super) fn load(
         "build or agent files"
     } else if a.work != b.work {
         "source files"
+    } else if a.toolchain != b.toolchain {
+        "toolchain"
     } else {
         ""
     };
@@ -346,6 +431,7 @@ mod tests {
             mode: "fresh".into(),
             build: "b1".into(),
             work: "w1".into(),
+            toolchain: "t1".into(),
         }
     }
 
@@ -367,7 +453,7 @@ mod tests {
         let cov = dir.path();
         let label = "p1-fresh-cover";
         assert!(load(cov, label, "go", &k).is_ok());
-        let cases: [(CoverKey, &str); 5] = [
+        let cases: [(CoverKey, &str); 6] = [
             (
                 CoverKey {
                     digest: "d2".into(),
@@ -402,6 +488,13 @@ mod tests {
                     ..k.clone()
                 },
                 "source files",
+            ),
+            (
+                CoverKey {
+                    toolchain: "t2".into(),
+                    ..k.clone()
+                },
+                "toolchain",
             ),
         ];
         for (other, word) in cases {
@@ -453,6 +546,7 @@ mod tests {
             mode: "fresh".into(),
             build: "b".into(),
             work: "w".into(),
+            toolchain: "t".into(),
         };
         let mut c = Cached::fresh(key, "go", 10);
         assert_eq!(c.last_asked(), 0);
@@ -465,19 +559,22 @@ mod tests {
     #[test]
     fn the_longer_run_is_planned_once_per_asked_units_and_only_for_missed_targets() {
         let missed = Some(vec!["F1".to_owned()]);
-        assert_eq!(longer_plan(&None, 3960, 0, 40), LongerPlan::None);
-        assert_eq!(longer_plan(&missed, 3960, 0, 40), LongerPlan::Run);
+        assert_eq!(longer_plan(&None, 3960, 0, 40, false), LongerPlan::None);
+        assert_eq!(longer_plan(&missed, 3960, 0, 40, false), LongerPlan::Run);
         assert_eq!(
-            longer_plan(&missed, 3960, 3960, 3960),
+            longer_plan(&missed, 3960, 3960, 3960, false),
             LongerPlan::Settled {
                 did: 3960,
                 asked: 3960
             }
         );
         // A longer request is not satisfied by a shorter run.
-        assert_eq!(longer_plan(&missed, 4400, 3960, 3960), LongerPlan::Run);
         assert_eq!(
-            longer_plan(&missed, 3960, 8000, 8000),
+            longer_plan(&missed, 4400, 3960, 3960, false),
+            LongerPlan::Run
+        );
+        assert_eq!(
+            longer_plan(&missed, 3960, 8000, 8000, false),
             LongerPlan::Settled {
                 did: 8000,
                 asked: 8000
@@ -494,19 +591,41 @@ mod tests {
         let missed = Some(vec!["F1".to_owned()]);
         // The same request runs again: only 1200 units were done.
         assert_eq!(
-            longer_plan(&missed, 3960, c.longer_asked, c.units),
+            longer_plan(&missed, 3960, c.longer_asked, c.units, false),
             LongerPlan::Run
         );
         // A run that did all it was asked is remembered at what was asked.
         c.record_longer(3960, 3960, &["F1".to_owned()], "note");
         assert_eq!(c.longer_asked, 3960);
         assert_eq!(
-            longer_plan(&missed, 3960, c.longer_asked, c.units),
+            longer_plan(&missed, 3960, c.longer_asked, c.units, false),
             LongerPlan::Settled {
                 did: 3960,
                 asked: 3960
             }
         );
+    }
+
+    #[test]
+    fn a_failed_longer_run_is_remembered_for_its_units_and_targets() {
+        let mut c = Cached::fresh(key(), "go", 40);
+        let t = vec!["F1".to_owned()];
+        assert!(!c.has_failed(3960, &t));
+        c.record_failed(3960, &t);
+        c.record_failed(3960, &t);
+        assert_eq!(c.failed.len(), 1);
+        assert!(c.has_failed(3960, &t));
+        assert!(!c.has_failed(4400, &t));
+        assert!(!c.has_failed(3960, &["F2".to_owned()]));
+        let missed = Some(t);
+        assert_eq!(longer_plan(&missed, 3960, 0, 40, true), LongerPlan::Failed);
+        assert_eq!(longer_plan(&missed, 3960, 0, 40, false), LongerPlan::Run);
+        // It survives the sidecar.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("p1-fresh-cover.out"), "mode: set\n").unwrap();
+        store(dir.path(), "p1-fresh-cover", &c);
+        let back = load(dir.path(), "p1-fresh-cover", "go", &key()).unwrap();
+        assert!(back.has_failed(3960, &["F1".to_owned()]));
     }
 
     #[test]
@@ -537,6 +656,8 @@ mod tests {
         let base = work_stamp(w);
         assert_eq!(base, work_stamp(w));
         // Output, version control and other kinds of file are not read.
+        fs::write(w.join("Cargo.toml"), "[package]\n").unwrap();
+        let base = work_stamp(w);
         fs::create_dir_all(w.join("target")).unwrap();
         fs::create_dir_all(w.join(".git")).unwrap();
         fs::write(w.join("target/x.go"), "x").unwrap();
@@ -556,6 +677,36 @@ mod tests {
         assert_ne!(edited, added);
         fs::write(w.join("go.mod"), "module other\n").unwrap();
         assert_ne!(added, work_stamp(w));
+        // A `target` directory that is not Cargo output (no Cargo.toml beside it) is read.
+        let sub = w.join("pkg");
+        fs::create_dir_all(sub.join("target")).unwrap();
+        let before = work_stamp(w);
+        fs::write(sub.join("target/t.go"), "package target\n").unwrap();
+        assert_ne!(before, work_stamp(w));
+        // Native sources, the toolchain file and a deep package are read.
+        for (name, text) in [
+            ("glue.c", "int x;"),
+            ("glue.h", "int y;"),
+            ("a.cc", "1"),
+            ("a.cpp", "2"),
+            ("a.s", "3"),
+            ("a.S", "4"),
+            ("rust-toolchain", "1.80"),
+            ("build.rs", "fn main() {}"),
+            ("go.work.sum", "x"),
+        ] {
+            let before = work_stamp(w);
+            fs::write(w.join(name), text).unwrap();
+            assert_ne!(before, work_stamp(w), "{name}");
+        }
+        let mut deep = w.to_path_buf();
+        for i in 0..20 {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let before = work_stamp(w);
+        fs::write(deep.join("deep.go"), "package d\n").unwrap();
+        assert_ne!(before, work_stamp(w));
         // A vendored dependency is read.
         let before = work_stamp(w);
         fs::create_dir_all(w.join("vendor/dep")).unwrap();

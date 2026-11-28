@@ -547,30 +547,28 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 // other runtimes read what the process holds, so "no column" there means the
                 // code never loaded. Here it means the probe was never wired.
                 let path = format!("{package_dir}.{type_name}.{field}");
+                // The untracked cause only when its mark was seen; with no limitation the
+                // reason is unknown and no dlaTrack advice is given.
                 let why = inp
                     .series
                     .limitations
                     .iter()
-                    .find_map(|l| l.strip_prefix(&format!("probe {path}: ")))
-                    .map_or_else(
-                        || {
-                            format!(
-                                "{}{type_name}: call dlaTrack(<your {type_name}>) in setup",
-                                dla_core::harness::GO_UNTRACKED_MARK
-                            )
-                        },
-                        str::to_owned,
-                    );
-                let detail = if why.starts_with(dla_core::harness::GO_UNTRACKED_MARK) {
-                    format!(
-                        "probe {} ({path}) was never wired: {why}; its size was not read, so this target is not measured (the code may have run)",
+                    .find_map(|l| l.strip_prefix(&format!("probe {path}: ")));
+                let detail = match why {
+                    Some(w) if w.starts_with(dla_core::harness::GO_UNTRACKED_MARK) => format!(
+                        "probe {} ({path}) was never wired: {w}; its size was not read, so this target is not measured (the code may have run)",
                         p.id
-                    )
-                } else {
-                    format!(
-                        "probe {} ({path}) could not read the field ({why}); its size was not read, so this target is not measured (the code may have run)",
-                        p.id
-                    )
+                    ),
+                    Some(w) => format!(
+                        "probe {} ({path}) {} ({w}); its size was not read, so this target is not measured (the code may have run)",
+                        p.id,
+                        dla_core::harness::WIRING_NO_SIZE_MARK
+                    ),
+                    None => format!(
+                        "probe {} ({path}) {}; its size was not read, so this target is not measured (the code may have run)",
+                        p.id,
+                        dla_core::harness::WIRING_UNRECORDED_MARK
+                    ),
                 };
                 return make(Verdict::NotWired, None, detail);
             }
@@ -1832,25 +1830,29 @@ mod tests {
             &["F1"],
         );
         let cols = || vec![Col::gauge("os.rss", &[5.0; 9])];
-        // Nothing tracked: the limitation says so (and with no limitation the same is said).
-        for lim in [
-            vec![
+        use dla_core::harness::WiringCause;
+        // Nothing tracked: the limitation says so.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(),
+            |_| {},
+            None,
+            &[
                 "probe pkg.Cache.items: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
             ],
-            vec![],
-        ] {
-            let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
-            assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
-            assert_eq!(v[0].verdict.as_str(), "not_wired");
-            assert!(v[0].detail.contains("was never wired"), "{}", v[0].detail);
-            assert!(v[0].detail.contains("not measured"), "{}", v[0].detail);
-            assert!(
-                v[0].detail.contains("dlaTrack(<your Cache>)"),
-                "{}",
-                v[0].detail
-            );
-        }
-        // A tracked field with no length is not wired to a size either.
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(v[0].verdict.as_str(), "not_wired");
+        assert!(v[0].detail.contains("was never wired"), "{}", v[0].detail);
+        assert!(v[0].detail.contains("not measured"), "{}", v[0].detail);
+        assert!(
+            v[0].detail.contains("dlaTrack(<your Cache>)"),
+            "{}",
+            v[0].detail
+        );
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::Untracked);
+        // A tracked field with no length: its own cause, and no dlaTrack advice.
         let v = verdicts_lim(
             &s,
             &m,
@@ -1864,6 +1866,23 @@ mod tests {
             v[0].detail.contains("could not read the field"),
             "{}",
             v[0].detail
+        );
+        assert!(!v[0].detail.contains("dlaTrack"), "{}", v[0].detail);
+        assert!(!v[0].detail.contains("never wired"), "{}", v[0].detail);
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::NoSize);
+        // No limitation at all: the reason is unknown, not "never wired", and no dlaTrack advice.
+        let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &[]);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("no reason was recorded"),
+            "{}",
+            v[0].detail
+        );
+        assert!(!v[0].detail.contains("dlaTrack"), "{}", v[0].detail);
+        assert!(!v[0].detail.contains("never wired"), "{}", v[0].detail);
+        assert_eq!(
+            WiringCause::of_detail(&v[0].detail),
+            WiringCause::Unrecorded
         );
         // A Python probe with no column still means the module never loaded.
         let s = scene();

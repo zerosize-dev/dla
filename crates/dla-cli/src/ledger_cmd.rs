@@ -940,21 +940,41 @@ fn refuse_target_pending(
     if let Some(m) = q.missed.get(id)
         && m.verdict == dla_core::trend::Verdict::NotWired
     {
-        // The probe read nothing because it was never wired: not measured, not "not reached".
+        // The probe read nothing: not measured, not "not reached". Only the untracked cause
+        // is a dlaTrack fix.
+        let cause = m.wiring_cause();
+        let untracked = cause == dla_core::harness::WiringCause::Untracked;
         return Err(Failure::refuse(
             core_codes::TARGET_PENDING,
             format!(
-                "{id} cannot be closed with {reason}: it is ranked {rank} (tier {tier}) among the {runtime} candidates; not measured: the probe was never wired in {} ({}); {left} of {total} budget minutes remain.",
-                m.harness, m.detail
+                "{id} cannot be closed with {reason}: it is ranked {rank} (tier {tier}) among the {runtime} candidates; {} in {} ({}); {left} of {total} budget minutes remain.",
+                cause.not_measured(),
+                m.harness,
+                m.detail
             ),
-            format!(
-                "the driver of {} with the object of its type tracked in setup, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
-                m.harness
-            ),
-            format!(
-                "not measured: the probe was never wired, call dlaTrack(<your T>) in the setup of the driver of {}, dla harness run {} --mode both, dla trend S<n>; the second try with a changed driver that still reads nothing settles it as unresolved, not measured",
-                m.harness, m.harness
-            ),
+            if untracked {
+                format!(
+                    "the driver of {} with the object of its type tracked in setup, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                    m.harness
+                )
+            } else {
+                "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+            },
+            if untracked {
+                format!(
+                    "{}, {}: {}, dla harness run {} --mode both, dla trend S<n>; the second try with a changed driver that still reads nothing settles it as unresolved, not measured",
+                    cause.not_measured(),
+                    m.harness,
+                    cause.advice(),
+                    m.harness
+                )
+            } else {
+                format!(
+                    "{}: {}; or dla ledger resolve {id} --as unresolved --reason env_unavailable --remedy \"<what it needs>\"",
+                    cause.not_measured(),
+                    cause.advice()
+                )
+            },
         ));
     }
     if let Some(m) = q.missed.get(id) {

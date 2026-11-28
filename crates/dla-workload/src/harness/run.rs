@@ -241,6 +241,8 @@ pub struct RunOutput {
     pub gaps: Vec<String>,
     /// What this execution could not see.
     pub limitations: Vec<String>,
+    /// The names of the probe columns (`probe:<path>...`) the series of this execution have.
+    pub probe_columns: Vec<String>,
     /// Run-relative log paths.
     pub logs: Vec<String>,
     /// Key modes run, in order.
@@ -1620,15 +1622,17 @@ impl PointEnv<'_> {
         let log = self.paths.logs.join(format!("{}.log", self.label));
         // A Node process writes its report here when it is asked for a stack.
         if m.runtime == dla_core::runtime::Runtime::Node && cfg!(unix) {
+            let report = self
+                .paths
+                .logs
+                .join(format!("{}.node-report.json", self.label));
+            // An old report must not be shown as this run's stack.
+            let _ = fs::remove_file(&report);
             set(
                 finish::STACK_FILE_ENV,
-                dla_core::paths::plain(
-                    self.paths
-                        .logs
-                        .join(format!("{}.node-report.json", self.label)),
-                )
-                .to_string_lossy()
-                .into_owned(),
+                dla_core::paths::plain(report)
+                    .to_string_lossy()
+                    .into_owned(),
             );
         }
         // A driver with a fixed number of checkpoints has a finish line (a test loop does not).
@@ -2492,11 +2496,22 @@ fn run_driver_mode(
     let go_cover = manifest.runtime == dla_core::runtime::Runtime::Go;
     let rust_cover = manifest.runtime == dla_core::runtime::Runtime::Rust
         && manifest.mode == HarnessMode::Driver;
-    if (go_cover || rust_cover) && res.finish_stop.is_some() {
-        // The profile of a process is written when it exits: this one did not.
-        run.limitations.push(format!(
-            "driver {label}: the coverage process was not run because the driver did not exit after its last round (a coverage run of it would hang the same way): which entry points ran is not known from this run"
-        ));
+    if (go_cover || rust_cover) && res.stopped() {
+        if res.finish_stop.is_some() {
+            // The profile of a process is written when it exits: this one did not.
+            run.limitations.push(format!(
+                "driver {label}: the coverage process was not run because the driver did not exit after its last round (a coverage run of it would hang the same way): which entry points ran is not known from this run"
+            ));
+        }
+        // A profile left by an earlier driver must not be read for this one.
+        drop_stale_cover(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            if go_cover { "go" } else { "rust" },
+            opts.no_cover_cache,
+        );
     }
     if go_cover && !res.timed_out && res.finish_stop.is_none() {
         go_cover_point(
@@ -2780,6 +2795,34 @@ fn go_cover_point(
     done
 }
 
+/// Removes the stored coverage of a driver whose coverage process is skipped (it was stopped or
+/// timed out), unless the cached profile is a clean one for the key of this run: the files in
+/// `cov/` are read for the driver at hand, and an older driver's lines must not be credited to
+/// it.
+fn drop_stale_cover(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    paths: &Paths,
+    mode: KeyMode,
+    runtime: &str,
+    no_cache: bool,
+) {
+    let label = format!("p1-{}-cover", mode.as_str());
+    if !no_cache
+        && let Some(k) = cover_cache::cover_key(ctx, manifest, &paths.hdir, &paths.work, mode)
+        && cover_cache::load(&paths.cov, &label, runtime, &k).is_ok()
+    {
+        return;
+    }
+    cover_cache::clear(&paths.cov, &label);
+    let _ = fs::remove_file(paths.cov.join(format!("{label}.out")));
+    let _ = fs::remove_file(
+        paths
+            .cov
+            .join(format!("{label}{}", cover::RUST_COVER_SUFFIX)),
+    );
+}
+
 /// What the coverage point of a driver may write to the cache when it ends.
 struct CoverState {
     /// The sidecar to write: the loaded one, or one for the profile just taken; `None` when the
@@ -2812,6 +2855,14 @@ fn cover_reuse_note(label: &str, c: &Cached) -> String {
 fn cover_settled_note(label: &str, missed: &[String], did: u64, asked: u64) -> String {
     format!(
         "the coverage of {label} was not taken again: a writer line of {} still counted 0 in the cached coverage, which was already taken again at {did} units (asked {asked}); it reads as not run",
+        missed.join(", ")
+    )
+}
+
+/// The limitation for a longer run that failed in an earlier run and is not tried again.
+fn cover_failed_note(label: &str, missed: &[String], units: u64, step: u64) -> String {
+    format!(
+        "the coverage of {label} was not taken again at {units} units: that run failed in an earlier run of this driver for {} and is not tried again (the counts of one round of {step} units are kept; run with --no-cover-cache to try it once more)",
         missed.join(", ")
     )
 }
@@ -2910,7 +2961,13 @@ fn go_cover_steps(
     let missed = longer_cover(&writer_groups(ctx, manifest), &counted, rounds);
     let units = manifest.step.saturating_mul(u64::from(rounds));
     let plan = match &state.cache {
-        Some(c) => cover_cache::longer_plan(&missed, units, c.longer_asked, c.units),
+        Some(c) => cover_cache::longer_plan(
+            &missed,
+            units,
+            c.longer_asked,
+            c.units,
+            c.has_failed(units, missed.as_deref().unwrap_or_default()),
+        ),
         None if missed.is_some() => LongerPlan::Run,
         None => LongerPlan::None,
     };
@@ -2921,6 +2978,11 @@ fn go_cover_steps(
             let asked = state.cache.as_ref().map_or(0, Cached::last_asked);
             run.limitations
                 .push(cover_settled_note(&label, &missed, did, asked));
+            return Ok(());
+        }
+        LongerPlan::Failed => {
+            run.limitations
+                .push(cover_failed_note(&label, &missed, units, manifest.step));
             return Ok(());
         }
         LongerPlan::Run => {}
@@ -2989,6 +3051,9 @@ fn go_cover_steps(
         }
         Some(why) => {
             let _ = fs::remove_file(&long_profile);
+            if let Some(c) = state.cache.as_mut() {
+                c.record_failed(units, &missed);
+            }
             run.limitations.push(format!(
                 "the coverage of {label} could not be taken again at {units} units: {why} (log {long_rel}); the counts of one round of {} units are kept",
                 manifest.step
@@ -3234,6 +3299,8 @@ fn rust_alloc_points(
         );
         spec.env.retain(|(k, _)| k != "DLA_SHIM_DISABLE");
         spec.sample = false;
+        // A run stopped at the finish line has no dump of the shim: it times out like before.
+        spec.finish = None;
         let command = spec.argv.join(" ");
         spec.command = &command;
         let res = exec(ctx, &spec)?;
@@ -3542,7 +3609,13 @@ fn rust_cover_point(
     }
     let missed = longer_cover(&writer_groups(ctx, manifest), &counted, rounds);
     let plan = match &cache {
-        Some(c) => cover_cache::longer_plan(&missed, units_asked, c.longer_asked, c.units),
+        Some(c) => cover_cache::longer_plan(
+            &missed,
+            units_asked,
+            c.longer_asked,
+            c.units,
+            c.has_failed(units_asked, missed.as_deref().unwrap_or_default()),
+        ),
         None if missed.is_some() => LongerPlan::Run,
         None => LongerPlan::None,
     };
@@ -3554,6 +3627,14 @@ fn rust_cover_point(
             let asked = cache.as_ref().map_or(0, Cached::last_asked);
             run.limitations
                 .push(cover_settled_note(&label, &missed, did, asked));
+        }
+        LongerPlan::Failed => {
+            run.limitations.push(cover_failed_note(
+                &label,
+                &missed,
+                units_asked,
+                manifest.step,
+            ));
         }
         LongerPlan::Run => {
             let long_units = units_asked;
@@ -3584,8 +3665,8 @@ fn rust_cover_point(
                 let (again_doc, _) =
                     rust_cover_process(ctx, paths, &long, &b.0, &b.1, left, &log, &mut notes)?;
                 match again_doc {
-                    Some(d) => {
-                        run.limitations.append(&mut notes);
+                    // Taken only when its process was clean, like the first one.
+                    Some(d) if notes.is_empty() => {
                         counted = lines::rust_line_counts(&d, &paths.work, &wanted);
                         doc = Some(d);
                         units = longer_cover_units(
@@ -3602,7 +3683,10 @@ fn rust_cover_point(
                         rewrite = true;
                         clean = clean || reused;
                     }
-                    None => {
+                    _ => {
+                        if let Some(c) = cache.as_mut() {
+                            c.record_failed(long_units, &missed);
+                        }
                         run.limitations.push(format!(
                             "the coverage of {label} could not be taken again at {long_units} units (log {log_rel}); the counts of one step of {} units are kept: {}",
                             manifest.step,
@@ -4262,6 +4346,15 @@ pub fn run_points(
                 out.limitations.push(l.clone());
             }
         }
+        for c in series
+            .columns
+            .iter()
+            .filter(|c| c.name.starts_with("probe:"))
+        {
+            if !out.probe_columns.contains(&c.name) {
+                out.probe_columns.push(c.name.clone());
+            }
+        }
         out.modes.push(mode);
         out.series.push(series.id.clone());
         usable_modes += 1;
@@ -4881,7 +4974,11 @@ fn run_loaded(
         "warmup": manifest.warmup,
         "series": ids,
         "processes": out.processes,
-        "failed_processes": out.exits.iter().filter(|(_, c)| *c != Some(0)).count(),
+        "failed_processes": out
+            .exits
+            .iter()
+            .filter(|(l, c)| *c != Some(0) && !out.hung_at_exit.contains(l))
+            .count(),
         "detectors": {
             "count": hits.len(),
             "first": hits.iter().take(3).map(|h| json!({
@@ -5113,8 +5210,9 @@ fn run_loaded(
 }
 
 /// The probes of a series that read nothing for want of a tracked object: `(probe path, type)`,
-/// from the limitations `probe <path>: no tracked object of type <T>: ...`.
-pub fn unwired_probes(limitations: &[String]) -> Vec<(String, String)> {
+/// from the limitations `probe <path>: no tracked object of type <T>: ...`. A probe the series
+/// has a column for read something at some point (a driver that tracks late), so it is left out.
+pub fn unwired_probes(limitations: &[String], columns: &[String]) -> Vec<(String, String)> {
     let mark = format!(": {}", dla_core::harness::GO_UNTRACKED_MARK);
     limitations
         .iter()
@@ -5122,14 +5220,22 @@ pub fn unwired_probes(limitations: &[String]) -> Vec<(String, String)> {
             let rest = l.strip_prefix("probe ")?;
             let (path, after) = rest.split_once(&mark)?;
             let ty = after.split(':').next()?.trim();
-            (!ty.is_empty()).then(|| (path.to_owned(), ty.to_owned()))
+            let has_column = columns.iter().any(|c| {
+                c.strip_prefix("probe:").is_some_and(|rest| {
+                    rest == path
+                        || rest
+                            .strip_prefix(path)
+                            .is_some_and(|tail| tail.starts_with('.'))
+                })
+            });
+            (!ty.is_empty() && !has_column).then(|| (path.to_owned(), ty.to_owned()))
         })
         .collect()
 }
 
 /// The attention line for listed probes that had no tracked object, or `None`.
 fn unwired_probe_line(out: &RunOutput, harness: &str) -> Option<String> {
-    let probes = unwired_probes(&out.limitations);
+    let probes = unwired_probes(&out.limitations, &out.probe_columns);
     if probes.is_empty() {
         return None;
     }
@@ -5354,13 +5460,16 @@ mod tests {
     #[test]
     fn listed_probes_with_no_tracked_object_make_the_first_attention_line() {
         let limits = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let found = super::unwired_probes(&limits(&[
-            "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
-            "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
-            "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
-            "probe pkg.Cache.d: type sync.Map has no length",
-            "the unit is too slow",
-        ]));
+        let found = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+                "probe pkg.Cache.d: type sync.Map has no length",
+                "the unit is too slow",
+            ]),
+            &[],
+        );
         assert_eq!(
             found,
             [
@@ -5369,7 +5478,26 @@ mod tests {
                 ("pkg.Pool.c".to_owned(), "Pool".to_owned()),
             ]
         );
-        assert!(super::unwired_probes(&limits(&["the unit is too slow"])).is_empty());
+        assert!(super::unwired_probes(&limits(&["the unit is too slow"]), &[]).is_empty());
+        // A probe the series has a column for (it tracked late) is dropped; others stay.
+        let late = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+            ]),
+            &[
+                "probe:pkg.Cache.a".to_owned(),
+                "probe:pkg.Pool.cx".to_owned(),
+            ],
+        );
+        assert_eq!(late, [("pkg.Pool.c".to_owned(), "Pool".to_owned())]);
+        let sized = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            ]),
+            &["probe:pkg.Cache.a.size".to_owned()],
+        );
+        assert!(sized.is_empty(), "{sized:?}");
         // The line comes first, names each type once, and survives the cut to three lines.
         let dir = tempfile::tempdir().unwrap();
         let ledger = dla_core::Ledger::create(dir.path()).unwrap();

@@ -400,8 +400,9 @@ pub(super) fn node_report_extract(text: &str) -> Vec<String> {
                 .map(|l| format!("  {l}")),
         );
     }
+    // The report's own key for the event loop handles.
     if let Some(h) = v.get("libuv").and_then(Value::as_array) {
-        out.push("libuv handles:".to_owned());
+        out.push("event loop handles:".to_owned());
         for e in h.iter().take(REPORT_HANDLES) {
             let kind = e.get("type").and_then(Value::as_str).unwrap_or("?");
             let active = e.get("is_active").and_then(Value::as_bool).unwrap_or(false);

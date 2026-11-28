@@ -399,21 +399,20 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
     } else if q.missed.is_empty() {
         String::new()
     } else {
-        let word = |unwired: bool| -> Vec<String> {
+        use crate::harness::WiringCause;
+        let miss_ids = || -> Vec<String> {
             q.missed
                 .iter()
-                .filter(|(_, m)| (m.verdict == crate::trend::Verdict::NotWired) == unwired)
+                .filter(|(_, m)| m.verdict != crate::trend::Verdict::NotWired)
                 .take(8)
                 .map(|(f, _)| f.to_string())
                 .collect()
         };
-        let (ids, unwired) = (word(false), word(true));
-        let count = |unwired: bool| {
-            q.missed
-                .values()
-                .filter(|m| (m.verdict == crate::trend::Verdict::NotWired) == unwired)
-                .count()
-        };
+        let miss_n = q
+            .missed
+            .values()
+            .filter(|m| m.verdict != crate::trend::Verdict::NotWired)
+            .count();
         let part = |ids: &[String], n: usize, head: &str| {
             if ids.is_empty() {
                 String::new()
@@ -429,16 +428,35 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
                 )
             }
         };
-        // A target whose probe was never wired was not measured: it is not "missed".
-        format!(
-            "{}{}",
-            part(
-                &unwired,
-                count(true),
-                "Not measured, the probe was never wired (call dlaTrack(<T>) in setup)"
-            ),
-            part(&ids, count(false), "Missed once")
-        )
+        // A target whose probe read nothing was not measured: it is not "missed". One part per
+        // cause, because only the untracked cause is a dlaTrack fix.
+        let mut text = String::new();
+        for cause in [
+            WiringCause::Untracked,
+            WiringCause::NoSize,
+            WiringCause::Unrecorded,
+        ] {
+            let of_cause = || {
+                q.missed
+                    .iter()
+                    .filter(|(_, m)| {
+                        m.verdict == crate::trend::Verdict::NotWired && m.wiring_cause() == cause
+                    })
+                    .map(|(f, _)| f.to_string())
+            };
+            let n = of_cause().count();
+            let ids: Vec<String> = of_cause().take(8).collect();
+            let head = format!(
+                "{} ({})",
+                cause
+                    .not_measured()
+                    .replacen("not measured: ", "Not measured, ", 1),
+                cause.advice().replace("<your T>", "<T>")
+            );
+            text.push_str(&part(&ids, n, &head));
+        }
+        text.push_str(&part(&miss_ids(), miss_n, "Missed once"));
+        text
     };
     let lead = if test_batch {
         format!(" {}.", q.test_loop.sentence())

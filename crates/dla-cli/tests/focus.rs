@@ -377,6 +377,7 @@ fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
     for t in stored["targets"].as_array_mut().unwrap() {
         if t["finding"] == wired_off.as_str() {
             t["verdict"] = "not_wired".into();
+            t["detail"] = "probe P1 (shop.m.C.f) was never wired: no tracked object of type C: call dlaTrack(<your C>) in setup".into();
         }
     }
     fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
@@ -393,6 +394,51 @@ fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
         wiring.contains("not measured") && wiring.contains("dlaTrack"),
         "{row}"
     );
+    // The same reading from a tracked field with no size is not a dlaTrack fix.
+    let set_detail = |d: &str| {
+        let mut stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for t in stored["targets"].as_array_mut().unwrap() {
+            if t["finding"] == wired_off.as_str() {
+                t["detail"] = d.into();
+            }
+        }
+        fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
+    };
+    let untracked = "probe P1 (shop.m.C.f) was never wired: no tracked object of type C: call dlaTrack(<your C>) in setup";
+    set_detail("probe P1 (shop.m.C.f) could not read the field (type M has no length)");
+    let row = r
+        .list()
+        .into_iter()
+        .find(|l| l["id"] == wired_off.as_str())
+        .unwrap();
+    let wiring = row["wiring"].as_str().unwrap();
+    assert!(
+        wiring.contains("cannot read a size") && !wiring.contains("dlaTrack"),
+        "{row}"
+    );
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        !o.text.contains("dlaTrack") && !o.text.contains("never wired"),
+        "{}",
+        o.text
+    );
+    assert!(
+        o.text.contains("count column") && !o.text.contains("--mode both"),
+        "{}",
+        o.text
+    );
+    set_detail(untracked);
     let o = r.run(&[
         "ledger",
         "resolve",

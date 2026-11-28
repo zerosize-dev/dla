@@ -1067,10 +1067,22 @@ pub fn focus_notes(
 ) -> Vec<String> {
     let unwired = |m: &dla_core::queue::Miss| m.verdict == dla_core::trend::Verdict::NotWired;
     let mut out = Vec::new();
-    // Targets whose probe read nothing come first: the fix is one line in the set-up.
-    if missed.values().any(unwired) {
+    // Targets whose probe read nothing come first: the fix depends on the cause.
+    let cause_of = |m: &dla_core::queue::Miss| m.wiring_cause();
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Untracked)
+    {
         out.push(
             "Not wired: the probe of these targets read nothing in an earlier harness because no object of its type was tracked, so nothing was measured (not measured, not \"not reached\"). In dlaSetup call dlaTrack(<the object your setup built>) for each type named below, and feed that object with the unit: a tracked but empty object reads flat and proves nothing.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) != dla_core::harness::WiringCause::Untracked)
+    {
+        out.push(
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {
@@ -1082,8 +1094,13 @@ pub fn focus_notes(
         if let Some(m) = missed.get(&a.id) {
             if unwired(m) {
                 out.push(format!(
-                    "  {} was declared in {} and its probe was never wired: {}",
-                    a.id, m.harness, m.detail
+                    "  {} was declared in {} and {}: {}",
+                    a.id,
+                    m.harness,
+                    cause_of(m)
+                        .not_measured()
+                        .trim_start_matches("not measured: "),
+                    m.detail
                 ));
                 continue;
             }
@@ -1273,7 +1290,10 @@ mod tests {
             dla_core::queue::Miss {
                 harness: "H1".into(),
                 verdict: dla_core::trend::Verdict::NotWired,
-                detail: "probe pkg.Cache.items was never wired".into(),
+                detail: format!(
+                    "probe pkg.Cache.items was never wired: {}Cache",
+                    dla_core::harness::GO_UNTRACKED_MARK
+                ),
                 writers: Vec::new(),
             },
         );
@@ -1292,8 +1312,46 @@ mod tests {
         assert!(
             notes
                 .iter()
-                .any(|n| n.contains("F1 was declared in H1 and its probe was never wired")),
+                .any(|n| n.contains("F1 was declared in H1 and the probe was never wired")),
             "{notes:?}"
+        );
+        // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: "probe pkg.Cache.items could not read the field (type M has no length)"
+                    .into(),
+                writers: Vec::new(),
+            },
+        );
+        let sized = focus_notes(&missed, &asked);
+        assert!(
+            !sized.iter().any(|n| n.starts_with("Not wired:")),
+            "{sized:?}"
+        );
+        assert!(
+            sized[0].contains("do not add dlaTrack") && sized[0].contains("count column"),
+            "{sized:?}"
+        );
+        assert!(
+            sized
+                .iter()
+                .any(|n| n.contains("the probe cannot read a size of that field kind")),
+            "{sized:?}"
+        );
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe pkg.Cache.items was never wired: {}Cache",
+                    dla_core::harness::GO_UNTRACKED_MARK
+                ),
+                writers: Vec::new(),
+            },
         );
         // No writer-call advice for a target nothing was measured for.
         assert!(
