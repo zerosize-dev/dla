@@ -215,6 +215,10 @@ pub struct CommandSpec {
     pub env: Vec<(String, String)>,
 }
 
+/// The start of the text a Go probe record carries when no object of its type was tracked
+/// (`dlaTrack`). The trend reads it, the run warns on it, and the Go templates must carry it.
+pub const GO_UNTRACKED_MARK: &str = "no tracked object of type ";
+
 /// What a probe reads.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]

@@ -4196,3 +4196,67 @@ unattended run at a time and no builder beside it.
   workload_runtime 8, trigger_items 14: all pass.
 - Disk: micrometer-try gradle+project deleted (630 MB; refill with its build.sh/warm.sh, task 128). ~1.1 GB free.
 - Commit message wip-notes/commit-message-52.txt. Next: CI green -> main, preview.19, release, rig, rerun crypto.
+
+## 2026-11-28 15:40 round AA on main, preview.19 release triggered
+- CI d7940c6 run 46153843322: 15/15 green. Round AA COMMITTED f200b40 on main (message 52); Version 0.9.0-preview.19
+  1fa9a17; main + dev pushed. Release triggered (waiter bhap75hky, u183/rel-wait.sh).
+- Disk: `go clean -cache` (2.4 GB Go build cache, rebuilds itself): 3.5 GB free.
+- Next: release ok -> rig.sh v0.9.0-preview.19 1fa9a17 -> start-run.sh crypto b2-crypto-2 (alone, BLIND, keep files)
+  with a waiter that alarms below 500 MB.
+
+## 2026-11-28 15:35 preview.19 published, b2-crypto-2 started
+- Release v0.9.0-preview.19 on 1fa9a17: 11 assets, musl sha c7e9646c... ok. Rig: bin/dla .19 (dla.prev .18); plugin =
+  git archive 1fa9a17 (diff: plugin.json, SKILL.md, recovery.md, stages.md).
+- b2-crypto-2 (set B, Go, BLIND: answer-key section 4 NOT read) STARTED 15:35 pid 3778, alone. Waiter bt9ifq9k0:
+  u183/wait-run-low.sh b2-crypto-2 7000 500 (re-arm if it times out). Keep files after (b2-crypto-2-keep).
+  Measure: does the run go past 11 min and work the queue (abort refused unless a recorded failure)?
+
+## 2026-11-28 18:00 b2-crypto-2 COMPLETE (ungraded: blind)
+- b2-crypto-2 (preview.19, Go, set B): 8704 s, exit 0, COMPLETE, 2h24m of 3h used, 16 closed for time (needs ~48 min
+  more). 52 harness runs, 121 series, 5 captures, 45 harnesses; queue 70 of 78 targeted (grew 10, changed 9, executed
+  9, not reached 34). AA WORKED: no abort (before: abort at 11 min, 29 of 78).
+- Confirmed 9, all DISPUTED by the verifier (N-INTENT x8, N-OBSERVER x1); 8 reproduced through the public API:
+  F13 autocert.go:183 Manager.state, F14 autocert.go:187 Manager.renewal (per-domain, HostPolicy bound);
+  F29 F30 F31 F33 F34 acmetest/ca.go:57-62 (TEST DOUBLE package: is_test_path misses `<x>test` Go packages);
+  F210 ssh/client.go:26 Client.channelHandlers; F205 ssh/channel.go:205 packetPool (trigger not found, N-OBSERVER).
+  Ledger closes: not_exercised 238, inconclusive 43, time_budget 16, env_unavailable 2.
+  NOT graded vs key section 4 (blind until set B ends).
+- Kept b2-crypto-2-keep (85 MB: .dla minus tmp, run.json, redacted transcript). Run dir deleted. 3.4 GB free.
+- Read-only analysis workflow wnxiw98um (wf_56a58568-83a): lenses scope, reach, confirm, time; each defect
+  adversarially verified. Blind rules in its prompt (no key, no web).
+- 18:03 b2-mcp (set B, Python, BLIND: key section 2 NOT read) STARTED pid 25841 on preview.19, alone (analysis
+  workflow is read-only). Waiter birxeir03 (wait-run-low.sh b2-mcp 7100 500; re-arm on timeout). Keep files after.
+- 18:05 CONTAINER RESTART: b2-mcp (2 min in), its waiter and the analysis workflow were lost. Files survived.
+  Deleted the partial b2-mcp; restarted b2-mcp 18:06 pid 197 (waiter bu7r60j6q); analysis resumed as wb2w7nwr0.
+
+## 2026-11-28 18:35 crypto-2 analysis done (wb2w7nwr0); round AB design running (w8sgkj31p)
+- 16 proposed defects, 8 verified real+general (saved u183/ab-defects.json):
+  EXIT: drivers that wrote all checkpoints but hung at exit hit the 300 s kill (~41% of wall), no stack, no learning.
+  COVER: Go coverage re-run after every run and alloc-test: 193 processes, 2047 s (23.5%); no reuse by digest.
+  QUEUE: not_loaded (probe never wired: no dlaTrack) counted as a miss -> "not reached" after two drivers (38 of 57
+    misses); start-up-only registries retargeted in 6 harnesses.
+  LINES: go_line last-start rule picks a func-literal body block (count 0) over the statement block (count 1):
+    false writer_not_executed.
+  SCOPE: Go <x>test helper dirs only -25 score (not demoted); 4 divergent test-path lists; Go _*/./testdata and
+    //go:build ignore not left out (31 findings in _asm generators, a tool, a C test helper).
+  Rejected: budget floor (deliberate), refute-by-plateau claim, trigger free text, batch mixing, etc.
+- Design workflow (read-only, no builds while b2-mcp runs): 5 groups exit/cover/queue/lines/scope -> critique -> plan.
+  Build after b2-mcp ends (no builder beside a run).
+- 18:45 design workflow w8sgkj31p done: all 5 designs "not sound as written", each with fixes (u184/design-*.json
+  {design, critique}; overlap plan u184/plan.txt: order scope, lines, queue, cover, exit; run.rs hotspot).
+  Decision: round AB = QUEUE NotWired only (StartUp as designed HIDES leaks: init flag is true for constructors),
+  COVER (longer_asked=min(asked,did)), EXIT (no append+truncate; DLA_EXIT_GRACE_SECS; slow_exit from final env;
+  skip cover after grace stop). Brief wip-notes/ab-brief.md. Task 139. Round AC later = SCOPE + LINES (column-aware
+  only, no no-column override) + restricted StartUp (Go init / package var / static init only, no ctor, constant not
+  covering).
+- Build AB only after b2-mcp ends (waiter bu7r60j6q times out 20:04: re-arm).
+
+- 20:06 waiter bu7r60j6q timed out (run still going, 2.5 GB free). Re-armed as btinp2mfy (6000 s, alarm under 500 MB). Then AB build.
+- 20:15 AB build workflow script ready: u185/ab-build.js (launch with Workflow scriptPath, args {"sp": "<sp>"}); builders stage earlier changes with git add -A; final review 3 lenses read-only.
+- 20:27 b2-mcp (preview.19) ended INCOMPLETE 19 open at 2h18m of 3h (agent stopped: items the tool cannot satisfy). 254 findings: 2 confirmed-disputed (N-INTENT, the agent's own driver fed new tool names), 227 suspected, 22 unresolved. Queue 23/23 targeted: grew 1, executed 8, not reached 13. Keep /root/dla-real/b2-mcp-keep (dla.tgz, run.json, redacted transcript). Ungraded (blind).
+  General defects seen (no key read):
+  PYFIELD: Python probe reads only module globals/class attrs; an instance attribute holder (container-field self._x) has no size reading, so targets stay `executed` forever; the fix text says "for Go track the object" only.
+  CAPTIME: Python capture runs (alloc,heap) killed at 300 s at round 8/9 (each tracemalloc snapshot ~22 s, not planned); the heap/retention record at the last round is never written ("--capture heap: no file was written") in all 4 harnesses.
+  STUCK: an open item whose fix the tool itself failed twice (capture wrote no file) blocks forever; abort --blocker tool refused (no recorded failure counted); stop hook repeats the same fix.
+- 20:40 launch AB build (u185/ab-build.js) + design workflow for round AC-py (PYFIELD, CAPTIME, STUCK). Run dir b2-mcp kept until the design reads it (1.1 GB).
+- 20:45 AB build running: workflow wkz6icdzh (run wf_dcecdbcc-93f). AC-py design running: wk5prxknh (run wf_9a02ac2a-4f9) -> u186/design-{pyfield,captime,stuck}.json + u186/notreached.json. Delete b2-mcp run dir after the design ends.

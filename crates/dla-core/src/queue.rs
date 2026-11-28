@@ -269,7 +269,7 @@ pub enum SecondLook {
 pub struct Miss {
     /// The harness.
     pub harness: String,
-    /// The verdict (one of [`is_miss`]).
+    /// The verdict (one of [`is_miss`], or `not_wired` from [`Index::wiring_miss`]).
     pub verdict: Verdict,
     /// The reason text the trend gave.
     pub detail: String,
@@ -310,7 +310,8 @@ pub const FOCUS_MAX: usize = 3;
 pub const SECOND_LOOK_MAX: usize = 3;
 
 /// A verdict that says a harness run did not reach the target: it ran, its trend was read and
-/// nothing shows the target's code run (or its holder move).
+/// nothing shows the target's code run (or its holder move). A verdict that says the probe read
+/// nothing (`not_wired`) is not a miss: it says nothing about the code.
 pub fn is_miss(v: Verdict) -> bool {
     matches!(
         v,
@@ -566,6 +567,17 @@ impl Index {
         {
             return Standing::Settled(Why::NotReached);
         }
+        // Not wired: the probe read nothing in two runs with different drivers (one wiring
+        // retry with a changed driver). A run that read a miss keeps it out: that reading
+        // says more than the unwired ones, and the rule above settles it.
+        let wired: std::collections::BTreeSet<&str> = self
+            .wiring_runs(id)
+            .iter()
+            .map(|r| r.driver_key.as_str())
+            .collect();
+        if wired.len() >= 2 && missed.is_empty() {
+            return Standing::Settled(Why::NotWired);
+        }
         Standing::Pending
     }
 
@@ -710,6 +722,43 @@ impl Index {
             .collect()
     }
 
+    /// The runs of hook-driver harnesses (not entry-path) that read `id` as `not_wired`.
+    fn wiring_runs(&self, id: &FindingId) -> Vec<&DeclaredRun> {
+        self.declared
+            .get(id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|r| {
+                !r.entry
+                    && (r.hook_driver || r.test_loop)
+                    && r.verdict == Some(Verdict::NotWired)
+            })
+            .collect()
+    }
+
+    /// The latest run that read `id` as `not_wired`: its probe was never wired to an object.
+    /// Not a miss: it does not count toward `not reached`.
+    pub fn wiring_miss(&self, id: &FindingId) -> Option<Miss> {
+        let r = self.wiring_runs(id).into_iter().next_back()?;
+        Some(Miss {
+            harness: r.harness.clone(),
+            verdict: Verdict::NotWired,
+            detail: r.detail.clone().unwrap_or_default(),
+            writers: Vec::new(),
+        })
+    }
+
+    /// The harnesses whose runs read `id` as `not_wired`, oldest first.
+    pub fn wiring_harnesses(&self, id: &FindingId) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in self.wiring_runs(id) {
+            if !out.contains(&r.harness) {
+                out.push(r.harness.clone());
+            }
+        }
+        out
+    }
+
     /// The first run that missed `id`; `None` when no run missed it.
     pub fn missed_in(&self, id: &FindingId) -> Option<Miss> {
         self.misses(id).first().and_then(|r| {
@@ -826,6 +875,9 @@ pub enum Why {
     /// Two driver runs with different drivers missed it, one of them a focused harness
     /// (at most three targets).
     NotReached,
+    /// Two runs with different drivers read its probe `not_wired`, and no run read anything
+    /// else: the probe never read the holder. Not measured, and not "not reached".
+    NotWired,
 }
 
 /// Settled or pending.
@@ -849,6 +901,7 @@ pub fn priority(v: Verdict) -> u8 {
         Verdict::NotExecuted => 5,
         Verdict::WriterNotExecuted => 5,
         Verdict::NotLoaded => 6,
+        Verdict::NotWired => 7,
     }
 }
 
@@ -1373,7 +1426,13 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
                 .collect();
             let missed: BTreeMap<FindingId, Miss> = pending
                 .iter()
-                .filter_map(|p| ix.missed_in(p).map(|m| (p.clone(), m)))
+                .filter_map(|p| {
+                    // A target whose probe was never wired goes to a focus batch too, so the
+                    // fields of one type share one retry harness; it never returns to a broad one.
+                    ix.missed_in(p)
+                        .or_else(|| ix.wiring_miss(p))
+                        .map(|m| (p.clone(), m))
+                })
                 .collect();
             let declarable: Vec<FindingId> = free.iter().map(|f| (*f).clone()).collect();
             let chooser = RuntimeQueue {
@@ -1626,6 +1685,7 @@ impl ReportFacts {
             (0, 0, 0, 0, 0, 0);
         let mut missed_once = 0;
         let mut missed_gated = 0;
+        let (mut unwired_settled, mut unwired_pending) = (0, 0);
         let mut targeted = 0;
         for id in &ranked {
             let t = self.index.targeted_in(id);
@@ -1639,6 +1699,13 @@ impl ReportFacts {
                 Some(Verdict::Changed) => changed += 1,
                 Some(Verdict::Executed) => executed += 1,
                 Some(Verdict::Unknown) => no_coverage += 1,
+                Some(Verdict::NotWired) => {
+                    if self.index.standing(id) == Standing::Settled(Why::NotWired) {
+                        unwired_settled += 1;
+                    } else {
+                        unwired_pending += 1;
+                    }
+                }
                 Some(
                     Verdict::Constant
                     | Verdict::NotExecuted
@@ -1669,6 +1736,14 @@ impl ReportFacts {
             (
                 missed_gated,
                 "missed, a feature with gated sites not enabled",
+            ),
+            (
+                unwired_settled,
+                "not measured: the probe was never wired, settled unresolved",
+            ),
+            (
+                unwired_pending,
+                "not measured: the probe was never wired, retry pending",
             ),
             (unread, "not read yet"),
         ] {
@@ -1757,7 +1832,17 @@ impl ReportFacts {
                 )
             }
             (_, Some(_)) => "; missed once, no focus harness".to_owned(),
-            _ => String::new(),
+            _ => match self.index.wiring_miss(id) {
+                Some(m) if self.index.standing(id) == Standing::Settled(Why::NotWired) => format!(
+                    "; not measured: the probe was never wired (read not_wired by two drivers, {} the last): call dlaTrack(<T>) in setup of the driver",
+                    m.harness
+                ),
+                Some(m) => format!(
+                    "; not measured: the probe was never wired in {}: call dlaTrack(<T>) in setup and run it again",
+                    m.harness
+                ),
+                None => String::new(),
+            },
         };
         Some(format!("Targeted: {}{tail}", list.join(", ")))
     }

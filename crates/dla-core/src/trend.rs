@@ -171,6 +171,10 @@ pub enum Verdict {
     Constant,
     /// The harness has a probe for the finding and the series has no column for it.
     NotLoaded,
+    /// The harness has a probe for the finding and the probe read nothing because it was never
+    /// wired to an object to read (a Go field probe with no tracked object, or a tracked field
+    /// with no readable size). The code may or may not have run: not measured. It is not a miss.
+    NotWired,
     /// No probe: the function enclosing the site or a writer ran.
     Executed,
     /// No probe: none of those functions ran.
@@ -191,6 +195,7 @@ impl Verdict {
             Self::GrewUntied => "grew_untied",
             Self::Constant => "constant",
             Self::NotLoaded => "not_loaded",
+            Self::NotWired => "not_wired",
             Self::Executed => "executed",
             Self::NotExecuted => "not_executed",
             Self::WriterNotExecuted => "writer_not_executed",

@@ -2,7 +2,7 @@
 //!
 //! The targets are the findings the series' harness declared (`--probe`, `--next`) and every
 //! finding an automatic probe of the harness stands for. Per finding, the first that applies:
-//! `grew`, `changed`, `constant`, `not_loaded`, then (no probe) `executed` or `not_executed`
+//! `grew`, `changed`, `constant`, `not_loaded` (or `not_wired`: a Go field probe nothing was tracked for), then (no probe) `executed` or `not_executed`
 //! from the run's coverage, else `unknown`.
 
 use std::{collections::BTreeMap, fs, path::Path};
@@ -543,8 +543,9 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 type_name,
                 field,
             } => {
-                // A Go field probe is read from tracked objects: the series says why it
-                // could not be (nothing tracked, or a field with no length).
+                // Only Go has a probe that is read from objects the driver must register; the
+                // other runtimes read what the process holds, so "no column" there means the
+                // code never loaded. Here it means the probe was never wired.
                 let path = format!("{package_dir}.{type_name}.{field}");
                 let why = inp
                     .series
@@ -554,19 +555,24 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                     .map_or_else(
                         || {
                             format!(
-                                "no tracked object of type {type_name}: call dlaTrack(<your {type_name}>) in setup"
+                                "{}{type_name}: call dlaTrack(<your {type_name}>) in setup",
+                                dla_core::harness::GO_UNTRACKED_MARK
                             )
                         },
                         str::to_owned,
                     );
-                return make(
-                    Verdict::NotLoaded,
-                    None,
+                let detail = if why.starts_with(dla_core::harness::GO_UNTRACKED_MARK) {
                     format!(
-                        "probe {} ({path}) has no column: its size was never read ({why}), so this target is not measured, only possibly executed",
+                        "probe {} ({path}) was never wired: {why}; its size was not read, so this target is not measured (the code may have run)",
                         p.id
-                    ),
-                );
+                    )
+                } else {
+                    format!(
+                        "probe {} ({path}) could not read the field ({why}); its size was not read, so this target is not measured (the code may have run)",
+                        p.id
+                    )
+                };
+                return make(Verdict::NotWired, None, detail);
             }
         };
         return make(
