@@ -16,8 +16,9 @@ targets as "not reached".
 - The Go and Rust coverage process is cached per driver digest, step and key mode under
   `harness/<H>/cov` and reused by later runs and alloc-tests while the driver, its toolchain and the
   sources it builds are unchanged. The longer coverage run is taken only while the target's writer
-  lines are all zero, once per driver, units and target, and only a clean one is kept. A stopped run
-  leaves no earlier profile behind. `--no-cover-cache` turns the cache off.
+  lines are all zero, once per driver, units and target; only a clean one is kept and a failed one is
+  not tried again. A stopped driver keeps no profile of an earlier driver. `--no-cover-cache` turns
+  the cache off.
 - A driver whose dump holds all planned checkpoints gets an exit grace (3 times its run time, 10 to
   120 s, at least 60 s when it writes at exit) and is then stopped; its series stays complete and the
   limitation says how long it hung and where its stack is. On Unix the runtime is asked for a stack

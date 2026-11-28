@@ -4271,3 +4271,9 @@ unattended run at a time and no builder beside it.
   one review + refix of serious. Fixes are UNSTAGED.
 - Deleted /root/.cache/uv (disk 1.3 -> 1.7 GB). target/debug/build is 14G of stale hash dirs; not touched (refusal rule).
 - Next: own checks, snapshot (no skip ci), CI waiter, main, preview.20, then launch AC (u187/ac-build.js).
+- Fix pass waeervu3c done: all 14 fixed (review: 2 minor left; I added --no-cover-cache to the failed-longer note;
+  Unrecorded not_wired still settles, honest text, accepted). Me: "libuv handles:" label -> "event loop handles:";
+  AB2 VERIFY row merged to 5 cells. Local: fmt, clippy 3 crates, lib tests (423/418/295), inconclusive 19, cli targets
+  queue/focus/go_batch/go_field_probe/writer_lines/skill_text/reduced_record/intervene, harness_run 69, schema ok.
+- Snapshot 0f68855 (CI on). Waiter bfsmyldw9 -> u188/ci. commit-message-53.txt drafted. If green: commit tree to main,
+  push main + dev branch, version preview.20, release, rig refresh, then AC.
