@@ -3333,3 +3333,243 @@ func TestASawToothIsNotContinuedAtTheSlopeOfOneTooth(t *testing.T) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// The cache of the coverage processes of a Go driver
+
+/// The Go driver fixture with a finding whose writer line (`target/target.go:10`, in a function
+/// the driver never calls) counts 0, so a longer coverage process is planned. The driver is also
+/// kept under `driver/` (its digest is the cache key) and copied into the scratch copy by the
+/// build step, which `cp -p` keeps from touching the files again. `go` is a wrapper that counts
+/// the coverage processes (the calls with `-coverprofile`) in `counter` and, with `behave` text,
+/// changes what they do: see [`cover_wrapper`].
+fn cover_cache_fixture() -> (Fx, HarnessManifest, PathBuf, PathBuf) {
+    let (fx, mut m, _) = go_driver_cover_fixture(false);
+    let driver_dir = fx.hdir.join("driver");
+    fs::create_dir_all(&driver_dir).unwrap();
+    let src = driver_dir.join("zz_dla_driver_test.go");
+    fs::copy(fx.work.join("drv/zz_dla_driver_test.go"), &src).unwrap();
+    m.build = Some(spec(&[
+        "sh",
+        "-c",
+        &format!(
+            "cp -p '{}' '{}'",
+            src.display(),
+            fx.work.join("drv/zz_dla_driver_test.go").display()
+        ),
+    ]));
+    let counter = fx.hdir.join("go-calls.txt");
+    let wrapper = fx.hdir.join("go-wrapper.sh");
+    m.run.argv[0] = wrapper.to_string_lossy().into_owned();
+    m.targets = vec![FindingId::new(1)];
+    write_manifest(&fx, &m);
+    let mut l = Ledger::load(&fx.ctx.run_dir).unwrap();
+    l.add_evidence(dla_core::NewEvidence {
+        source: dla_core::evidence::Source::Repo {
+            commit: "abc".into(),
+            path: None,
+        },
+        tool: dla_core::evidence::Tool {
+            name: "test".into(),
+            version: "0".into(),
+        },
+        authority: dla_core::Authority::Static,
+        kind: dla_core::EvidenceKind::StaticHit,
+        result: serde_json::json!({"n": 1}),
+        raw: None,
+        coverage: Default::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    l.add_finding(dla_core::NewFinding::new(
+        dla_core::Origin::parse("census").unwrap(),
+        vec![dla_core::ids::EvidenceId::new(1)],
+    ))
+    .unwrap();
+    l.annotate(
+        &FindingId::new(1),
+        vec!["target/target.go:10".into()],
+        vec![],
+        None,
+    )
+    .unwrap();
+    (fx, m, wrapper, counter)
+}
+
+/// Writes the `go` stand-in. Every call with `-coverprofile` adds a line to `counter`. `extra` is
+/// shell text run for those calls before the real `go`; it may `exit`. The real `go` does the
+/// rest, unless `extra` ended the call.
+fn cover_wrapper(wrapper: &Path, counter: &Path, extra: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Command::new("sh")
+        .args(["-c", "command -v go"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let text = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*-coverprofile*)\n  echo \"$*\" >> '{}'\n  prof=\"\"; prev=\"\"\n  for a in \"$@\"; do [ \"$prev\" = \"-coverprofile\" ] && prof=\"$a\"; prev=\"$a\"; done\n  real='{real}'\n  {extra}\n  ;;\nesac\nexec '{real}' \"$@\"\n",
+        counter.display()
+    );
+    fs::write(wrapper, text).unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn processes(counter: &Path) -> usize {
+    fs::read_to_string(counter).map_or(0, |t| t.lines().count())
+}
+
+fn has_note(out: &RunOutput, text: &str) -> bool {
+    out.limitations.iter().any(|l| l.contains(text))
+}
+
+fn sidecar(fx: &Fx) -> serde_json::Value {
+    let text = fs::read_to_string(fx.hdir.join("cov/p1-fresh-cover.key.json")).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn a_second_run_of_the_same_go_driver_reuses_the_coverage_and_a_changed_driver_does_not() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    cover_wrapper(&wrapper, &counter, "");
+    let profile = fx.hdir.join("cov/p1-fresh-cover.out");
+    let opts = RunOptions::default();
+    // Run 1: the first process, then the longer one (the writer line did not run in a step).
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was taken again at"),
+        "{:?}",
+        out.limitations
+    );
+    let key = sidecar(&fx);
+    assert!(key["longer_asked"].as_u64().unwrap() > 0, "{key}");
+    let bytes = fs::read(&profile).unwrap();
+    // Run 2: same driver, nothing is taken again; the record says so and keeps the earlier note.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was reused from an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        has_note(
+            &out,
+            "from an earlier run: the coverage of p1-fresh-cover was taken again"
+        ),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        has_note(&out, "still counted 0 in the cached coverage"),
+        "{:?}",
+        out.limitations
+    );
+    assert_eq!(fs::read(&profile).unwrap(), bytes);
+    // Run 3: an edited driver is a new key.
+    let src = fx.hdir.join("driver/zz_dla_driver_test.go");
+    let mut text = fs::read_to_string(&src).unwrap();
+    text.push_str("\n// edited\n");
+    fs::write(&src, text).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
+    assert!(
+        has_note(
+            &out,
+            "the cached coverage of p1-fresh-cover was not used: the driver changed"
+        ),
+        "{:?}",
+        out.limitations
+    );
+    // Run 4: more rounds ask for more units than the longer run took: only that one is taken
+    // again, the first process is not.
+    let more = RunOptions {
+        iterations: Some(5),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &more).unwrap();
+    assert_eq!(processes(&counter), 5, "{:?}", out.limitations);
+    // Run 5: the flag takes both again.
+    let fresh = RunOptions {
+        no_cover_cache: true,
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &fresh).unwrap();
+    assert_eq!(processes(&counter), 7, "{:?}", out.limitations);
+    assert!(!has_note(&out, "was reused"), "{:?}", out.limitations);
+}
+
+#[test]
+fn a_first_run_that_exited_nonzero_or_a_longer_run_that_failed_is_not_cached_as_done() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    let opts = RunOptions::default();
+    // Every coverage process exits 1 after the real go ran: nothing is kept.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "\"$real\" \"$@\" >/dev/null 2>&1; exit 1",
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        !fx.hdir.join("cov/p1-fresh-cover.key.json").exists(),
+        "{:?}",
+        out.limitations
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
+    // The first process is clean and the longer one fails: the first profile is kept, and the
+    // longer run is tried again at the next run.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "case \"$prof\" in *-long.out.tmp) exit 1;; esac",
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
+    assert_eq!(sidecar(&fx)["longer_asked"], 0, "{:?}", out.limitations);
+    cover_wrapper(&wrapper, &counter, "");
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 7, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was reused from an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(sidecar(&fx)["longer_asked"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn a_longer_run_the_driver_cut_short_is_taken_again_for_the_units_it_did_not_do() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    // The longer process does 12 units of the 30 asked (a driver lowers its step to fit the time
+    // limit) and exits 0 with a profile in which the writer line still counts 0.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "case \"$prof\" in *-long.out.tmp)\n    printf 'mode: set\\nexample.com/a/target/target.go:10.2,10.10 1 0\\n' > \"$prof\"\n    printf '{\"dla_harness\":1,\"runtime\":\"go\",\"phase\":\"checkpoint\",\"x\":12}\\n' > \"$DLA_HARNESS_OUT\"\n    exit 0;;\nesac",
+    );
+    let opts = RunOptions::default();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "the driver did 12 units"),
+        "{:?}",
+        out.limitations
+    );
+    assert_eq!(sidecar(&fx)["longer_asked"], 12);
+    // The same request asks for more than was done: the longer process runs again.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 3, "{:?}", out.limitations);
+    assert!(!has_note(&out, "not taken again"), "{:?}", out.limitations);
+}

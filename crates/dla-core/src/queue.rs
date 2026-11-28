@@ -1537,6 +1537,11 @@ pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
     let _ = run_id;
     let focus = if q.focus && q.missed.is_empty() && !q.second.is_empty() {
         " The next batch is a second look: one flat run of one driver settled these candidates, and budget is left, so they get a harness of their own (3 targets at most) with a different driver (other call orders, objects derived from derived objects, failing and cancelling paths, overlapping lifetimes) and a VARIES.txt line per target; `dla harness run` refuses hooks equal to an earlier harness's."
+    } else if q.focus
+        && !q.missed.is_empty()
+        && q.missed.values().all(|m| m.verdict == Verdict::NotWired)
+    {
+        " The next batch is a focus batch: the best-ranked pending candidate was not measured, its probe was never wired: call dlaTrack(<your T>) in setup of the driver and run again (at most 3 targets, no siblings)."
     } else if q.focus {
         " The next batch is a focus batch: the best-ranked pending candidate was missed by an earlier harness, so it gets a harness of its own (at most 3 targets, no siblings); a target no driver can reach is given up only with a reason: dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\"."
     } else {
@@ -1856,6 +1861,32 @@ mod tests {
         trend::{TargetVerdict, TrendReport},
     };
     use serde_json::json;
+
+    #[test]
+    fn the_steps_of_a_focus_batch_of_unwired_targets_say_the_probe_was_never_wired() {
+        let miss = |verdict| Miss {
+            harness: "H1".into(),
+            verdict,
+            detail: String::new(),
+            writers: Vec::new(),
+        };
+        let mut q = RuntimeQueue {
+            runtime: "go".into(),
+            focus: true,
+            ..RuntimeQueue::default()
+        };
+        q.missed.insert(FindingId::new(1), miss(Verdict::NotWired));
+        let text = steps(&q, "r");
+        assert!(
+            text.contains("its probe was never wired") && !text.contains("missed by an earlier"),
+            "{text}"
+        );
+        // A real miss among them keeps the usual words.
+        q.missed
+            .insert(FindingId::new(2), miss(Verdict::NotExecuted));
+        let text = steps(&q, "r");
+        assert!(text.contains("missed by an earlier harness"), "{text}");
+    }
 
     /// A run directory with a ledger of findings `(origin, site, lang)`, harnesses and
     /// trend reports written by the caller.

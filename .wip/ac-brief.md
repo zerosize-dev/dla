@@ -48,11 +48,10 @@ and `critique.problems`; the critique wins. Re-check every line number: round AB
 3. CAPTIME (design-captime.json): a capture run's final round and retention record are taken before the kill.
 4. STUCK (design-stuck.json): a capture item the tool failed twice with the current driver is parked, stays in the
    final gate, and leaves the stop hook's demand list while other work can be measured.
-5. PYLINES (design-pylines.json): Python counts the adding writer lines of listed targets.
-6. QOWNER (design-qowner.json): the queue uses sibling and test-loop evidence to direct drivers; it never settles
-   a finding as flat from it.
+Not in this round (round AD, later): PYLINES (design-pylines.json) and QOWNER (design-qowner.json). Do not build
+them; keep the shared owner helper of change 1 reusable, since QOWNER needs it.
 
-Order: 1, 2, 3, 4, 5, 6 (1 and 2 share the probe code; 3 builds on AB's exit rule).
+Order: 1, 2, 3, 4 (1 and 2 share the probe code; 3 builds on AB's exit rule).
 
 ## Checks each builder runs
 

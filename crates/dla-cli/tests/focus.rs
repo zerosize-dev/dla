@@ -424,5 +424,12 @@ fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
         "{}",
         o.text
     );
+    // The close-rest list says the same for the pending target.
+    let out = r.ok(&["ledger", "close-rest"]);
+    let left = out["left"].to_string();
+    assert!(
+        left.contains("not measured: the probe was never wired") && left.contains("dlaTrack"),
+        "{left}"
+    );
     let _ = ids;
 }

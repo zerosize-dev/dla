@@ -542,10 +542,18 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
                 .setup_hold(&f.id)
                 .map(|h| format!("{}. Then: ", queue::setup_hold_sentence(&f.id, &h, None)))
                 .unwrap_or_default();
+            // A probe that was never wired is not measured: say so, with the fix.
+            let unwired = match (ix.missed_in(&f.id), ix.wiring_miss(&f.id)) {
+                (None, Some(m)) => format!(
+                    "not measured: the probe was never wired in {}, call dlaTrack(<your T>) in setup of the driver and run it again. Then: ",
+                    m.harness
+                ),
+                _ => String::new(),
+            };
             left.push((
                 f.id.to_string(),
                 format!(
-                    "pending in the {} queue: {gated}{held}{cmd}",
+                    "pending in the {} queue: {unwired}{gated}{held}{cmd}",
                     runtime.unwrap_or_default()
                 ),
             ));
