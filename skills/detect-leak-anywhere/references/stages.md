@@ -749,3 +749,13 @@ A finding a passed growth column points at is not closed without an alloc-test (
 The growing columns of one capture summary (`dla summarize alloc-stack-diff`, type and histogram diffs, heap graphs: series of source kind `dump`) that passed the capture rule and tie to no finding are one action per trend, not one each: `N growing column(s) of the capture summary T (shape) passed its gate and are tied to no finding; the largest: a, b, c`, with one `dla ledger add --origin growth-series --evidence E`. `dla trend` judges such a series by the capture rule `dla summarize` used (three captures are enough; a count column of one block whose bytes grew reads `resized`), so E is a record whose gate passed; the finding takes the site of its largest passing column, stands for the evidence (both its byte and its count columns) and the report lists the other columns under it (`Also growing in the same capture`). The series names the harness every capture lay under, so `dla alloc-test <that harness> --finding <the finding>` is accepted; when that harness is a hook driver and the finding was made from the series (or the driver was made for it), the finding is a lead, and closing it `unresolved` by text (`inconclusive`, `not_exercised`) is refused with `growth-not-measured` while the budget is above its floor. When a finding the evidence ties to was decided by an alloc-test, the other stacks of that evidence are its context and need nothing. Columns of measured series keep one item each.
 
 A unit that calls the holder's own writer is read as `grown only by calling the registration function itself` only when the census says every writer site runs at start-up or in an initialiser. A writer the census does not read so (a handler, a function a run-time caller reaches with a key from a parameter) is a public entry: its growth through the driver is `reproduced through the public API`. With no census facts on the writer sites the trigger is `not checked`.
+
+### A probe that was never wired (`not_wired`)
+
+`not_wired` is a reading of its own: a Go field probe read nothing because no object of its type
+was tracked (`dlaTrack`), or the field has no size. It is not a miss and not "not reached": the
+target was NOT MEASURED. It does not feed the two-driver rule and it is never rescued to
+`executed`. `dla harness run` prints `PROBE NOT WIRED` first. Call `dlaTrack(<your T>)` in setup of
+the same driver and run the harness again; a pending not-wired target goes to a focus batch, and
+two runs of different drivers that both read it `not_wired` settle it as unresolved, "not
+measured: the probe was never wired".

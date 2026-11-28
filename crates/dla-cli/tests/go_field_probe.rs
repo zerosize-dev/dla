@@ -240,7 +240,7 @@ fn tracked_fields_read_grew_an_untracked_one_says_so_and_alloc_test_does_not_rea
     }
     // A sync.Map has no length: its size is unknown, the verdict says so and is no `executed`.
     let t = verdict(&v, &seen);
-    assert_eq!(t["verdict"], "not_loaded", "{t}");
+    assert_eq!(t["verdict"], "not_wired", "{t}");
     assert!(
         t["detail"].as_str().unwrap().contains("has no length"),
         "{t}"
@@ -257,9 +257,16 @@ fn tracked_fields_read_grew_an_untracked_one_says_so_and_alloc_test_does_not_rea
     ]);
     r.fill("H2", false, true);
     let ran = r.ok(&["harness", "run", "H2", "--mode", "both"]);
+    // The run says at once which call is missing, as its first line.
+    let first = ran["_attention"][0].as_str().unwrap_or_default();
+    assert!(first.starts_with("PROBE NOT WIRED"), "{ran}");
+    assert!(
+        first.contains("Server") && first.contains("dlaTrack"),
+        "{first}"
+    );
     let v = r.verdicts(ran["summary"]["series"][0].as_str().unwrap());
     let t = verdict(&v, &status);
-    assert_eq!(t["verdict"], "not_loaded", "{t}");
+    assert_eq!(t["verdict"], "not_wired", "{t}");
     assert!(
         t["detail"]
             .as_str()
@@ -315,4 +322,20 @@ fn an_entry_path_harness_carries_the_same_field_probes() {
             .any(|p| p["target"]["kind"] == "go-field" && p["target"]["field"] == "statusMap"),
         "{probes}"
     );
+}
+
+/// The Go templates carry the text the trend and the run warning look for: if the words drift,
+/// an unwired probe would read as something else.
+#[test]
+fn both_go_templates_carry_the_untracked_object_mark() {
+    for t in ["zz_dla_driver_test.go.tmpl", "zz_dla_harness_test.go.tmpl"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../harness/go")
+            .join(t);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(dla_core::harness::GO_UNTRACKED_MARK),
+            "{t} lacks the mark"
+        );
+    }
 }

@@ -374,9 +374,23 @@ fn a_focus_batch_stays_inside_one_package() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|t| t["verdict"] == "not_loaded"),
+                .all(|t| t["verdict"] == "not_loaded" || t["verdict"] == "not_wired"),
             "{trend}"
         );
+        // A target whose probe was never wired is named first, with the call that is missing.
+        if trend["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["verdict"] == "not_wired")
+        {
+            let first = trend["next"][0].as_str().unwrap();
+            assert!(
+                first.starts_with("not measured, probe never wired: ")
+                    && first.contains("dlaTrack"),
+                "{trend}"
+            );
+        }
         missed.push(h);
     }
     // The best-ranked pending candidate (a health field) was missed: the batch is a focus

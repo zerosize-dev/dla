@@ -559,6 +559,11 @@
           "const": "not_loaded"
         },
         {
+          "description": "The harness has a probe for the finding and the probe read nothing because it was never\nwired to an object to read (a Go field probe with no tracked object, or a tracked field\nwith no readable size). The code may or may not have run: not measured. It is not a miss.",
+          "type": "string",
+          "const": "not_wired"
+        },
+        {
           "description": "No probe: the function enclosing the site or a writer ran.",
           "type": "string",
           "const": "executed"

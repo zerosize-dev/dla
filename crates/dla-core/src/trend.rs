@@ -549,6 +549,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_not_wired_verdict_is_its_own_name_in_json_and_the_schema() {
+        assert_eq!(
+            serde_json::to_string(&Verdict::NotWired).unwrap(),
+            "\"not_wired\""
+        );
+        assert_eq!(Verdict::NotWired.as_str(), "not_wired");
+        let back: Verdict = serde_json::from_str("\"not_wired\"").unwrap();
+        assert_eq!(back, Verdict::NotWired);
+        let schema = serde_json::to_string(&schemars::schema_for!(TrendReport)).unwrap();
+        assert!(schema.contains("not_wired"), "{schema}");
+    }
+
+    #[test]
     fn a_probe_column_ties_to_the_owner_of_a_finding() {
         assert!(probe_column_matches_owner(
             "probe:Audit.trail",

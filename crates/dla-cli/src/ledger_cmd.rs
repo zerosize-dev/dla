@@ -937,6 +937,26 @@ fn refuse_target_pending(
     };
     let (left, total) = q.minutes.unwrap_or((0, 0));
     // A candidate a harness missed waits for a harness of its own (a focus harness).
+    if let Some(m) = q.missed.get(id)
+        && m.verdict == dla_core::trend::Verdict::NotWired
+    {
+        // The probe read nothing because it was never wired: not measured, not "not reached".
+        return Err(Failure::refuse(
+            core_codes::TARGET_PENDING,
+            format!(
+                "{id} cannot be closed with {reason}: it is ranked {rank} (tier {tier}) among the {runtime} candidates; not measured: the probe was never wired in {} ({}); {left} of {total} budget minutes remain.",
+                m.harness, m.detail
+            ),
+            format!(
+                "the driver of {} with the object of its type tracked in setup, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                m.harness
+            ),
+            format!(
+                "not measured: the probe was never wired, call dlaTrack(<your T>) in the setup of the driver of {}, dla harness run {} --mode both, dla trend S<n>; the second try with a changed driver that still reads nothing settles it as unresolved, not measured",
+                m.harness, m.harness
+            ),
+        ));
+    }
     if let Some(m) = q.missed.get(id) {
         return Err(Failure::refuse(
             core_codes::TARGET_PENDING,

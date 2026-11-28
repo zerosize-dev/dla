@@ -248,3 +248,9 @@ Moves that feel like progress and are not. Where a gate also refuses the move, i
 | A finding explains why memory is high, but nothing grows. | Record it as the `N-*` sibling, or an UNCLASSIFIED note; never confirm it as a leak. |
 | No closing reason fits. | Take the nearest real one (what was not reached, or what blocked it) with a remedy; never `time_budget` while more than the floor is left. |
 | Print the class path with Gradle, Maven or `java -cp` to run a JVM harness. | `dla harness run` resolves it; on a build failure follow references/jvm.md. |
+
+## A target that read `not_wired`
+
+`not_wired` is not a miss: its probe never read the holder (nothing was tracked, or the field has
+no size). A close is refused with the fix "not measured: call dlaTrack(<your T>) in setup of the
+driver, run the harness again". It is not a reason to close by itself.

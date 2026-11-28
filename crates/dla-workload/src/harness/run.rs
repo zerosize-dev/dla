@@ -4553,6 +4553,44 @@ fn run_loaded(
     ))
 }
 
+/// The probes of a series that read nothing for want of a tracked object: `(probe path, type)`,
+/// from the limitations `probe <path>: no tracked object of type <T>: ...`.
+pub fn unwired_probes(limitations: &[String]) -> Vec<(String, String)> {
+    let mark = format!(": {}", dla_core::harness::GO_UNTRACKED_MARK);
+    limitations
+        .iter()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("probe ")?;
+            let (path, after) = rest.split_once(&mark)?;
+            let ty = after.split(':').next()?.trim();
+            (!ty.is_empty()).then(|| (path.to_owned(), ty.to_owned()))
+        })
+        .collect()
+}
+
+/// The attention line for listed probes that had no tracked object, or `None`.
+fn unwired_probe_line(out: &RunOutput, harness: &str) -> Option<String> {
+    let probes = unwired_probes(&out.limitations);
+    if probes.is_empty() {
+        return None;
+    }
+    let mut types: Vec<&str> = Vec::new();
+    for (_, t) in &probes {
+        if !types.contains(&t.as_str()) {
+            types.push(t);
+        }
+    }
+    Some(clip(
+        &format!(
+            "PROBE NOT WIRED: add dlaTrack(<your {}>) in dlaSetup, then dla harness run {harness} again ({} listed probe(s) have no tracked object: {})",
+            types[0],
+            probes.len(),
+            types.join(", ")
+        ),
+        160,
+    ))
+}
+
 /// What the first bytes of `dla harness run` say, at most 3 lines of under about 160 characters,
 /// each starting with what to do: a detector hit with its site, a series too short for the gate
 /// (or one the process did not finish) and a driver that lowered its step or found the unit too
@@ -4566,6 +4604,11 @@ pub fn attention_lines(
 ) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let first_series = out.series.first().map(String::as_str).unwrap_or("S<n>");
+    // First: a listed probe with no tracked object read nothing, so the trend would say
+    // `not_wired`. The fix is one line in the driver, so the run says it at once.
+    if let Some(l) = unwired_probe_line(out, &manifest.id) {
+        lines.push(l);
+    }
     if let Some(hit) = out
         .detectors
         .iter()
@@ -4728,6 +4771,59 @@ mod test_hooks {
 mod tests {
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn listed_probes_with_no_tracked_object_make_the_first_attention_line() {
+        let limits = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let found = super::unwired_probes(&limits(&[
+            "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+            "probe pkg.Cache.d: type sync.Map has no length",
+            "the unit is too slow",
+        ]));
+        assert_eq!(
+            found,
+            [
+                ("pkg.Cache.a".to_owned(), "Cache".to_owned()),
+                ("pkg.Cache.b".to_owned(), "Cache".to_owned()),
+                ("pkg.Pool.c".to_owned(), "Pool".to_owned()),
+            ]
+        );
+        assert!(super::unwired_probes(&limits(&["the unit is too slow"])).is_empty());
+        // The line comes first, names each type once, and survives the cut to three lines.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        let m = tests_support::manifest();
+        let out = RunOutput {
+            series: vec!["S1".into()],
+            points: 5,
+            modes: vec![KeyMode::Fresh],
+            detectors: vec![
+                json!({"lib": "node", "text": "x", "site": "src/a.js:9", "sites": [{"site": "src/a.js:9", "count": 11}]}),
+            ],
+            limitations: limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+                "the driver lowered its step from 90 to 30 units per round after round 1: slow",
+            ]),
+            ..RunOutput::default()
+        };
+        let lines = attention_lines(&m, &out, 9, &ledger, &dir.path().join("none.json"));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("PROBE NOT WIRED: add dlaTrack(<your Cache>)")
+                && lines[0].contains("3 listed probe(s)")
+                && lines[0].contains("Cache, Pool"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("dla harness run") && lines[0].contains("dlaTrack(<your Cache>)"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.len() <= 160), "{lines:?}");
+    }
 
     #[test]
     fn the_allocation_stack_points_of_a_rust_driver_are_geometric() {

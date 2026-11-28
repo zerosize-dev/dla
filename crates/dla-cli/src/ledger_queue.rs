@@ -173,12 +173,25 @@ pub fn list(ctx: &Ctx, a: ListArgs) -> Res<String> {
                 Why::Moved => "growth",
                 Why::Executed => "executed",
                 Why::NotReached => "not_reached",
+                Why::NotWired => "not_wired",
             });
+            if why == Why::NotWired {
+                e["not_wired_in"] = json!(format!(
+                    "{}: the probe was never wired (no tracked object), so nothing was measured: not measured, not \"not reached\"",
+                    ix.wiring_harnesses(id).join(" and ")
+                ));
+            }
             if let Some(h) = ix.not_reached_in(id) {
                 e["not_reached_in"] = json!(format!(
                     "missed by two different drivers, the focused harness {h} among them"
                 ));
             }
+        } else if let (None, Some(m)) = (ix.missed_in(id), ix.wiring_miss(id)) {
+            // Read by a probe that was never wired: not a miss. The fix is in the driver.
+            e["wiring"] = json!(format!(
+                "pending: not measured, the probe was never wired in {}: call dlaTrack(<your T>) in setup of the driver and run {} again",
+                m.harness, m.harness
+            ));
         } else if let Some(m) = ix.missed_in(id) {
             // Missed once: it waits for a focus harness.
             e["missed_in"] = json!(format!(
@@ -367,6 +380,9 @@ fn default_remedy(
         Some(Verdict::Constant) => "its holder did not change".to_owned(),
         Some(Verdict::NotLoaded) => {
             "its probe never loaded: the workload did not import its module".to_owned()
+        }
+        Some(Verdict::NotWired) => {
+            "its probe was never wired (nothing was tracked, or the field has no size): not measured, call dlaTrack(<your T>) in setup of the driver".to_owned()
         }
         Some(Verdict::NotExecuted) => "its code did not run".to_owned(),
         Some(Verdict::WriterNotExecuted) => {

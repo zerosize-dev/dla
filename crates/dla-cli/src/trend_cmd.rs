@@ -821,8 +821,32 @@ fn missed_targets_entry(
         .filter(|v| v.declared && dla_core::queue::is_miss(v.verdict))
         .map(|v| v.finding.to_string())
         .collect();
+    // A probe that was never wired measured nothing: that comes first, with its own fix.
+    let unwired: Vec<String> = verdicts
+        .iter()
+        .filter(|v| v.declared && v.verdict == dla_core::trend::Verdict::NotWired)
+        .map(|v| v.finding.to_string())
+        .collect();
+    let unwired_note = if unwired.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "not measured, probe never wired: {}{}: call dlaTrack(<your T>) in setup of the driver, run {h} again. ",
+            unwired
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if unwired.len() > 8 {
+                format!(" and {} more", unwired.len() - 8)
+            } else {
+                String::new()
+            }
+        )
+    };
     if missed.is_empty() {
-        return None;
+        return (!unwired_note.is_empty()).then(|| unwired_note.trim_end().to_owned());
     }
     let shown: Vec<&str> = missed.iter().take(8).map(String::as_str).collect();
     let more = if missed.len() > 8 {
@@ -852,7 +876,7 @@ fn missed_targets_entry(
         format!("{}. ", held.join(". "))
     };
     Some(format!(
-        "{held}{h} missed {} target(s): {}{more}; give them a harness of their own (3 at most): dla harness gen --lang {} --driver --next",
+        "{unwired_note}{held}{h} missed {} target(s): {}{more}; give them a harness of their own (3 at most): dla harness gen --lang {} --driver --next",
         missed.len(),
         shown.join(", "),
         m.runtime.as_str()

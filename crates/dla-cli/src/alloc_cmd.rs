@@ -1235,6 +1235,15 @@ pub(crate) fn harness_not_about(
     )
 }
 
+/// True when a probe read nothing (`not_loaded`, or `not_wired`: never wired to an object), so
+/// the verdict says nothing about whether the function ran and coverage is asked instead.
+fn probe_read_nothing(v: dla_core::trend::Verdict) -> bool {
+    matches!(
+        v,
+        dla_core::trend::Verdict::NotLoaded | dla_core::trend::Verdict::NotWired
+    )
+}
+
 /// How the run reads the line whose allocation-site count column is missing from the series.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LineRan {
@@ -1288,9 +1297,10 @@ fn absent_site_reading(
         executed: Some(&executed),
     };
     let mut verdict = crate::trend_cmd::verdicts::verdict_of(&inp, manifest, root);
-    // A probe of the module of the line that has no column (`not_loaded`) says the probe read
-    // nothing, not that the function never ran: the coverage of the run is asked directly.
-    if verdict.verdict == Verdict::NotLoaded {
+    // A probe of the module of the line that has no column (`not_loaded`, or `not_wired`: the
+    // probe was never wired to an object) says the probe read nothing, not that the function
+    // never ran: the coverage of the run is asked directly.
+    if probe_read_nothing(verdict.verdict) {
         let by_coverage = crate::trend_cmd::verdicts::coverage_of(&inp, root);
         if by_coverage.verdict == Verdict::Executed {
             verdict = by_coverage;
@@ -5173,6 +5183,19 @@ mod tests {
                            "type_name": "Server", "field": "statusMap"}}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_probe_that_was_never_wired_is_asked_of_coverage_like_one_that_never_loaded() {
+        assert!(probe_read_nothing(dla_core::trend::Verdict::NotLoaded));
+        assert!(probe_read_nothing(dla_core::trend::Verdict::NotWired));
+        for v in [
+            dla_core::trend::Verdict::Constant,
+            dla_core::trend::Verdict::NotExecuted,
+            dla_core::trend::Verdict::Unknown,
+        ] {
+            assert!(!probe_read_nothing(v), "{v:?}");
+        }
     }
 
     #[test]

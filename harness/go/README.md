@@ -174,7 +174,7 @@ name (generic instances count by the name before `[`) and writes a probe record
 reflection (`Len` works on an unexported field; no `unsafe`); a pointer or interface field is followed
 one level (nil is 0); a `sync.Map` or any type with no length gives no size and an `error` text. With no
 tracked object of the type the record carries `error`: "no tracked object of type T: call dlaTrack(<your
-T>) in setup"; `dla trend` then reads the target `not_loaded` with that reason. The engine holds the
+T>) in setup"; `dla trend` then reads the target `not_wired` with that reason (not measured, not a miss); `dla harness run` warns `PROBE NOT WIRED` on its first attention line, and one retry with a changed driver is allowed before the target is settled as not measured. The engine holds the
 tracked objects (`dlaTracked`), which keeps them alive for the rest of the process: track only
 long-lived objects. A field probe is only in the package the driver is in; the entry-path harness
 (`--entry`) uses the same driver and the same probes. The fields are read between rounds, never while a

@@ -399,16 +399,45 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
     } else if q.missed.is_empty() {
         String::new()
     } else {
-        let ids: Vec<String> = q.missed.keys().take(8).map(ToString::to_string).collect();
-        let more = q.missed.len().saturating_sub(8);
-        format!(
-            " Missed once: {}{}.",
-            ids.join(", "),
-            if more > 0 {
-                format!(" and {more} more")
-            } else {
+        let word = |unwired: bool| -> Vec<String> {
+            q.missed
+                .iter()
+                .filter(|(_, m)| (m.verdict == crate::trend::Verdict::NotWired) == unwired)
+                .take(8)
+                .map(|(f, _)| f.to_string())
+                .collect()
+        };
+        let (ids, unwired) = (word(false), word(true));
+        let count = |unwired: bool| {
+            q.missed
+                .values()
+                .filter(|m| (m.verdict == crate::trend::Verdict::NotWired) == unwired)
+                .count()
+        };
+        let part = |ids: &[String], n: usize, head: &str| {
+            if ids.is_empty() {
                 String::new()
+            } else {
+                format!(
+                    " {head}: {}{}.",
+                    ids.join(", "),
+                    if n > ids.len() {
+                        format!(" and {} more", n - ids.len())
+                    } else {
+                        String::new()
+                    }
+                )
             }
+        };
+        // A target whose probe was never wired was not measured: it is not "missed".
+        format!(
+            "{}{}",
+            part(
+                &unwired,
+                count(true),
+                "Not measured, the probe was never wired (call dlaTrack(<T>) in setup)"
+            ),
+            part(&ids, count(false), "Missed once")
         )
     };
     let lead = if test_batch {

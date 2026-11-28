@@ -1824,6 +1824,55 @@ mod tests {
     }
 
     #[test]
+    fn a_go_field_probe_that_read_nothing_is_not_wired_and_python_stays_not_loaded() {
+        let (s, _) = jvm_scene(json!([]));
+        let m = manifest(
+            json!([{"id": "P1", "finding": "F1", "site": "cache.go:3",
+                    "target": {"kind": "go-field", "package_dir": "pkg", "type_name": "Cache", "field": "items"}}]),
+            &["F1"],
+        );
+        let cols = || vec![Col::gauge("os.rss", &[5.0; 9])];
+        // Nothing tracked: the limitation says so (and with no limitation the same is said).
+        for lim in [
+            vec![
+                "probe pkg.Cache.items: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            ],
+            vec![],
+        ] {
+            let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
+            assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+            assert_eq!(v[0].verdict.as_str(), "not_wired");
+            assert!(v[0].detail.contains("was never wired"), "{}", v[0].detail);
+            assert!(v[0].detail.contains("not measured"), "{}", v[0].detail);
+            assert!(
+                v[0].detail.contains("dlaTrack(<your Cache>)"),
+                "{}",
+                v[0].detail
+            );
+        }
+        // A tracked field with no length is not wired to a size either.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(),
+            |_| {},
+            None,
+            &["probe pkg.Cache.items: type sync.Map has no length"],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("could not read the field"),
+            "{}",
+            v[0].detail
+        );
+        // A Python probe with no column still means the module never loaded.
+        let s = scene();
+        let m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        let v = verdicts(&s, &m, vec![Col::gauge("os.rss", &[5.0; 9])], |_| {});
+        assert_eq!(v[0].verdict, Verdict::NotLoaded, "{v:?}");
+    }
+
+    #[test]
     fn a_jvm_class_probe_whose_class_the_agent_says_is_not_loaded_stays_not_loaded() {
         let (s, m) = jvm_scene(json!(["shop.Cart"]));
         let said = "probe shop.Cart: class not loaded: shop.Cart";

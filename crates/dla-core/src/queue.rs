@@ -729,9 +729,7 @@ impl Index {
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|r| {
-                !r.entry
-                    && (r.hook_driver || r.test_loop)
-                    && r.verdict == Some(Verdict::NotWired)
+                !r.entry && (r.hook_driver || r.test_loop) && r.verdict == Some(Verdict::NotWired)
             })
             .collect()
     }
@@ -2618,6 +2616,173 @@ mod tests {
             &[(1, W)],
         );
         assert!(pending_of(&run.reload()).is_empty());
+    }
+
+    const NW: Verdict = Verdict::NotWired;
+
+    #[test]
+    fn a_not_wired_read_is_no_miss_and_settles_only_after_two_different_drivers() {
+        let (run, _) = Run::new(1);
+        let f1 = FindingId::new(1);
+        ran(
+            &run,
+            "H1",
+            &[1],
+            &hook_driver("a = 1", "u(1)"),
+            "S1",
+            &[(1, NW)],
+        );
+        let view = run.reload();
+        let ix = Index::of(&view);
+        // Not a miss: it never feeds the two-driver rule.
+        assert!(ix.missed_in(&f1).is_none());
+        assert!(ix.not_reached_in(&f1).is_none());
+        assert_eq!(ix.wiring_miss(&f1).unwrap().harness, "H1");
+        assert_eq!(ix.standing(&f1), Standing::Pending);
+        // It still goes to a focus batch, so it does not return to a broad one.
+        let q = &queues(&view, None)[0];
+        assert!(q.missed.contains_key(&f1), "{:?}", q.missed);
+        assert_eq!(q.missed[&f1].verdict, NW);
+        // The queue item says "not measured", not "missed once".
+        let item = crate::view::queue_item(q);
+        assert!(
+            item.description
+                .contains("Not measured, the probe was never wired")
+                && !item.description.contains("Missed once"),
+            "{}",
+            item.description
+        );
+        // The same driver again is not a retry with a changed driver.
+        ran(
+            &run,
+            "H2",
+            &[1],
+            &hook_driver("a = 1", "u(1)"),
+            "S2",
+            &[(1, NW)],
+        );
+        assert_eq!(Index::of(&run.reload()).standing(&f1), Standing::Pending);
+        // A changed driver that reads it not wired again settles it as not measured.
+        ran(
+            &run,
+            "H3",
+            &[1],
+            &hook_driver("a = 2", "u(1)"),
+            "S3",
+            &[(1, NW)],
+        );
+        let view = run.reload();
+        let ix = Index::of(&view);
+        assert_eq!(ix.standing(&f1), Standing::Settled(Why::NotWired));
+        assert!(ix.not_reached_in(&f1).is_none());
+        assert_eq!(ix.wiring_harnesses(&f1), ["H1", "H2", "H3"]);
+    }
+
+    #[test]
+    fn a_wired_reading_beats_the_not_wired_ones() {
+        let f1 = FindingId::new(1);
+        // Not wired twice, then a miss: one miss is not "not reached", and it is not "not wired".
+        let (run, _) = Run::new(1);
+        ran(
+            &run,
+            "H1",
+            &[1],
+            &hook_driver("a = 1", "u(1)"),
+            "S1",
+            &[(1, NW)],
+        );
+        ran(
+            &run,
+            "H2",
+            &[1],
+            &hook_driver("a = 2", "u(1)"),
+            "S2",
+            &[(1, NW)],
+        );
+        ran(
+            &run,
+            "H3",
+            &[1],
+            &hook_driver("a = 3", "u(1)"),
+            "S3",
+            &[(1, Verdict::NotExecuted)],
+        );
+        assert_eq!(Index::of(&run.reload()).standing(&f1), Standing::Pending);
+        // Then a wired run that executed: settled by that reading.
+        ran(
+            &run,
+            "H4",
+            &[1],
+            &hook_driver("a = 4", "u(1)"),
+            "S4",
+            &[(1, Verdict::Executed)],
+        );
+        assert_eq!(
+            Index::of(&run.reload()).standing(&f1),
+            Standing::Settled(Why::Executed)
+        );
+        // Growth settles it first.
+        ran(
+            &run,
+            "H5",
+            &[1],
+            &hook_driver("a = 5", "u(1)"),
+            "S5",
+            &[(1, Verdict::Grew)],
+        );
+        assert_eq!(
+            Index::of(&run.reload()).standing(&f1),
+            Standing::Settled(Why::Moved)
+        );
+    }
+
+    #[test]
+    fn the_queue_line_and_the_targeted_text_say_the_probe_was_never_wired() {
+        let (run, _) = Run::new(2);
+        ran(
+            &run,
+            "H1",
+            &[1, 2],
+            &hook_driver("a = 1", "u(1)"),
+            "S1",
+            &[(1, NW), (2, NW)],
+        );
+        let facts = ReportFacts::of(&run.reload()).unwrap();
+        let line = facts.line().unwrap();
+        assert!(
+            line.contains("not measured: the probe was never wired, retry pending 2"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("not reached") && !line.contains("missed"),
+            "{line}"
+        );
+        let t = facts.targeted(&FindingId::new(1)).unwrap();
+        assert!(t.contains("H1 not wired"), "{t}");
+        assert!(
+            t.contains("not measured: the probe was never wired in H1"),
+            "{t}"
+        );
+        assert!(!t.contains("not reached") && !t.contains("missed"), "{t}");
+        // F1 settles after a changed driver; F2 stays pending (its second run did not read it).
+        ran(
+            &run,
+            "H2",
+            &[1],
+            &hook_driver("a = 2", "u(1)"),
+            "S2",
+            &[(1, NW)],
+        );
+        let facts = ReportFacts::of(&run.reload()).unwrap();
+        let line = facts.line().unwrap();
+        assert!(
+            line.contains("not measured: the probe was never wired, settled unresolved 1")
+                && line.contains("retry pending 1"),
+            "{line}"
+        );
+        let t = facts.targeted(&FindingId::new(1)).unwrap();
+        assert!(t.contains("read not_wired by two drivers"), "{t}");
+        assert!(!t.contains("not reached"), "{t}");
     }
 
     #[test]
