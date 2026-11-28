@@ -343,6 +343,9 @@ pub(super) fn run_tool_points(
         let mut spec = pe.exec_spec(timeout, &command, &[]);
         spec.env = without_shim(std::mem::take(&mut spec.env));
         spec.sample = false;
+        // Tool runs are not asked for a stack and have no finish line.
+        spec.runtime = None;
+        spec.finish = None;
         let Some(program) = spec.argv.first().cloned() else {
             continue;
         };
@@ -631,6 +634,8 @@ fn print_report(
             sample: false,
             command: &command,
             vgdb: None,
+            finish: None,
+            runtime: None,
         },
     )?;
     out.processes += 1;

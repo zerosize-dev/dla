@@ -487,6 +487,54 @@ fn a_longer_coverage_run_records_the_units_the_driver_did_when_it_lowered_its_st
 }
 
 #[test]
+fn a_rust_cache_without_the_current_writer_line_is_taken_again() {
+    if !rust_ready() {
+        return;
+    }
+    let r = Proj::new(rust_threshold_project, "rust");
+    let gen_out = r.dla(&["harness", "gen", "--lang", "rust", "--driver", "--next"]);
+    let edit = r.p.join(gen_out.json["summary"]["edit"].as_str().unwrap());
+    fs::write(
+        &edit,
+        rust_fill(NO_SETUP, "ringed::submit(key as u32);")(fs::read_to_string(&edit).unwrap()),
+    )
+    .unwrap();
+    let hdir = r.run_dir.join("harness/H1");
+    let file = hdir.join("cov/p1-fresh-cover.rust.json");
+    let build_log = hdir.join("logs/p1-fresh-cover-build.log");
+    let run_said =
+        |series: &str| fs::read_to_string(hdir.join(format!("run-{series}.json"))).unwrap();
+    let first = r.run_series("H1");
+    assert!(run_said(&first).contains("was taken again at"));
+    assert!(hdir.join("cov/p1-fresh-cover.key.json").is_file());
+    let (stamp, built) = (mtime(&file), mtime(&build_log));
+    // The same driver: both modes reuse their profile; no build, no process.
+    let second = r.run_series("H1");
+    let said = run_said(&second);
+    assert_eq!(
+        said.matches("was reused from an earlier run of this driver")
+            .count(),
+        2,
+        "{said}"
+    );
+    assert!(said.contains("from an earlier run: the coverage of p1-fresh-cover was taken again"));
+    assert_eq!((mtime(&file), mtime(&build_log)), (stamp, built));
+    // A profile that lacks a writer line the targets have is not enough.
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(!doc["lines"].as_array().unwrap().is_empty(), "{doc}");
+    doc["lines"] = Value::Array(Vec::new());
+    fs::write(&file, doc.to_string()).unwrap();
+    let third = r.run_series("H1");
+    let said = run_said(&third);
+    assert!(
+        said.contains("the cached coverage of p1-fresh-cover was not used: it did not count every writer line of the targets"),
+        "{said}"
+    );
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(!doc["lines"].as_array().unwrap().is_empty(), "{doc}");
+}
+
+#[test]
 fn a_rust_writer_that_ran_in_one_step_is_not_counted_again() {
     if !rust_ready() {
         return;
@@ -702,6 +750,68 @@ fn a_go_writer_that_starts_after_a_threshold_is_counted_at_the_series_length() {
         .max()
         .unwrap();
     assert_eq!(units, did, "{said}");
+}
+
+/// The modification time of a file, as a stamp to compare.
+fn mtime(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{path:?}: {e}"))
+        .modified()
+        .unwrap()
+}
+
+#[test]
+fn a_go_threshold_writer_is_counted_after_the_cache_reuse_in_alloc_test() {
+    if !have("go", "version") {
+        return;
+    }
+    let r = Proj::new(go_threshold_project, "go");
+    let gen_out = r.dla(&["harness", "gen", "--lang", "go", "--driver", "--next"]);
+    let edit = r.p.join(gen_out.json["summary"]["edit"].as_str().unwrap());
+    fs::write(&edit, go_fill(false)(fs::read_to_string(&edit).unwrap())).unwrap();
+    let cov = r.run_dir.join("harness/H1/cov");
+    let count_of = |rec: &Value| {
+        rec["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["line"] == 24)
+            .unwrap_or_else(|| panic!("{rec}"))["count"]
+            .as_u64()
+            .unwrap()
+    };
+    let first = r.run_series("H1");
+    let count = count_of(&r.executed("H1", &first));
+    assert!(count > 0);
+    let profile = cov.join("p1-fresh-cover.out");
+    let (bytes, stamp) = (fs::read(&profile).unwrap(), mtime(&profile));
+    assert!(cov.join("p1-fresh-cover.key.json").is_file());
+    // The same driver again: both key modes reuse their profile and the line counts the same.
+    let second = r.run_series("H1");
+    assert_ne!(first, second);
+    let said = fs::read_to_string(r.run_dir.join(format!("harness/H1/run-{second}.json"))).unwrap();
+    assert_eq!(
+        said.matches("was reused from an earlier run of this driver")
+            .count(),
+        2,
+        "{said}"
+    );
+    assert!(
+        said.contains("from an earlier run: the coverage of p1-fresh-cover was taken again"),
+        "{said}"
+    );
+    assert_eq!(count_of(&r.executed("H1", &second)), count);
+    assert_eq!(mtime(&profile), stamp);
+    // An alloc-test of the finding asks for more rounds, but its writer line counted more than
+    // 0: no coverage process is taken again, and the line is still counted.
+    r.dla(&["alloc-test", "H1", "--finding", "F1"]);
+    assert_eq!(mtime(&profile), stamp);
+    assert_eq!(fs::read(&profile).unwrap(), bytes);
+    let latest: Value = serde_json::from_str(
+        &fs::read_to_string(r.run_dir.join("harness/H1/executed.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(count_of(&latest), count, "{latest}");
 }
 
 #[test]

@@ -68,6 +68,10 @@ file at generation time, so the variables are optional overrides):
 | `DLA_WARMUP` | number of leading warm-up rounds (they also write checkpoints; the series marks them) |
 | `DLA_ROUNDS` | measured rounds after the warm-up (`dla harness run` sets it to `--iterations` plus `--extra`); the driver runs `DLA_WARMUP + DLA_ROUNDS` rounds in total |
 | `DLA_REPEAT` | size of the repeated key space |
+| `DLA_EXIT_GRACE_SECS` | read by `dla harness run`, not by the process: the seconds a driver may take to exit after its last planned checkpoint before the runner stops it (default: three times the time to that checkpoint, 10 to 120 s, at least 60 s with a capture or the allocator shim). It moves the stop only; the timeout is never changed by it |
+| `DLA_STACK_FILE` | Node only, set by `dla harness run`: the file the agent's diagnostic report goes to when the runner sends `SIGUSR2` before it stops a process that did not exit |
+
+Before the runner stops a process (at its timeout, or at the finish line above) it asks the runtime for a stack and waits at most 3 s: Go and the JVM get `SIGQUIT` (they print goroutines or a thread dump), the Python agent registers `SIGQUIT` with `faulthandler` (it prints every thread and goes on), the Node agent turns on a report on `SIGUSR2` when `DLA_STACK_FILE` is set. Rust and native programs, and every program on Windows, are not asked.
 
 Captures (`DLA_CAPTURE`) are listed in a `captures` array of the record that triggered them:
 `{"kind":"heap","file":"heap-2.hprof","role":"heap dump (HPROF)","bytes":123,"ms":45}` (or

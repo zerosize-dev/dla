@@ -1788,8 +1788,27 @@ function iterFromEnv() {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Asks the runtime for a diagnostic report when the runner sends SIGUSR2 before it stops a
+ * process that did not exit. The report goes to DLA_STACK_FILE. Guarded: an old Node without
+ * the report API runs as before.
+ */
+function installReportOnSignal() {
+  try {
+    const file = env('DLA_STACK_FILE');
+    if (file === null || !process.report || process.platform === 'win32') return;
+    process.report.directory = path.dirname(file);
+    process.report.filename = path.basename(file);
+    process.report.signal = 'SIGUSR2';
+    process.report.reportOnSignal = true;
+  } catch (_) {
+    // A report on a signal is a help, never a reason to stop the run.
+  }
+}
+
 function init() {
   if (!ACTIVE) return;
+  installReportOnSignal();
   startCaptures();
   loadProbeSpecs();
   const { origSetInterval } = installTimers();

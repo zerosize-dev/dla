@@ -100,6 +100,13 @@ impl Cached {
     }
 }
 
+impl Cached {
+    /// The units the last longer run was asked for (not capped by what it did).
+    pub fn last_asked(&self) -> u64 {
+        self.longer.last().map_or(self.longer_asked, |l| l.asked)
+    }
+}
+
 /// What to do about a longer coverage run.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LongerPlan {
@@ -180,9 +187,12 @@ const SKIPPED_DIRS: [&str; 4] = [".git", "target", "node_modules", "cov-build"];
 /// Extensions of the files the stamp reads.
 const STAMPED: [&str; 7] = ["go", "rs", "mod", "sum", "toml", "lock", "work"];
 
-/// A stamp of the source files under `work`: relative path, size and modification time of each
-/// file of the kinds that decide what a coverage build covers. It catches an edited scratch
-/// copy; it is a stamp, not a content hash.
+/// The largest file the stamp reads; a larger one counts by size and modification time.
+const MAX_READ: u64 = 8 << 20;
+
+/// A stamp of the source files under `work`: path, size and content (or, for a large file,
+/// modification time) of each file of the kinds that decide what a coverage build covers. It
+/// catches an edited scratch copy.
 pub(super) fn work_stamp(work: &Path) -> String {
     let mut files: Vec<(String, u64, u128)> = Vec::new();
     let mut stack = vec![(work.to_path_buf(), 0u32)];
@@ -209,23 +219,33 @@ pub(super) fn work_stamp(work: &Path) -> String {
                         .map_or(0, |d| d.as_nanos());
                     (m.len(), t)
                 });
+                // A file that is read again and again with the same text (the harness copies
+                // its driver each run) keeps its stamp: a small file counts by its content, a
+                // large one by its size and modification time.
+                let fingerprint = if len <= MAX_READ {
+                    let mut c: u64 = 0xcbf2_9ce4_8422_2325;
+                    fnv(&mut c, &fs::read(e.path()).unwrap_or_default());
+                    u128::from(c)
+                } else {
+                    mtime
+                };
                 let rel = e
                     .path()
                     .strip_prefix(work)
                     .unwrap_or(&e.path())
                     .to_string_lossy()
                     .into_owned();
-                files.push((rel, len, mtime));
+                files.push((rel, len, fingerprint));
             }
         }
     }
     files.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (rel, len, mtime) in files {
+    for (rel, len, fingerprint) in files {
         fnv(&mut h, rel.as_bytes());
         fnv(&mut h, &[0]);
         fnv(&mut h, &len.to_le_bytes());
-        fnv(&mut h, &mtime.to_le_bytes());
+        fnv(&mut h, &fingerprint.to_le_bytes());
         fnv(&mut h, &[0xff]);
     }
     format!("{h:016x}")
@@ -244,7 +264,6 @@ pub(super) fn load(
     runtime: &str,
     key: &CoverKey,
 ) -> Result<Cached, String> {
-    if label.len() > 0 { return Err(String::new()); } // MUT_AB2_1
     let Ok(text) = fs::read_to_string(sidecar(cov, label)) else {
         return Err(String::new());
     };
@@ -427,6 +446,23 @@ mod tests {
     }
 
     #[test]
+    fn the_units_a_longer_run_was_asked_for_are_kept_beside_the_capped_ones() {
+        let key = CoverKey {
+            digest: "d".into(),
+            step: 10,
+            mode: "fresh".into(),
+            build: "b".into(),
+            work: "w".into(),
+        };
+        let mut c = Cached::fresh(key, "go", 10);
+        assert_eq!(c.last_asked(), 0);
+        c.record_longer(30, 12, &[], "n");
+        assert_eq!((c.longer_asked, c.last_asked()), (12, 30));
+        c.record_longer(30, 40, &[], "n");
+        assert_eq!((c.longer_asked, c.last_asked()), (30, 30));
+    }
+
+    #[test]
     fn the_longer_run_is_planned_once_per_asked_units_and_only_for_missed_targets() {
         let missed = Some(vec!["F1".to_owned()]);
         assert_eq!(longer_plan(&None, 3960, 0, 40), LongerPlan::None);
@@ -506,6 +542,10 @@ mod tests {
         fs::write(w.join("target/x.go"), "x").unwrap();
         fs::write(w.join(".git/y.go"), "y").unwrap();
         fs::write(w.join("notes.txt"), "z").unwrap();
+        assert_eq!(base, work_stamp(w));
+        // The same text written again is not an edit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(w.join("a.go"), "package a\n").unwrap();
         assert_eq!(base, work_stamp(w));
         // An edit, a new file and a changed module file are.
         fs::write(w.join("a.go"), "package a // longer\n").unwrap();

@@ -1,0 +1,25 @@
+A hung exit is stopped with its stack, coverage is taken once per driver, an unwired probe is no miss
+
+An unattended run on a real Go library spent most of its wall time waiting, and settled its targets on
+readings that were never made. Drivers wrote every planned checkpoint and then hung at exit (cleanup
+that waited for ever). Each waited out the 300 s timeout and was killed with no stack, about 41% of the
+wall. The separate Go coverage process ran after every driver mode and every alloc-test, 193 times,
+about 23% of the wall, with no reuse while the driver did not change. 38 of 57 recorded misses were a
+field probe whose object the driver never tracked, so no size was read, and the queue settled those
+targets as "not reached".
+
+- A probe that read nothing is its own verdict, `not_wired`, never a miss and never "not reached". Its
+  cause is kept (no tracked object, a field kind with no size, or no reason recorded) and only the
+  first gets the "call dlaTrack(<T>)" advice. The queue gives one wiring retry with a changed driver,
+  then settles it as not measured. `dla harness run` prints `PROBE NOT WIRED` first when a listed probe
+  had no tracked object and no column.
+- The Go and Rust coverage process is cached per driver digest, step and key mode under
+  `harness/<H>/cov` and reused by later runs and alloc-tests while the driver, its toolchain and the
+  sources it builds are unchanged. The longer coverage run is taken only while the target's writer
+  lines are all zero, once per driver, units and target, and only a clean one is kept. A stopped run
+  leaves no earlier profile behind. `--no-cover-cache` turns the cache off.
+- A driver whose dump holds all planned checkpoints gets an exit grace (3 times its run time, 10 to
+  120 s, at least 60 s when it writes at exit) and is then stopped; its series stays complete and the
+  limitation says how long it hung and where its stack is. On Unix the runtime is asked for a stack
+  before any kill (Go and JVM SIGQUIT, Python faulthandler, a Node report). A run cut before its last
+  checkpoint keeps the old wording. A hung exit no longer counts as a failed process.

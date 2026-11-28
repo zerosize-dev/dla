@@ -171,3 +171,16 @@ There is no jcmd-style attach for Go. Prefer the harness.
   not necessarily a leak.
 - Memory held by cgo or by the runtime outside the Go heap is not in a heap profile.
 - No linter covers the commonest goroutine leaks; only running the code finds them.
+
+## Coverage of a driver is kept between runs
+
+The coverage process of a Go driver (`go test -coverprofile`) is kept under `harness/<H>/cov` with a
+key file and reused by later `dla harness run` and `dla alloc-test` while the driver, its step, the key
+mode, the build and the source files are unchanged. The run record says "was reused" (and repeats the
+earlier longer-run note as "from an earlier run"). A longer coverage run is taken again only when every
+writer line of a target still counts 0 and none was taken at that many units; "still counted 0 in the
+cached coverage" means the line did not run even at the longest units taken, so it reads as not run.
+"was not used: the X changed" names what changed. To take the coverage again, for example after a
+toolchain change or a change of generated code, run `dla harness run <H> --no-cover-cache`. An
+alloc-test asks for more rounds than a harness run, so a target whose writer line is still 0 gets one
+longer run for each number of units asked.

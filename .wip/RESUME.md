@@ -4262,3 +4262,12 @@ unattended run at a time and no builder beside it.
 - 20:45 AB build running: workflow wkz6icdzh (run wf_dcecdbcc-93f). AC-py design running: wk5prxknh (run wf_9a02ac2a-4f9) -> u186/design-{pyfield,captime,stuck}.json + u186/notreached.json. Delete b2-mcp run dir after the design ends.
 - 21:05 AC-py design done (u186/design-{pyfield,captime,stuck}.json, notreached.json). KEY: 11 of 13 not-reached were probe read failures shown as "never loaded": SRCPFX bug verified by me (probes.rs python_module drops src/, census owner keeps src., strip_prefix fails -> qualname 'src.pkg...' AttributeError; module globals get no probe). Plus 6 instance attrs (no Python instance probe). Second design workflow wxjpkf3sf (pylines, qowner). AC brief wip-notes/ac-brief.md, task 140. Freed 785 MB (b2-mcp run caches); keep b2-mcp project+venv for AC checks.
 - 21:25 pylines/qowner designs done (u186/design-{pylines,qowner}.json) -> round AD. AC = changes 1-4 only (brief edited). AC build script ready u187/ac-build.js (launch only after AB is on main, so a CI fix of AB is not mixed with AC).
+
+## 2026-11-28 (after AB build)
+- AB build workflow wkz6icdzh done (15 agents). Final review: 14 problems (2 major: stale cov profile on a grace stop;
+  Rust longer unclean run cached as clean). Saved: u188/final-problems.json.
+- AB state STAGED in index (git add -A). Fix pass workflow waeervu3c (run wf_af06e8e3-2cc, script u188/ab-fix.js):
+  groups cover, wiring (cause enum for not_wired: untracked / no-size / unknown; AC adds python path-failed), exit; then
+  one review + refix of serious. Fixes are UNSTAGED.
+- Deleted /root/.cache/uv (disk 1.3 -> 1.7 GB). target/debug/build is 14G of stale hash dirs; not touched (refusal rule).
+- Next: own checks, snapshot (no skip ci), CI waiter, main, preview.20, then launch AC (u187/ac-build.js).
