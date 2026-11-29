@@ -4394,3 +4394,7 @@ unattended run at a time and no builder beside it.
 - CI 09225ae: 13/15. ubuntu-latest is now ubuntu-26.04 (python3 = 3.14): harness_run python_attr_probe_reads_a_field_a_base_class_moved_to_the_instances
   failed because the TEST's base class read cls.__dict__["__annotations__"] (lazy on 3.14) -> fixed to cls.__annotations__;
   passes on 3.12/3.13/3.14. macOS alloc_test_jvm = known JVM RSS flake (task 99). New CI snapshot pushed.
+- 2026-11-29: round AD LANDED. CI 46303365847 on snapshot 036f23c green 15/15. main 7284144 (round AD),
+  ef12e0c (Version 0.9.0-preview.22); both pushed to main and dev/wonderful-mccarthy-algc5s. Release
+  v0.9.0-preview.22 published (11 assets, pre-release, target ef12e0c). Rig refreshed (u180/rig.sh): binary
+  and plugin at preview.22. Task 141 closed. STILL WAITING for the owner's two answers; nothing else started.
