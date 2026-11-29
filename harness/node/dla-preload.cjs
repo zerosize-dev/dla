@@ -970,10 +970,25 @@ function reportBinding(out, spec, name, value, deadline, explicit) {
   out.push(...breakdown(spec.id, name, pathName, value, deadline));
 }
 
+// What a loaded module's probe saw, as a limitation line `probe <path>: <status>` (outside the
+// column cap): `ok` when it read a holder, `loaded, no container` when the module loaded and holds no
+// container the probe reads (a class field is not a binding). A reading that failed has its own
+// error record, so it needs no line here.
+function noteProbeStatus(limitations, spec, out, before) {
+  const mine = out.slice(before);
+  const path = spec.kind === 'nodebinding' ? `${spec.file}:${spec.name}` : spec.file;
+  let line = null;
+  if (mine.some((r) => !r.error)) line = `probe ${path}: ok`;
+  else if (mine.length > 0 && spec.kind !== 'nodebinding') line = `probe ${path}: attribute path failed: ${String(mine[0].error).slice(0, 120)}`;
+  else if (mine.length === 0 && spec.kind !== 'nodebinding') line = `probe ${path}: loaded, no container (the module holds no container the probe reads)`;
+  if (line !== null && !limitations.includes(line)) limitations.push(line);
+}
+
 function runProbes(limitations) {
   const out = [];
   const deadline = Date.now() + PROBE_DEADLINE_MS;
   for (const spec of probeSpecs) {
+    const before = out.length;
     try {
       const esm = esmReaders.get(spec.abs);
       if (esm !== undefined) {
@@ -996,6 +1011,7 @@ function runProbes(limitations) {
           }
           reportBinding(out, spec, name, value, deadline, spec.kind === 'nodebinding');
         }
+        noteProbeStatus(limitations, spec, out, before);
         continue;
       }
       const mod = Module._cache[spec.abs];
@@ -1032,6 +1048,7 @@ function runProbes(limitations) {
         }
         reportBinding(out, spec, name, value, deadline, spec.kind === 'nodebinding');
       }
+      noteProbeStatus(limitations, spec, out, before);
     } catch (err) {
       out.push({ id: spec.id, name: spec.name || null, path: spec.file, size: null, reachable: null, bytes: null, error: String(err && err.message) });
     }

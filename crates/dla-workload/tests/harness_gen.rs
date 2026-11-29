@@ -601,10 +601,22 @@ fn probe_flag_adds_the_holder_of_a_finding_and_none_skips_the_census() {
     o.probe_findings = vec![pipeline.clone()];
     generate(&ctx, &o).unwrap();
     let m = ctx.harness("H1").unwrap();
-    assert_eq!(m.probes.len(), 1, "{:?}", m.probes);
+    // The holder is an instance attribute: the probe reads it from the live instances, ahead of
+    // the module probe.
+    assert_eq!(m.probes.len(), 2, "{:?}", m.probes);
     assert_eq!(m.probes[0].finding.as_ref(), Some(&pipeline));
     assert!(
-        matches!(&m.probes[0].target, ProbeTarget::PyModule { module } if module == "ingest.pipeline")
+        matches!(&m.probes[0].target, ProbeTarget::PyInstance { module, qualname, attr }
+            if module == "ingest.pipeline" && qualname == "Pipeline" && attr == "per_sensor"),
+        "{:?}",
+        m.probes[0].target
+    );
+    assert!(
+        matches!(&m.probes[1].target, ProbeTarget::PyModule { module } if module == "ingest.pipeline")
+    );
+    assert!(
+        probes_json(&ctx, "H1")["probes"][0]["target"]["kind"] == "py-instance",
+        "the agent's probes.json carries the kind"
     );
     // A finding whose site is another runtime's code cannot be probed here.
     let r = dla_workload::harness::probes::derive(

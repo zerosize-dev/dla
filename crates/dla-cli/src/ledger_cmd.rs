@@ -943,7 +943,7 @@ fn refuse_target_pending(
         // The probe read nothing: not measured, not "not reached". Only the untracked cause
         // is a dlaTrack fix.
         let cause = m.wiring_cause();
-        let untracked = cause == dla_core::harness::WiringCause::Untracked;
+        let untracked = cause.is_driver_fix();
         return Err(Failure::refuse(
             core_codes::TARGET_PENDING,
             format!(
@@ -954,8 +954,9 @@ fn refuse_target_pending(
             ),
             if untracked {
                 format!(
-                    "the driver of {} with the object of its type tracked in setup, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
-                    m.harness
+                    "the driver of {} with {}, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                    m.harness,
+                    cause.driver_needs()
                 )
             } else {
                 "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
@@ -1357,7 +1358,11 @@ fn refuse_uncaptured_residual(ctx: &Ctx, id: &OpenItemId) -> Res<()> {
     if view.state.status == dla_core::state::RunStatus::Aborted {
         return Ok(());
     }
-    let Some(u) = gate::uncaptured_residual_of(&view, &id.to_string()) else {
+    // A capture the tool failed at twice with the current driver is not asked for again: the
+    // item can be left unresolved, and the report prints it as not measured.
+    let Some(u) =
+        gate::uncaptured_residual_of(&view, &id.to_string()).filter(|u| u.parked.is_none())
+    else {
         return Ok(());
     };
     Err(Failure::refuse(

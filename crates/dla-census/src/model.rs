@@ -226,3 +226,40 @@ impl ProjectInfo {
         }
     }
 }
+
+#[cfg(test)]
+mod python_owner_tests {
+    use super::*;
+
+    #[test]
+    fn a_src_layout_owner_maps_to_the_import_path() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        // The census owner keeps `src.`; the interpreter imports `pkg.m`.
+        assert_eq!(
+            python_import_owner(p, "src/pkg/m.py", "src.pkg.m.Cache.items"),
+            ("pkg.m".to_owned(), "Cache.items".to_owned())
+        );
+        assert_eq!(
+            python_import_owner(p, "src/pkg/__init__.py", "src.pkg.REGISTRY"),
+            ("pkg".to_owned(), "REGISTRY".to_owned())
+        );
+        // A flat layout is unchanged.
+        assert_eq!(
+            python_import_owner(p, "ingest/registry.py", "ingest.registry._LISTENERS"),
+            ("ingest.registry".to_owned(), "_LISTENERS".to_owned())
+        );
+        // `src/__init__.py` makes `src` a package: it stays in both.
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::write(p.join("src/__init__.py"), "").unwrap();
+        assert_eq!(
+            python_import_owner(p, "src/pkg/m.py", "src.pkg.m.Cache.items"),
+            ("src.pkg.m".to_owned(), "Cache.items".to_owned())
+        );
+        // An owner that does not start with its file's module is kept whole.
+        assert_eq!(
+            python_import_owner(p, "src/pkg/m.py", "Other.items"),
+            ("src.pkg.m".to_owned(), "Other.items".to_owned())
+        );
+    }
+}

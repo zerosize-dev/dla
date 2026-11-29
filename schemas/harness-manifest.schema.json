@@ -670,6 +670,34 @@
           ]
         },
         {
+          "description": "One attribute of the live instances of a Python class (a subclass counts), read by the\nagent from the objects the process holds at a checkpoint. Nothing is wired: no project\ncode runs and the driver tracks nothing.",
+          "type": "object",
+          "properties": {
+            "attr": {
+              "description": "Attribute name.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "py-instance"
+            },
+            "module": {
+              "description": "Module name.",
+              "type": "string"
+            },
+            "qualname": {
+              "description": "Qualified name of the class inside the module (`Outer.Inner`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "module",
+            "qualname",
+            "attr"
+          ]
+        },
+        {
           "description": "A Python attribute path such as `ReportBuilder.category_totals`.",
           "type": "object",
           "properties": {

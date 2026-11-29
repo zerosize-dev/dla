@@ -1956,6 +1956,43 @@ mod tests {
         assert!(text.contains("missed by an earlier harness"), "{text}");
     }
 
+    #[test]
+    fn a_python_instance_target_with_no_live_instance_says_keep_one_alive_and_never_dla_track() {
+        let q = {
+            let mut q = RuntimeQueue {
+                runtime: "python".into(),
+                focus: true,
+                ..RuntimeQueue::default()
+            };
+            q.missed.insert(
+                FindingId::new(1),
+                Miss {
+                    harness: "H1".into(),
+                    verdict: Verdict::NotWired,
+                    detail: format!(
+                        "probe P1 (pkg.m.C.f) found {}pkg.m.C at any checkpoint",
+                        crate::harness::PY_NO_INSTANCE_MARK
+                    ),
+                    writers: Vec::new(),
+                },
+            );
+            q
+        };
+        let text = steps(&q, "r");
+        assert!(
+            text.contains("keep one instance of the class alive") && !text.contains("dlaTrack"),
+            "{text}"
+        );
+        let item = crate::view::queue_item(&q);
+        assert!(
+            item.description.contains("no live instance of the class")
+                && item.description.contains("keep one instance")
+                && !item.description.contains("dlaTrack"),
+            "{}",
+            item.description
+        );
+    }
+
     /// A run directory with a ledger of findings `(origin, site, lang)`, harnesses and
     /// trend reports written by the caller.
     struct Run {
@@ -2784,6 +2821,40 @@ mod tests {
         assert_eq!(ix.standing(&f1), Standing::Settled(Why::NotWired));
         assert!(ix.not_reached_in(&f1).is_none());
         assert_eq!(ix.wiring_harnesses(&f1), ["H1", "H2", "H3"]);
+    }
+
+    #[test]
+    fn a_python_path_failure_settles_as_not_measured_after_one_run_and_is_no_driver_fix() {
+        let f1 = FindingId::new(1);
+        let (run, _) = Run::new(1);
+        ran(
+            &run,
+            "H1",
+            &[1],
+            &hook_driver("a = 1", "u(1)"),
+            "S1",
+            &[(1, NW)],
+        );
+        let path_failed = "probe P1 (pkg.m.C.f) attribute path failed at 'src': AttributeError; its holder was not read";
+        // The tool could not walk the path: another driver cannot change that, so one run settles it.
+        run.trend_detail("T1", "S1", &[(1, NW)], path_failed);
+        let view = run.reload();
+        let ix = Index::of(&view);
+        assert_eq!(ix.standing(&f1), Standing::Settled(Why::NotWired));
+        assert_eq!(
+            ix.wiring_miss(&f1).unwrap().wiring_cause(),
+            crate::harness::WiringCause::PathFailed
+        );
+        let text = ReportFacts::of(&view).unwrap().targeted(&f1).unwrap();
+        assert!(
+            text.contains("the module loaded and the tool could not resolve the path")
+                && text.contains("no driver fix")
+                && !text.contains("by two drivers"),
+            "{text}"
+        );
+        // The untracked cause still waits for its second driver.
+        run.trend_detail("T1", "S1", &[(1, NW)], crate::harness::GO_UNTRACKED_MARK);
+        assert_eq!(Index::of(&run.reload()).standing(&f1), Standing::Pending);
     }
 
     #[test]

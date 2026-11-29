@@ -26,7 +26,19 @@ pub fn points(series: &SeriesFile, th: &GateThresholds) -> (usize, usize) {
 /// True when the series has too few points for the gate.
 pub fn is_short(series: &SeriesFile, th: &GateThresholds) -> bool {
     let (n, need) = points(series, th);
-    n < need
+    n < need || dla_core::series::stopped_early(series)
+}
+
+/// The detail of a verdict that a short series could not settle. A series the process stopped on
+/// purpose can have enough points: it is still short, never a flat reading.
+pub fn too_short_detail(n: usize, need: usize) -> String {
+    if n >= need {
+        format!(
+            "series SHORTENED: the process stopped it early on purpose at {n} points, so a flat tail is no flat reading"
+        )
+    } else {
+        format!("series too short: {n} points, {need} needed")
+    }
 }
 
 /// True when a column failed the gate for its point count and nothing else.
@@ -130,6 +142,15 @@ pub fn next_line(
     } else {
         format!("rising: {}", strongest.join("; "))
     };
+    if series_short && n >= need {
+        return format!(
+            "SERIES SHORTENED (stopped early on purpose at {n} points; a flat tail is no flat reading): {}, then dla trend; {what}",
+            rerun.map_or_else(
+                || "measure with more time".to_owned(),
+                |cmd| format!("{cmd}   # more time (timeout_secs) or a cheaper unit")
+            )
+        );
+    }
     if series_short {
         let tail = match rerun {
             Some(cmd) => format!("{cmd}   # full length"),
@@ -252,6 +273,53 @@ mod tests {
         assert_eq!(
             names,
             ["node.listeners@a.js:3", "node.listeners", "node.heap_used"]
+        );
+    }
+
+    #[test]
+    fn a_stopped_series_with_enough_points_is_short_and_says_shortened() {
+        use dla_core::series::{Axis, Point, SeriesFile, SeriesSource, SeriesSourceKind};
+        let th = GateThresholds::default();
+        let mk = |limitations: Vec<String>| SeriesFile {
+            schema_version: 1,
+            id: "S1".into(),
+            source: SeriesSource::new(SeriesSourceKind::Harness),
+            axis: Axis::Iteration,
+            warmup: 1,
+            columns: vec![],
+            points: (0..20)
+                .map(|i| Point {
+                    x: f64::from(i),
+                    t_ms: 0,
+                    values: vec![],
+                })
+                .collect(),
+            events: vec![],
+            limitations,
+        };
+        let stopped = format!(
+            "driver d{} 12 of 40 on purpose: x",
+            dla_core::series::SERIES_STOPPED_MARK
+        );
+        assert!(!is_short(&mk(vec![]), &th));
+        assert!(is_short(&mk(vec![stopped]), &th));
+        assert!(too_short_detail(19, 8).starts_with("series SHORTENED"));
+        assert_eq!(
+            too_short_detail(4, 8),
+            "series too short: 4 points, 8 needed"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        let line = next_line(
+            &ledger,
+            &[],
+            (19, 8),
+            true,
+            Some("dla harness run H1 --mode fresh"),
+        );
+        assert!(
+            line.starts_with("SERIES SHORTENED (stopped early"),
+            "{line}"
         );
     }
 }

@@ -27,7 +27,8 @@ REPEATED = os.environ.get("DLA_KEY_MODE") == "repeated"
 # timeout, 0 or unset = no fitting). The loop fits its rounds into it: once MIN_STEP units have run
 # (inside the first round, so one slow round cannot outlast the limit before the first look) and
 # after every round it knows the time per unit, and when the units left would not fit (margin: 15
-# percent and 5 seconds for the final checkpoint and the exit) it lowers the step of the round in
+# percent and 5 seconds for the final checkpoint and the exit; a capture run that has a kill time
+# keeps the agent's forecast of the checkpoints left and of the last one instead) it lowers the step of the round in
 # progress and of the rounds left, never below MIN_STEP. 10 units: with fewer, the per-round costs
 # (the forced collection and the checkpoint) and the heap noise swamp a leak of one entry per
 # unit. The x axis stays the cumulative unit count.
@@ -38,8 +39,21 @@ _T0 = time.monotonic()
 _state = {}
 
 
+def _kill_budget(checkpoints_left):
+    """Seconds the units may take before the kill, after the agent's forecast for the checkpoints left
+    (the last one in full, with its retention record); None when the runner gave no kill time."""
+    try:
+        left = dla.kill_left()
+        if left is None:
+            return None
+        return left - dla.reserve_secs(checkpoints_left)
+    except BaseException:
+        return None
+
+
 def setup():
     """Build the objects under test once, before the first round."""
+    # A target read from an instance attribute needs one live owner object at the checkpoints: build it in setup or keep it in the state the units share.
     # DLA-HOOK setup: import the project modules and construct the services/caches/pools the workload needs; keep them in _state (or module globals) for unit()
     raise NotImplementedError("DLA-HOOK setup has not been filled in")
 
@@ -106,7 +120,9 @@ def main():
             return
         left = total - round_no
         per_unit = (time.monotonic() - loop_start) / done
-        budget = LIMIT_SECS * 0.85 - 5 - (time.monotonic() - _T0)
+        budget = _kill_budget(left + 1)
+        if budget is None:
+            budget = LIMIT_SECS * 0.85 - 5 - (time.monotonic() - _T0)
         need = per_unit * (step - in_round + step * left)
         if need <= budget:
             return
@@ -139,7 +155,11 @@ def main():
                 fit(round_no, n)
         if round_no == total and (line := _choices_note(done)):
             dla.note(line)
-        dla.checkpoint(done, last=round_no == total)
+        if dla.checkpoint(done, last=round_no == total) and round_no < total:
+            # The agent took the last checkpoint and the retention record here: the time left would not
+            # hold another round and them.
+            sys.stderr.write(f"DLA: the series stopped at round {round_no} of {total} (time limit)\n")
+            break
         if round_no < total:
             fit(round_no + 1, 0)
 

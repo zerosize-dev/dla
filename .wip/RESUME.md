@@ -4304,3 +4304,10 @@ unattended run at a time and no builder beside it.
   JS string; brief points at 47cd1d5). Stop-hook snapshots while it builds: "[skip ci]".
 - After AC: verify myself, snapshot with CI, main, preview.21, blind reruns (b2-mcp rerun first).
 - preview.20 released (11 assets, target 6bfd392); rig refreshed (dla 0.9.0-preview.20, plugin from 6bfd392).
+- AC build wf_09997918-764 done (19 agents): 4 changes built, staged (git add -A). Result u187/ac-result.json.
+  Final review: 13 problems (u187/ac-final-problems.md, F1-F13, 7 major: frozen/unsized partial sums read flat,
+  cut walk counts as capture for residuals, one-run PathFailed settle on lazy holders, capped runs park, Node
+  loaded-module still "not loaded").
+- Fix pass wf_4c0f949a-730 (task wwewujllg) from u187/ac-fix.js with brief u187/ac-fix-brief.md (rules R1-R6, M1, M2):
+  agent-side fixer, then gate-side fixer, then 4 parallel read-only lenses x up to 2 rounds, then a mutation check.
+  After it: verify myself (diff read, lib + touched targets, real interpreter src-layout check), snapshot with CI.

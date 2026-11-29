@@ -234,6 +234,9 @@ pub enum BlockingKind {
     /// A finding a passed growth column points at (or a detector hit with a site) that no
     /// alloc-test or measurement decided.
     Growth,
+    /// A capture the tool failed at twice with the current driver: it is not asked for again,
+    /// and the run stays incomplete with it named.
+    ToolFailed,
 }
 
 /// One thing that must be dispositioned, with the command that does it.
@@ -429,13 +432,14 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
             }
         };
         // A target whose probe read nothing was not measured: it is not "missed". One part per
-        // cause, because only the untracked cause is a dlaTrack fix.
+        // cause, because only the untracked and no-instance causes are driver fixes.
         let mut text = String::new();
         for cause in [
             WiringCause::Untracked,
             WiringCause::NoSize,
             WiringCause::Unrecorded,
             WiringCause::PathFailed,
+            WiringCause::NoInstance,
         ] {
             let of_cause = || {
                 q.missed
@@ -560,6 +564,17 @@ pub fn status_for(view: &RunView, worker: Option<&str>) -> ReportStatus {
     let mut loops = std::collections::BTreeMap::new();
     for q in queues.iter().filter(|q| q.open()) {
         blocking.push(queue_item(q));
+    }
+    // Parked captures are run-level: a worker's slice does not carry them.
+    if worker.is_none() {
+        for (_, m) in crate::gate::parked_items(view) {
+            blocking.push(BlockingItem {
+                kind: BlockingKind::ToolFailed,
+                id: m.id,
+                description: m.description,
+                fix: m.fix,
+            });
+        }
     }
     let own;
     let loop_queues = if worker.is_some() {

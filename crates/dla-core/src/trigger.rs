@@ -901,7 +901,7 @@ pub fn items(view: &RunView) -> Vec<BlockingItem> {
                     "{id}: the entry-path harness {h} ran but nothing measured the holder there (verdict: {said}); a flat holder is shown only by a size reading"
                 ),
                 format!(
-                    "the entry-path harness {h} ran but did not measure {id}: give it a size reading (a probe of the holder; for Go track the object, see the driver's hook comment), then run {h} again and dla trend S<n>; after that a second, different entry-path harness is needed: {command}"
+                    "the entry-path harness {h} ran but did not measure {id}: give it a size reading (a probe of the holder; a Python instance attribute is read by itself while an instance is alive at the checkpoints; for Go track the object, see the driver's hook comment), then run {h} again and dla trend S<n>; after that a second, different entry-path harness is needed: {command}"
                 ),
             )
         } else if let Some((h, varies, _)) = none.first() {

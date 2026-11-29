@@ -725,7 +725,9 @@ fn check_read(input: &Input, tool: &str, found: &Found) -> Option<String> {
 fn digest_of(view: &RunView, missing: &[Missing], worker: Option<&str>) -> String {
     // Over the actions: a trend that finishes in the background adds columns that wait on an
     // open item and changes nothing the model must do, so it does not restart the count.
-    let acts = gate::actions(missing);
+    // An item the tool failed at twice is not part of it: it is never asked for.
+    let (demand, _) = split_parked(missing);
+    let acts = gate::actions(&demand);
     let mut ids: Vec<String> = acts
         .list
         .iter()
@@ -916,6 +918,29 @@ fn held_note(state: &RunState, worker: Option<&str>, held: &Missing) -> String {
     )
 }
 
+/// The missing items split into what the hook asks for and the items the tool failed at twice.
+fn split_parked(missing: &[Missing]) -> (Vec<Missing>, Vec<Missing>) {
+    missing
+        .iter()
+        .cloned()
+        .partition(|m| m.kind != gate::TOOL_FAILED_KIND)
+}
+
+/// The line that names the items left open and not asked for (at most five ids).
+fn parked_line(parked: &[Missing]) -> String {
+    let ids: Vec<&str> = parked.iter().take(5).map(|m| m.id.as_str()).collect();
+    format!(
+        "{} item(s) are left open and not asked for: the tool failed twice at each ({}{}). They stay in the report as not measured. Spend the time on the items below.",
+        parked.len(),
+        ids.join(", "),
+        if parked.len() > ids.len() {
+            format!(", and {} more", parked.len() - ids.len())
+        } else {
+            String::new()
+        }
+    )
+}
+
 fn block_reason(
     missing: &[Missing],
     worker: Option<&str>,
@@ -926,7 +951,10 @@ fn block_reason(
         Some(w) => format!("dla --worker {w} gate check --final"),
         None => "dla gate check --final".to_owned(),
     };
-    let missing_all = missing;
+    // Items the tool failed at twice are not asked for: they are named in one line and take no
+    // slot of the list, no part of the count and no part of the digest.
+    let (demand, parked) = split_parked(missing);
+    let missing_all = demand.as_slice();
     // The model reads the count: it is the number of actions, not of everything that waits.
     let acts = gate::actions(missing_all);
     let missing = acts.list.as_slice();
@@ -947,6 +975,10 @@ fn block_reason(
             s.push('\n');
             s.push_str(&held_note(st, worker, &q));
         }
+    }
+    if !parked.is_empty() {
+        s.push('\n');
+        s.push_str(&parked_line(&parked));
     }
     let tail = format!("\nThe full list: {full}");
     // The budget line (above) and the pointer to the full list always survive: the item
@@ -1090,26 +1122,56 @@ fn running_command(run_dir: &Path, worker: Option<&str>) -> Option<String> {
     ))
 }
 
+/// The stop when only items the tool failed at twice are left: nothing can be measured, so the
+/// stop is allowed on the first attempt and the run is stamped INCOMPLETE with them named.
+fn stop_only_parked(run_dir: &Path, parked: &[Missing]) -> Result<HookOut, String> {
+    let ids: Vec<String> = parked.iter().take(5).map(|m| m.id.clone()).collect();
+    RunState::update(run_dir, |s| {
+        s.stamp_stop(format!(
+            "{} only items the tool failed twice at are left: {}",
+            gate::STOP_BLOCKED_REASON,
+            ids.join(", ")
+        ));
+        Ok(())
+    })
+    .map_err(|e| format!("cannot update the run state: {e}"))?;
+    Ok(HookOut {
+        stdout: String::new(),
+        stderr: "dla gate: only items the tool failed twice at are left; the stop is allowed and the run is INCOMPLETE with them named".to_owned(),
+        code: 0,
+    })
+}
+
 fn stop_core(found: &Found) -> Result<HookOut, String> {
     let view = RunView::load(&found.run_dir).map_err(|e| format!("cannot load the run: {e}"))?;
-    let missing = gate::missing(&view, GateTarget::Final, None);
-    if missing.is_empty() {
+    let all = gate::missing(&view, GateTarget::Final, None);
+    if all.is_empty() {
         return Ok(HookOut::allow());
     }
     // A command of the run is still working: the run is not stalled. Nothing is counted.
     if let Some(reason) = running_command(&found.run_dir, None) {
         return Ok(HookOut::block(&reason));
     }
+    stop_after_gate(found, &view, &all)
+}
+
+/// The stop decision once the gate listed `all` and no command of the run is working.
+fn stop_after_gate(found: &Found, view: &RunView, all: &[Missing]) -> Result<HookOut, String> {
+    // What the hook asks for: the items the tool failed at twice are left out of every count.
+    let (missing, parked) = split_parked(all);
+    if missing.is_empty() {
+        return stop_only_parked(&found.run_dir, &parked);
+    }
     // Budget left and a queue open: the stop is blocked, not counted, and never stamped.
     if held_item(found.state.as_ref(), None, &found.run_dir, &missing).is_some() {
         return Ok(HookOut::block(&block_reason(
-            &missing,
+            all,
             None,
             found.state.as_ref(),
             &found.run_dir,
         )));
     }
-    let digest = digest_of(&view, &missing, None);
+    let digest = digest_of(view, &missing, None);
     let ids: Vec<String> = missing.iter().take(5).map(|m| m.id.clone()).collect();
     let stamped = RunState::update(&found.run_dir, |s| {
         let n = if s.stop_block_digest.as_deref() == Some(digest.as_str()) {
@@ -1139,7 +1201,7 @@ fn stop_core(found: &Found) -> Result<HookOut, String> {
         });
     }
     Ok(HookOut::block(&block_reason(
-        &missing,
+        all,
         None,
         found.state.as_ref(),
         &found.run_dir,
@@ -1443,6 +1505,113 @@ mod tests {
         l2.add_evidence(ev(EvidenceKind::Workload)).unwrap();
         let v3 = RunView::new(state, l2, None);
         assert_ne!(digest_of(&v3, &waiting(10), None), base);
+    }
+
+    fn parked(id: &str) -> Missing {
+        item(gate::TOOL_FAILED_KIND, id, "none to run.")
+    }
+
+    #[test]
+    fn items_the_tool_failed_at_twice_take_no_slot_no_count_and_no_part_of_the_digest() {
+        let state = RunState::init("/p", None, 3600, None, state::now_utc()).unwrap();
+        let view = RunView::new(state, dla_core::Ledger::from_text("").unwrap(), None);
+        let live = waiting(3);
+        let mut with = vec![parked("S1:capture")];
+        with.extend(live.clone());
+        assert_eq!(digest_of(&view, &with, None), digest_of(&view, &live, None));
+        let dir = tempfile::tempdir().unwrap();
+        let reason = block_reason(&with, None, None, dir.path());
+        // The count and the list are the live actions: the parked one is named on its own line.
+        let n = gate::actions(&live).list.len();
+        assert!(
+            reason.contains(&format!("dla: {n} item(s) are still missing")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("1 item(s) are left open and not asked for: the tool failed twice at each (S1:capture)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("- S1:capture"), "{reason}");
+        assert!(reason.contains("- go: "), "{reason}");
+        // Many of them: five ids and a count.
+        let many: Vec<Missing> = (1..=7).map(|i| parked(&format!("S{i}:capture"))).collect();
+        let line = parked_line(&many);
+        assert!(line.contains("S5:capture, and 2 more"), "{line}");
+        assert!(!line.contains("S6:capture"), "{line}");
+    }
+
+    #[test]
+    fn a_stop_with_only_items_the_tool_failed_at_twice_left_is_allowed_and_stamps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        RunState::init("/p", None, 3600, None, state::now_utc())
+            .unwrap()
+            .save(dir.path())
+            .unwrap();
+        let out =
+            stop_only_parked(dir.path(), &[parked("S1:capture"), parked("S7:capture")]).unwrap();
+        assert_eq!((out.code, out.stdout.as_str()), (0, ""));
+        assert!(out.stderr.contains("INCOMPLETE"), "{}", out.stderr);
+        let st = RunState::load(dir.path()).unwrap();
+        assert_eq!(st.status, RunStatus::Incomplete);
+        let why = st.incomplete_reason.unwrap();
+        assert!(
+            why.starts_with(&format!(
+                "{} only items the tool failed twice at are left: S1:capture, S7:capture",
+                gate::STOP_BLOCKED_REASON
+            )),
+            "{why}"
+        );
+    }
+
+    /// A run directory with a saved state, as the hook finds it.
+    fn found_run() -> (tempfile::TempDir, Found) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = RunState::init("/p", None, 3600, None, state::now_utc()).unwrap();
+        st.save(dir.path()).unwrap();
+        let found = Found {
+            project: dir.path().to_path_buf(),
+            run_dir: dir.path().to_path_buf(),
+            state: Some(st),
+        };
+        (dir, found)
+    }
+
+    #[test]
+    fn the_stop_with_only_a_parked_item_left_is_allowed_at_the_first_attempt() {
+        let (dir, found) = found_run();
+        let view = RunView::new(
+            found.state.clone().unwrap(),
+            dla_core::Ledger::from_text("").unwrap(),
+            None,
+        );
+        let out = stop_after_gate(&found, &view, &[parked("S1:capture")]).unwrap();
+        assert_eq!((out.code, out.stdout.as_str()), (0, ""), "{out:?}");
+        let st = RunState::load(dir.path()).unwrap();
+        assert_eq!(st.status, RunStatus::Incomplete);
+        assert!(
+            st.incomplete_reason
+                .unwrap()
+                .starts_with(&format!("{} only items", gate::STOP_BLOCKED_REASON))
+        );
+    }
+
+    #[test]
+    fn the_stop_with_a_live_item_and_a_parked_one_blocks_and_names_the_parked_one_once() {
+        let (dir, found) = found_run();
+        let view = RunView::new(
+            found.state.clone().unwrap(),
+            dla_core::Ledger::from_text("").unwrap(),
+            None,
+        );
+        let all = [parked("S1:capture"), item("finding", "F7", "do it.")];
+        let out = stop_after_gate(&found, &view, &all).unwrap();
+        assert!(out.stdout.contains("\"block\""), "{out:?}");
+        assert!(out.stdout.contains("- F7: "), "{out:?}");
+        assert_eq!(out.stdout.matches("S1:capture").count(), 1, "{out:?}");
+        assert_eq!(
+            RunState::load(dir.path()).unwrap().status,
+            RunStatus::Active
+        );
     }
 
     #[test]

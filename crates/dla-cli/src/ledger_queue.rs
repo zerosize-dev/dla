@@ -200,7 +200,7 @@ pub fn list(ctx: &Ctx, a: ListArgs) -> Res<String> {
                 cause.not_measured(),
                 m.harness,
                 cause.advice(),
-                if cause == dla_core::harness::WiringCause::Untracked {
+                if cause.is_driver_fix() {
                     format!(" and run {} again", m.harness)
                 } else {
                     String::new()
@@ -563,9 +563,17 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
                 .unwrap_or_default();
             // A probe that was never wired is not measured: say so, with the fix.
             let unwired = match (ix.missed_in(&f.id), ix.wiring_miss(&f.id)) {
+                (None, Some(m)) if m.wiring_cause().is_driver_fix() => format!(
+                    "{} in {}, {} and run it again. Then: ",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
+                ),
                 (None, Some(m)) => format!(
-                    "not measured: the probe was never wired in {}, call dlaTrack(<your T>) in setup of the driver and run it again. Then: ",
-                    m.harness
+                    "{} in {}: {}. Then: ",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
                 ),
                 _ => String::new(),
             };

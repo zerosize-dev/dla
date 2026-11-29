@@ -1432,3 +1432,51 @@ fn every_reference_that_prints_an_abort_on_a_blocker_names_its_evidence() {
         "stages.md names the refusal"
     );
 }
+
+/// A Python instance attribute has a probe of its own that needs no wiring: the reference says how
+/// to read its columns, what no live instance means and where the probe stops.
+#[test]
+fn python_reference_says_how_an_instance_attribute_is_read() {
+    let python =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "## Instance attributes",
+        "gets a probe of its own, `py-instance`",
+        "The driver tracks nothing and holds nothing",
+        "Its siblings are `.instances` (how many), `.max` (the largest one), `.reachable` and `.bytes`",
+        "A point with no sum has no value, never 0",
+        "keep one instance of the class alive until the last checkpoint",
+        "an object frozen with `gc.freeze` is not scanned",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
+    assert!(
+        !python.contains("dlaTrack"),
+        "python.md sends a Python target to dlaTrack"
+    );
+}
+
+/// A capture run that ends its series early is told in the Python reference: what the run says, that
+/// a short series shows no flat line, and what a walk cut by the time limit needs.
+#[test]
+fn python_reference_says_a_capture_run_may_end_its_series_early() {
+    let python =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "## A capture run that ends its series early",
+        "The run says `SERIES STOPPED EARLY` and not `PROCESS CUT`",
+        "A short series shows no flat line, so do not close a target as flat from it",
+        "`WALK CUT SHORT: the time limit left only S s for the walk`",
+        "its round record was lost",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
+}

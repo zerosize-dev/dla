@@ -503,6 +503,13 @@ fn probe_text(project: &Path, a: &Asked, probes: &[ProbeSpec]) -> Option<String>
         ProbeTarget::PyAttr { module, qualname } => {
             format!("size of {module}.{qualname} (cache_info().currsize or len)")
         }
+        ProbeTarget::PyInstance {
+            module,
+            qualname,
+            attr,
+        } => format!(
+            "attribute {attr} of the live instances of {module}.{qualname}, summed over them at each checkpoint (the probe finds the instances itself and runs no project code): keep one live instance of {qualname} until the last checkpoint, built in setup or kept in the state the units share"
+        ),
         ProbeTarget::PyModule { module } => {
             format!("size and reachable memory of the containers in module {module}")
         }
@@ -1079,8 +1086,21 @@ pub fn focus_notes(
     }
     if missed
         .values()
-        .any(|m| unwired(m) && cause_of(m) != dla_core::harness::WiringCause::Untracked)
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::NoInstance)
     {
+        out.push(format!(
+            "Not wired: the probe of some Python targets found no live instance of the class at any checkpoint, so nothing was measured (not measured, not \"not reached\"). In the driver, {}, and feed that instance with the unit.",
+            dla_core::harness::WiringCause::NoInstance.advice()
+        ));
+    }
+    if missed.values().any(|m| {
+        unwired(m)
+            && !matches!(
+                cause_of(m),
+                dla_core::harness::WiringCause::Untracked
+                    | dla_core::harness::WiringCause::NoInstance
+            )
+    }) {
         out.push(
             "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, the tool could not resolve the holder's path, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
         );
@@ -1314,6 +1334,29 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("F1 was declared in H1 and the probe was never wired")),
             "{notes:?}"
+        );
+        // A Python target with no live instance: keep one alive, never dlaTrack.
+        let mut inst = missed.clone();
+        inst.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items found {}a.Reg",
+                    dla_core::harness::PY_NO_INSTANCE_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&inst, &asked);
+        assert!(
+            n.iter()
+                .any(|x| x.contains("keep one instance of the class alive"))
+                && !n
+                    .iter()
+                    .any(|x| x.contains("dlaTrack") || x.contains("another reading")),
+            "{n:?}"
         );
         // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.
         missed.insert(

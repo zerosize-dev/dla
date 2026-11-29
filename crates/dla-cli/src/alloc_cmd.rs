@@ -1057,8 +1057,8 @@ fn decided_by(picked: &pick::Picked) -> Option<String> {
         .or_else(|| picked.voting.first().cloned())
 }
 
-/// When `finding` has a Go field probe in the harness and the series has no column for it, the
-/// limitation that says so (and why), else `None`.
+/// When `finding` has a Go field probe or a Python instance probe in the harness and the series
+/// has no column for it, the limitation that says so (and why), else `None`.
 fn unread_field_probe(
     manifest: &HarnessManifest,
     series: &SeriesFile,
@@ -1067,18 +1067,30 @@ fn unread_field_probe(
     use dla_core::harness::ProbeTarget;
     let root = finding.root_id();
     manifest.probes.iter().find_map(|p| {
-        let ProbeTarget::GoField {
-            package_dir,
-            type_name,
-            field,
-        } = &p.target
-        else {
-            return None;
+        let (path, type_name, target) = match &p.target {
+            ProbeTarget::GoField {
+                package_dir,
+                type_name,
+                field,
+            } => (
+                format!("{package_dir}.{type_name}.{field}"),
+                type_name.clone(),
+                &p.target,
+            ),
+            ProbeTarget::PyInstance {
+                module,
+                qualname,
+                attr,
+            } => (
+                format!("{module}.{qualname}.{attr}"),
+                qualname.rsplit('.').next().unwrap_or(qualname).to_owned(),
+                &p.target,
+            ),
+            _ => return None,
         };
         if p.finding.as_ref() != Some(&root) && p.finding.as_ref() != Some(&finding.id) {
             return None;
         }
-        let path = format!("{package_dir}.{type_name}.{field}");
         if series.column_index(&format!("probe:{path}")).is_some() {
             return None;
         }
@@ -1088,8 +1100,9 @@ fn unread_field_probe(
             .find_map(|l| l.strip_prefix(&format!("probe {path}: ")))
             .unwrap_or("it was never read");
         Some(format!(
-            "size probe {} ({path}) of {root} has no readings ({why}), so the whole-process columns decide in its place, and a container that grows in steps reads flat between two steps there: the result cannot favour non-leak; call dlaTrack(<your {type_name}>) in setup of the driver and run again",
-            p.id
+            "size probe {} ({path}) of {root} has no readings ({why}), so the whole-process columns decide in its place, and a container that grows in steps reads flat between two steps there: the result cannot favour non-leak; {} and run again",
+            p.id,
+            dla_core::harness::not_wired_remedy(target, &type_name)
         ))
     })
 }
@@ -5208,6 +5221,31 @@ mod tests {
             cap_for_unread_probe(Favors::Inconclusive, vec![]).0,
             Favors::Inconclusive
         );
+    }
+
+    #[test]
+    fn a_python_instance_probe_without_readings_says_keep_an_instance_alive_not_dla_track() {
+        let f = Finding::candidate(
+            FindingId::new(3),
+            dla_core::Origin::parse("residual").unwrap(),
+            vec![],
+        );
+        let mut m = go_field_manifest("F3");
+        m.probes[0].target = dla_core::harness::ProbeTarget::PyInstance {
+            module: "health".into(),
+            qualname: "Server".into(),
+            attr: "statusMap".into(),
+        };
+        let mut s = series(&[]);
+        s.limitations.push(
+            "probe health.Server.statusMap: no live instance of health.Server at this checkpoint: nothing measured"
+                .to_owned(),
+        );
+        let note = unread_field_probe(&m, &s, &f).unwrap();
+        assert!(note.contains("P1 (health.Server.statusMap)"), "{note}");
+        assert!(note.contains("keep an instance of Server alive"), "{note}");
+        assert!(note.contains("cannot favour non-leak"), "{note}");
+        assert!(!note.contains("dlaTrack"), "{note}");
     }
 
     #[test]

@@ -37,6 +37,17 @@
 //! not asked and the limitation says so. The log is opened empty and written through append
 //! handles only, so the runner's `dla:` marker lines and the process's own lines keep their order.
 //!
+//! # A capture run's time limit and a series ended on purpose
+//!
+//! A capture driver gets `DLA_TIME_LIMIT_SECS` lowered by what the capture of its last checkpoint
+//! may take ([`limit::Plan::driver_loop_secs`]); a Python capture run (driver or test loop) also
+//! gets `DLA_KILL_AT`, the epoch second of the kill (spawn plus the final timeout, the exit grace
+//! never added). The tool never cuts `DLA_ROUNDS`. The Python agent measures its checkpoints and
+//! may make one the last (its row carries `series_end`): the runner words that as "stopped its
+//! series at round K of N on purpose", never as a cut, lists the label in `stopped_early`, and the
+//! finish line counts the row as the last planned one. A capture run's wall time is not pushed
+//! into the plain pace.
+//!
 //! # Environment of a measured process
 //!
 //! The manifest's `run.env` is merged over the inherited environment (`JAVA_TOOL_OPTIONS`
@@ -280,6 +291,10 @@ pub struct RunOutput {
     /// Labels of the drivers that wrote all their rounds and did not exit: the series is
     /// complete, what holds the process is in the log.
     pub hung_at_exit: Vec<String>,
+    /// Labels of the drivers that ended their series on purpose (the Python agent made a
+    /// checkpoint the last one because the time before the kill would not hold more): the series
+    /// is short, the retention record was taken, and the process was not killed for it.
+    pub stopped_early: Vec<String>,
     /// The run asked for a capture the runtime writes.
     pub capture_run: bool,
     /// A series of this harness with enough points for the gate existed before this run.
@@ -1739,6 +1754,8 @@ struct ModeRun {
     plan: Option<limit::Plan>,
     /// Labels of the drivers that wrote all their rounds and did not exit.
     hung_at_exit: Vec<String>,
+    /// Labels of the drivers that ended their series on purpose.
+    stopped_early: Vec<String>,
 }
 
 /// The time the run may still use: the nearest deadline less a reserve for the work that
@@ -2021,6 +2038,17 @@ fn gather_captures(
             "{}: {kind} capture failed: {}",
             pe.label,
             clip(&error, 160)
+        ));
+    }
+    for f in files.iter().filter(|f| {
+        f.role
+            .as_deref()
+            .is_some_and(|r| r.contains(capture::LOST_ROW_ROLE))
+    }) {
+        let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+        run.limitations.push(format!(
+            "{}: {name} was written whole before the kill; its round record was lost, so it is listed from the file itself",
+            pe.label
         ));
     }
     pymemray::note(ctx, &notes.errors(), &files);
@@ -2490,6 +2518,29 @@ fn run_driver_mode(
         // The loop fits its rounds into this, not into the time before the kill.
         attribution.push(("DLA_TIME_LIMIT_SECS", p.loop_secs.to_string()));
     }
+    let python = manifest.runtime == dla_core::runtime::Runtime::Python;
+    let mut reserve_note = None;
+    if capturing && !manifest.is_test_loop() {
+        // A capture driver keeps back what the capture of its last checkpoint may take: only the
+        // limit the process fits its rounds into is lowered, never the time before the kill.
+        let heap = limit::heap_secs();
+        let reserve = limit::Plan::capture_secs(&opts.capture, dumps_wanted, python, heap);
+        let loop_secs =
+            limit::Plan::driver_loop_secs(timeout, &opts.capture, dumps_wanted, python, heap);
+        attribution.push(("DLA_TIME_LIMIT_SECS", loop_secs.to_string()));
+        if reserve > 0 {
+            reserve_note = Some(limit::Plan::capture_reserve_note(
+                timeout.as_secs(),
+                reserve,
+                python,
+            ));
+        }
+    }
+    if capturing && python {
+        // When the runner kills the process (epoch seconds): the agent measures what a checkpoint
+        // costs and ends the series in time for the last one. The exit grace is not part of it.
+        attribution.push(("DLA_KILL_AT", kill_at_value(timeout)));
+    }
     let spec = pe.exec_spec(timeout, &command, &attribution);
     let res = exec(ctx, &spec)?;
     let mut run = ModeRun {
@@ -2497,6 +2548,7 @@ fn run_driver_mode(
         plan,
         ..ModeRun::default()
     };
+    run.limitations.extend(reserve_note);
     let log_rel = paths.rel(ctx, &spec.log);
     run.logs.push(log_rel.clone());
     run.scan_logs.push((label.clone(), spec.log.clone()));
@@ -2566,7 +2618,19 @@ fn run_driver_mode(
     if capturing {
         gather_captures(ctx, paths, &pe, pid, &file, None, res.stopped(), &mut run);
     }
-    let complete = cps.len() >= total_rounds as usize;
+    // A series the process ended on purpose is a short series, not a killed one.
+    let series_end = cps.iter().find_map(|r| r.dump.series_end.clone());
+    let complete = cps.len() >= total_rounds as usize || series_end.is_some();
+    if let Some(e) = &series_end {
+        run.stopped_early.push(label.clone());
+        run.limitations.push(series_end_limitation(
+            &label,
+            e,
+            total_rounds,
+            timeout.as_secs(),
+            cps.len(),
+        ));
+    }
     if res.stopped() {
         stop_limitations(
             &mut run,
@@ -2581,14 +2645,19 @@ fn run_driver_mode(
                 capped,
                 deadline: allow.map(|a| a.deadline.as_str()),
                 phase: phase_line(&dump),
+                series_end: series_end.as_ref(),
             },
             &res,
         );
-        if let Some((x, secs)) = stop_pace_sample(complete, planned, &res) {
+        // A capture run's clock holds its snapshots: it would make the next plain plan too
+        // cautious.
+        if !capturing && let Some((x, secs)) = stop_pace_sample(complete, planned, &res) {
             pace.push(x, secs);
         }
     } else if res.code == Some(0) {
-        pace.push(planned, res.wall_ms as f64 / 1000.0);
+        if !capturing {
+            pace.push(planned, res.wall_ms as f64 / 1000.0);
+        }
     } else if let Some(note) = exit_note(&label, &res) {
         run.limitations.push(format!("{note} (log {log_rel})"));
     }
@@ -2598,7 +2667,7 @@ fn run_driver_mode(
         ));
         return Ok(run);
     }
-    if cps.len() < total_rounds as usize {
+    if cps.len() < total_rounds as usize && series_end.is_none() {
         run.limitations.push(format!(
             "driver {label} wrote {} of {total_rounds} rounds",
             cps.len()
@@ -2650,6 +2719,33 @@ fn run_driver_mode(
     Ok(run)
 }
 
+/// When the runner kills a process that gets `timeout`, as epoch seconds with one decimal.
+fn kill_at_value(timeout: Duration) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{:.1}", (now + timeout).as_secs_f64())
+}
+
+/// The limitation of a series the process ended on purpose.
+fn series_end_limitation(
+    label: &str,
+    e: &dla_core::harness::DumpSeriesEnd,
+    total_rounds: u32,
+    limit_secs: u64,
+    points: usize,
+) -> String {
+    format!(
+        "driver {label}{}{} of {} on purpose: {:.0} s were left before the {limit_secs} s time limit and the last checkpoint with the retention record needs about {:.0} s. The record was taken at round {}; the series has {points} points. For a longer series give the harness more time (timeout_secs in harness.json) or use a cheaper unit.",
+        dla_core::series::SERIES_STOPPED_MARK,
+        e.round,
+        e.planned.max(total_rounds),
+        e.left_secs,
+        e.need_secs,
+        e.round
+    )
+}
+
 /// The pace sample of a driver the runner stopped, a lower bound on the clock of a run that
 /// exits 0 (the runner's own, from the start of the process): a driver that wrote all its rounds
 /// gives the planned size at the time the last one was seen; a cut one gives the size of its
@@ -2674,6 +2770,8 @@ struct StopFacts<'a> {
     capped: bool,
     deadline: Option<&'a str>,
     phase: Option<String>,
+    /// Set when the process ended its series on purpose.
+    series_end: Option<&'a dla_core::harness::DumpSeriesEnd>,
 }
 
 /// The limitations of a driver the runner stopped: at the timeout, or at the finish line. A
@@ -2702,10 +2800,18 @@ fn stop_limitations(run: &mut ModeRun, f: &StopFacts<'_>, res: &ExecResult) {
             .phase
             .as_ref()
             .map_or(String::new(), |p| format!("; it was last in: {p}"));
-        run.limitations.push(format!(
-            "driver {label}: all {} rounds were written; {after}{last}{seen}{phase}; the series is complete",
-            f.total_rounds
-        ));
+        if let Some(e) = f.series_end {
+            run.limitations.push(format!(
+                "driver {label}: stopped its series at round {} of {} on purpose and {after}{last}{seen}{phase}; the series is short and its record was taken",
+                e.round,
+                e.planned.max(f.total_rounds)
+            ));
+        } else {
+            run.limitations.push(format!(
+                "driver {label}: all {} rounds were written; {after}{last}{seen}{phase}; the series is complete",
+                f.total_rounds
+            ));
+        }
         run.limitations.push(format!(
             "driver {label}: a hook, test cleanup, thread, timer or goroutine of the workload still holds the process at exit; if it is not the hooks' own cleanup, it may itself be a leak (see the stack)"
         ));
@@ -4255,6 +4361,7 @@ pub fn run_points(
         out.logs.extend(run.logs.iter().cloned());
         out.exits.extend(run.exits.iter().cloned());
         out.hung_at_exit.extend(run.hung_at_exit.iter().cloned());
+        out.stopped_early.extend(run.stopped_early.iter().cloned());
         out.captures.extend(run.captures.iter().cloned());
         first_log = first_log.or_else(|| run.logs.first().cloned());
         scan_logs.extend(run.scan_logs.iter().cloned());
@@ -4581,7 +4688,7 @@ fn record_capture_coverage(
     .map_err(|e| e.to_refusal())?;
     for name in blocked {
         out.limitations
-            .push(format!("--capture {name}: no file was written"));
+            .push(dla_core::tool_failed::capture_no_file_line(name));
     }
     Ok(())
 }
@@ -4943,6 +5050,7 @@ fn run_loaded(
         "processes": out.processes,
         "exits": out.exits.iter().map(|(l, c)| json!({"label": l, "code": c})).collect::<Vec<_>>(),
         "hung_at_exit": out.hung_at_exit,
+        "stopped_early": out.stopped_early,
         "detectors": out.detectors,
         "gaps": out.gaps,
         "limitations": out.limitations,
@@ -5009,6 +5117,9 @@ fn run_loaded(
     });
     if !out.hung_at_exit.is_empty() {
         result["hung_at_exit"] = json!(out.hung_at_exit);
+    }
+    if !out.stopped_early.is_empty() {
+        result["stopped_early"] = json!(out.stopped_early);
     }
     if !out.partial.is_empty() {
         result["partial"] = json!({
@@ -5188,6 +5299,9 @@ fn run_loaded(
     if !out.hung_at_exit.is_empty() {
         summary["hung_at_exit"] = json!(out.hung_at_exit);
     }
+    if !out.stopped_early.is_empty() {
+        summary["stopped_early"] = json!(out.stopped_early);
+    }
     let planned = manifest.warmup + opts.iterations.unwrap_or(manifest.iterations) + opts.extra;
     let attention = attention_lines(
         &manifest,
@@ -5197,10 +5311,16 @@ fn run_loaded(
         &hdir_of_run.join(format!("executed-{first}.json")),
     );
     let mut attention = attention;
-    if !out.hung_at_exit.is_empty() {
+    let hung_whole: Vec<&str> = out
+        .hung_at_exit
+        .iter()
+        .filter(|l| !out.stopped_early.contains(l))
+        .map(String::as_str)
+        .collect();
+    if !hung_whole.is_empty() {
         attention.push(format!(
             "DRIVER DID NOT EXIT: {} wrote all its rounds (the series is complete) and was stopped; the stack is at the end of its log. Fix the hooks' cleanup before the next harness on this package",
-            out.hung_at_exit.join(", ")
+            hung_whole.join(", ")
         ));
     }
     attention.extend(keep::attention(
@@ -5225,17 +5345,26 @@ fn run_loaded(
     ))
 }
 
-/// The probes of a series that read nothing for want of a tracked object: `(probe path, type)`,
-/// from the limitations `probe <path>: no tracked object of type <T>: ...`. A probe the series
-/// has a column for read something at some point (a driver that tracks late), so it is left out.
-pub fn unwired_probes(limitations: &[String], columns: &[String]) -> Vec<(String, String)> {
-    let mark = format!(": {}", dla_core::harness::GO_UNTRACKED_MARK);
+/// The probes of a series that read nothing for want of an object: `(probe path, type, python)`,
+/// from the limitations `probe <path>: no tracked object of type <T>: ...` (Go) and
+/// `probe <path>: no live instance of <module.Class> at this checkpoint ...` (Python). A probe
+/// the series has a column for read something at some point (a driver that tracks late, an
+/// instance built in a later round), so it is left out.
+pub fn unwired_probes(limitations: &[String], columns: &[String]) -> Vec<(String, String, bool)> {
+    let go_mark = format!(": {}", dla_core::harness::GO_UNTRACKED_MARK);
+    let py_mark = format!(": {}", dla_core::harness::PY_NO_INSTANCE_MARK);
     limitations
         .iter()
         .filter_map(|l| {
             let rest = l.strip_prefix("probe ")?;
-            let (path, after) = rest.split_once(&mark)?;
-            let ty = after.split(':').next()?.trim();
+            let (path, ty, python) = if let Some((path, after)) = rest.split_once(&go_mark) {
+                (path, after.split(':').next()?.trim(), false)
+            } else {
+                let (path, after) = rest.split_once(&py_mark)?;
+                // `<module.Class> at this checkpoint`: the class is the last dotted part.
+                let full = after.split_whitespace().next()?;
+                (path, full.rsplit('.').next()?.trim(), true)
+            };
             let has_column = columns.iter().any(|c| {
                 c.strip_prefix("probe:").is_some_and(|rest| {
                     rest == path
@@ -5244,28 +5373,48 @@ pub fn unwired_probes(limitations: &[String], columns: &[String]) -> Vec<(String
                             .is_some_and(|tail| tail.starts_with('.'))
                 })
             });
-            (!ty.is_empty() && !has_column).then(|| (path.to_owned(), ty.to_owned()))
+            (!ty.is_empty() && !has_column).then(|| (path.to_owned(), ty.to_owned(), python))
         })
         .collect()
 }
 
-/// The attention line for listed probes that had no tracked object, or `None`.
+/// The attention line for listed probes that had no object to read, or `None`.
 fn unwired_probe_line(out: &RunOutput, harness: &str) -> Option<String> {
     let probes = unwired_probes(&out.limitations, &out.probe_columns);
     if probes.is_empty() {
         return None;
     }
     let mut types: Vec<&str> = Vec::new();
-    for (_, t) in &probes {
+    for (_, t, _) in &probes {
         if !types.contains(&t.as_str()) {
             types.push(t);
         }
     }
+    // The first listed probe names the fix: Python keeps an instance alive, Go tracks one.
+    let fix = if probes[0].2 {
+        dla_core::harness::not_wired_remedy(
+            &dla_core::harness::ProbeTarget::PyInstance {
+                module: String::new(),
+                qualname: String::new(),
+                attr: String::new(),
+            },
+            types[0],
+        )
+        .replace(
+            " (build it in setup or keep it in the state the units share)",
+            "",
+        )
+    } else {
+        format!("add dlaTrack(<your {}>) in dlaSetup", types[0])
+    };
+    let what = if probes[0].2 {
+        format!("{} probe(s) found no live instance", probes.len())
+    } else {
+        format!("{} listed probe(s) have no tracked object", probes.len())
+    };
     Some(clip(
         &format!(
-            "PROBE NOT WIRED: add dlaTrack(<your {}>) in dlaSetup, then dla harness run {harness} again ({} listed probe(s) have no tracked object: {})",
-            types[0],
-            probes.len(),
+            "PROBE NOT WIRED: {fix}, then dla harness run {harness} again ({what}: {})",
             types.join(", ")
         ),
         160,
@@ -5322,6 +5471,17 @@ pub fn attention_lines(
     }
     let need = dla_stats::GateThresholds::default().min_points;
     let measured = out.points.saturating_sub(manifest.warmup);
+    // A series the process ended on purpose is short, not cut: its retention record exists.
+    let stopped = !out.stopped_early.is_empty();
+    if stopped {
+        lines.push(clip(
+            &format!(
+                "SERIES STOPPED EARLY: {} of {planned} points; the time limit left no room for another round and the retention record. The record is taken; the series is short and shows no flat line",
+                out.points
+            ),
+            160,
+        ));
+    }
     if out.capture_run
         && out.earlier_full_series
         && out.tool.is_none()
@@ -5350,6 +5510,7 @@ pub fn attention_lines(
         ));
     } else if out.tool.is_none() && !out.series.is_empty() && measured < need {
         let cut = out.points < planned
+            && !stopped
             && !out
                 .limitations
                 .iter()
@@ -5363,7 +5524,7 @@ pub fn attention_lines(
             ),
             160,
         ));
-    } else if out.tool.is_none() && out.points < planned && !out.series.is_empty() {
+    } else if out.tool.is_none() && out.points < planned && !out.series.is_empty() && !stopped {
         lines.push(clip(
             &format!(
                 "PROCESS CUT: {} of {planned} points arrived; give the harness more time (timeout_secs in harness.json) or a cheaper unit before trusting the series",
@@ -5489,9 +5650,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("pkg.Cache.a".to_owned(), "Cache".to_owned()),
-                ("pkg.Cache.b".to_owned(), "Cache".to_owned()),
-                ("pkg.Pool.c".to_owned(), "Pool".to_owned()),
+                ("pkg.Cache.a".to_owned(), "Cache".to_owned(), false),
+                ("pkg.Cache.b".to_owned(), "Cache".to_owned(), false),
+                ("pkg.Pool.c".to_owned(), "Pool".to_owned(), false),
             ]
         );
         assert!(super::unwired_probes(&limits(&["the unit is too slow"]), &[]).is_empty());
@@ -5506,7 +5667,7 @@ mod tests {
                 "probe:pkg.Pool.cx".to_owned(),
             ],
         );
-        assert_eq!(late, [("pkg.Pool.c".to_owned(), "Pool".to_owned())]);
+        assert_eq!(late, [("pkg.Pool.c".to_owned(), "Pool".to_owned(), false)]);
         let sized = super::unwired_probes(
             &limits(&[
                 "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
@@ -5546,6 +5707,56 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().all(|l| l.len() <= 160), "{lines:?}");
+    }
+
+    #[test]
+    fn a_python_instance_probe_with_no_live_instance_makes_its_own_first_attention_line() {
+        let limits = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let lim = limits(&[
+            "probe pkg.mod.Registry._items: no live instance of pkg.mod.Registry at this checkpoint: nothing measured",
+            "probe pkg.mod.Server._conns: no live instance of pkg.mod.Server at this checkpoint: nothing measured",
+            "probe pkg.mod.Other.x: 2 live instances found, none has the attribute set",
+        ]);
+        let found = super::unwired_probes(&lim, &[]);
+        assert_eq!(
+            found,
+            [
+                (
+                    "pkg.mod.Registry._items".to_owned(),
+                    "Registry".to_owned(),
+                    true
+                ),
+                (
+                    "pkg.mod.Server._conns".to_owned(),
+                    "Server".to_owned(),
+                    true
+                ),
+            ]
+        );
+        // An instance built in a later round has a value at some point: not listed.
+        let late = super::unwired_probes(&lim, &["probe:pkg.mod.Registry._items".to_owned()]);
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].1, "Server");
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        let m = tests_support::manifest();
+        let out = RunOutput {
+            series: vec!["S1".into()],
+            points: 5,
+            modes: vec![KeyMode::Fresh],
+            limitations: lim,
+            ..RunOutput::default()
+        };
+        let lines = attention_lines(&m, &out, 9, &ledger, &dir.path().join("none.json"));
+        assert!(
+            lines[0].starts_with(
+                "PROBE NOT WIRED: keep an instance of Registry alive until the last checkpoint"
+            ) && lines[0].contains("dla harness run")
+                && lines[0].contains("2 probe(s) found no live instance"),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("dlaTrack"), "{lines:?}");
+        assert!(lines[0].chars().count() <= 160, "{lines:?}");
     }
 
     #[test]
@@ -5875,7 +6086,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[1].starts_with("SHORTENED TO FIT 420 s: the loop got 338 s")
+            lines[1].starts_with("SHORTENED TO FIT 420 s: the loop got 311 s")
                 && lines[1].contains("rounds 9 to 3"),
             "{lines:?}"
         );

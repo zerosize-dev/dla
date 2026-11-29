@@ -115,3 +115,13 @@ file starts with a comment block above the first `DLA-HOOK`: per target the find
 the rule's message, up to 3 writers and 3 removers (`file:line` with the enclosing function), what its
 probe reads, and one line of instruction by holder kind. `setup` and `unit` are filled so that every
 unit reaches each target with a new key.
+
+## Time limit of a capture run
+
+For a capture run `dla harness run` keeps back what the capture of the last checkpoint may take. A capture driver
+gets `DLA_TIME_LIMIT_SECS` lowered by that reserve (never under a third of the process); a Python capture run
+(driver or test loop) also gets `DLA_KILL_AT`, the epoch second when the process is killed. The Python agent
+measures its own checkpoints and may end the series early to fit the retention record (see
+`harness/python/README.md`); the run then says `SERIES STOPPED EARLY`. The tool never cuts `DLA_ROUNDS`. Only
+Python is guarded this way: the other runtimes get the reserve in their time limit and nothing more.
+

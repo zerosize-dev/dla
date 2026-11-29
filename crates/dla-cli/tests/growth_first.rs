@@ -408,3 +408,55 @@ fn the_next_batch_is_refused_until_the_capture_is_summarized_and_a_probe_is_not(
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["ok"], true, "{v}");
 }
+
+#[test]
+fn a_capture_the_tool_failed_at_twice_no_longer_leads_the_trend_or_refuses_the_next_batch() {
+    let r = scene("python", "py.traced", STEEP);
+    let t = r.ok(&["trend", "S1"]);
+    assert!(t["next"][0].as_str().unwrap().starts_with(CAPTURE), "{t}");
+    // Two capture runs of H1 with the current driver wrote no file.
+    let h = r.run_dir.join("harness/H1");
+    fs::create_dir_all(h.join("driver")).unwrap();
+    fs::write(h.join("driver/driver.py"), "a").unwrap();
+    let digest = dla_core::harness::driver_digest(&r.run_dir, "H1").unwrap();
+    for n in [1, 2] {
+        fs::write(
+            h.join(format!("run-S{n}.json")),
+            json!({"series": [format!("S{n}")], "driver_digest": digest,
+                   "limitations": ["--capture alloc: no file was written",
+                                   "--capture heap: no file was written"],
+                   "captures": [], "exits": [{"label": "p1-fresh", "code": 0}]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    // The trend no longer leads with the capture, `run status` does not offer it as the next
+    // command, and the next batch is written.
+    let t = r.ok(&["trend", "S1"]);
+    let next0 = t["next"]
+        .as_array()
+        .and_then(|n| n.first())
+        .and_then(Value::as_str);
+    assert!(!next0.unwrap_or_default().starts_with(CAPTURE), "{t}");
+    let (_, st) = r.run(&["run", "status"]);
+    assert!(
+        !st["next_command"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("none to run"),
+        "{st}"
+    );
+    let items = r.items(&["--final"]);
+    let parked: Vec<&Value> = items
+        .iter()
+        .filter(|m| m["kind"] == "tool_failed")
+        .collect();
+    assert_eq!(parked.len(), 1, "{items:?}");
+    assert!(
+        items.iter().all(|m| m["kind"] != "residual_capture"),
+        "{items:?}"
+    );
+    let (code, v) = r.run(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+}

@@ -314,7 +314,9 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: HarnessCmd) -> 
                 // would not look at. A harness made for a named finding is not held back.
                 if g.probe.is_empty()
                     && g.entry.is_empty()
-                    && let Some(u) = dla_core::gate::uncaptured_residuals(&view).first()
+                    && let Some(u) = dla_core::gate::uncaptured_residuals(&view)
+                        .iter()
+                        .find(|u| u.parked.is_none())
                 {
                     return Err(Failure::refuse(
                         dla_core::error::codes::CAPTURE_FIRST,

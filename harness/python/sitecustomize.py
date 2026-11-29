@@ -26,6 +26,7 @@ import gc
 import importlib
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import sys
@@ -43,6 +44,8 @@ _T0 = time.monotonic()
 _MAX_OBJECTS = 2_000_000
 _COVERAGE_CAP = 20000
 _PROBE_DEADLINE_S = 60.0
+_INSTANCE_WALK_TOP = 2000  # values whose reachable memory an instance probe walks
+_INSTANCE_CHUNK = 500  # instances read between two looks at the clock
 _MODULE_NAME_CAP = 150
 _checkpoint_written = False
 _checkpoint_count = 0
@@ -441,10 +444,11 @@ def _opaque(obj):
     return root in _OPAQUE_ROOTS
 
 
-def walk(root):
-    """Return (objects, shallow_bytes, truncated) reachable from root; iterative and bounded."""
+def walk(root, *more):
+    """Return (objects, shallow_bytes, truncated) reachable from root (and from `more`, sharing
+    one visited set, so an object two roots hold is counted once); iterative and bounded."""
     seen = set()
-    stack = [root]
+    stack = [root, *more]
     count = 0
     total = 0
     while stack:
@@ -600,8 +604,232 @@ def _resolve_path(root, dotted):
 def _normalise_kind(raw):
     return str(raw or "").replace("_", "").replace("-", "").lower()
 
+# ---------------------------------------------------------------------------------------------
+# instance probes
+# ---------------------------------------------------------------------------------------------
 
-def _probes(limitations):
+_instance_specs_cache = None
+_instance_state = {}  # path -> {"freeze": freeze count at the last read, "seen": instances were found, "tainted": objects were frozen after that}
+_SIZED_BASES = (dict, list, set, frozenset, tuple, bytearray, collections.deque)
+_MISSING = object()
+
+
+def _instance_deadline_s():
+    raw = _env("DLA_INSTANCE_SECS")
+    try:
+        return float(raw) if raw is not None else 10.0
+    except ValueError:
+        return 10.0
+
+
+def _instance_specs():
+    """The `py-instance` targets of probes.json, read once: `(probe id, module, qualname, attr)`."""
+    global _instance_specs_cache
+    if _instance_specs_cache is not None:
+        return _instance_specs_cache
+    found = []
+    path = _env("DLA_HARNESS_PROBES")
+    if path is not None:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                specs = json.load(fh)
+            if isinstance(specs, dict):
+                specs = specs.get("probes", [])
+            for spec in specs:
+                target = spec.get("target") if isinstance(spec.get("target"), dict) else spec
+                if _normalise_kind(target.get("kind")) == "pyinstance":
+                    found.append((spec.get("id"), target.get("module"), target.get("qualname"), target.get("attr")))
+        except BaseException:
+            found = []
+    _instance_specs_cache = found
+    return found
+
+
+def _class_of(mod, qualname):
+    """The class `qualname` names at the top of `mod`, found without running project code (a
+    plain look at each `__dict__`: no `__getattr__`, no property). None when it is not a class."""
+    obj = mod
+    for part in str(qualname).split("."):
+        table = getattr(obj, "__dict__", None)
+        if not isinstance(table, (dict, types.MappingProxyType)):
+            return None
+        obj = table.get(part)
+        if obj is None:
+            return None
+    return obj if isinstance(obj, type) else None
+
+
+def _with_subclasses(cls):
+    out = {cls}
+    todo = [cls]
+    while todo:
+        try:
+            subs = type.__subclasses__(todo.pop())
+        except BaseException:
+            continue
+        for sub in subs:
+            if sub not in out:
+                out.add(sub)
+                todo.append(sub)
+    return out
+
+
+def _instance_index(objs, limitations):
+    """The live instances of every probed class (and its subclasses), from the list of objects the
+    checkpoint already built: `{id(type): [instances]}` and the bookkeeping the reads need. One
+    pass of C-level calls over the list. None when no instance probe is listed."""
+    specs = _instance_specs()
+    if not specs or objs is None:
+        return None
+    wanted = {}
+    for _pid, modname, qualname, _attr in specs:
+        mod = _find_module(modname)
+        cls = _class_of(mod, qualname) if mod is not None else None
+        if cls is not None:
+            for t in _with_subclasses(cls):
+                wanted[id(t)] = t
+    mark_phase(f"instance scan ({len(objs)} objects)")
+    by_type = {}
+    if wanted:
+        flags = map(wanted.__contains__, map(id, map(type, objs)))
+        for obj in itertools.compress(objs, flags):
+            by_type.setdefault(id(type(obj)), []).append(obj)
+    frozen = 0
+    try:
+        frozen = gc.get_freeze_count()
+    except BaseException:
+        pass
+    if frozen:
+        limitations.append(
+            f"instance probes: {frozen} objects are frozen (gc.freeze) and are not scanned; instances among them are missing, so no sum is written once objects were frozen after instances were first read"
+        )
+    return {"by_type": by_type, "types": wanted, "frozen": frozen, "scanned": len(objs)}
+
+
+def _safe_len(value):
+    """The length of a built-in container, by the type's own method (never the project's override)."""
+    for base in _SIZED_BASES:
+        if isinstance(value, base):
+            return int(base.__len__(value))
+    return None
+
+
+def _read_instance_attr(obj, names):
+    """The value of one attribute of one instance, read without running project code: a slot by
+    its member descriptor, anything else from the instance's own `__dict__`. `(_MISSING, None)`
+    when it is not set, `(_MISSING, "descriptor")` for a property or other data descriptor. A
+    class-level default is not the instance's value and is never read."""
+    tp = type(obj)
+    for name in names:
+        for klass in tp.__mro__:
+            entry = klass.__dict__.get(name, _MISSING)
+            if entry is _MISSING:
+                continue
+            if type(entry) is types.MemberDescriptorType:
+                try:
+                    return type(entry).__get__(entry, obj, tp), None
+                except AttributeError:
+                    return _MISSING, None
+            if hasattr(type(entry), "__set__") or hasattr(type(entry), "__delete__"):
+                return _MISSING, "descriptor"
+            break
+        try:
+            table = object.__getattribute__(obj, "__dict__")  # builds the dict of an inline-values instance once
+        except BaseException:
+            continue
+        if isinstance(table, dict):
+            value = dict.get(table, name, _MISSING)
+            if value is not _MISSING:
+                return value, None
+    return _MISSING, None
+
+
+def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitations):
+    path = f"{modname}.{qualname}.{attr}"
+    base = {"id": probe_id, "name": f"{qualname}.{attr}", "path": path, "size": None, "reachable": None, "bytes": None, "instances": None, "max": None, "agg": "sum", "partial": None, "error": None}
+    mod = _find_module(modname)
+    cls = _class_of(mod, qualname) if mod is not None else None
+    if cls is None:
+        base["error"] = f"attribute path failed: {modname} has no class named {qualname} at module level (a class made inside a function cannot be found): nothing measured"
+        return base
+    instances = []
+    for t in _with_subclasses(cls):
+        instances.extend(index["by_type"].get(id(t), ()))
+    total = len(instances)
+    frozen_now = index["frozen"]
+    state = _instance_state.setdefault(path, {"freeze": frozen_now, "seen": False, "tainted": False})
+    if frozen_now == 0:
+        state["tainted"] = False  # everything was unfrozen: nothing is hidden
+    elif state["seen"] and frozen_now > state["freeze"]:
+        state["tainted"] = True  # objects were frozen after instances were first read: some may be hidden for good
+    state["freeze"] = frozen_now
+    if total:
+        state["seen"] = True
+    base["instances"] = float(total)
+    if total == 0:
+        base["error"] = f"no live instance of {modname}.{qualname} at this checkpoint: nothing measured"
+        return base
+    names = [attr]
+    if attr.startswith("__") and not attr.endswith("__"):
+        names.insert(0, "_" + qualname.rsplit(".", 1)[-1].lstrip("_") + attr)
+    values = []  # (size, value) of the instances that hold the attribute
+    descriptor = False
+    unsized = False
+    read = 0
+    for obj in instances:
+        if read % _INSTANCE_CHUNK == 0 and time.monotonic() > deadline:
+            break
+        read += 1
+        value, why = _read_instance_attr(obj, names)
+        if why == "descriptor":
+            descriptor = True
+        if value is _MISSING:
+            continue
+        size = _safe_len(value)
+        if size is None:
+            unsized = True
+            continue
+        values.append((size, value))
+    if read < total:
+        base["partial"] = True
+        base["error"] = f"could not read the field: instance read stopped after {_instance_deadline_s():g} s: {read} of {total} instances read; no sum is written because a partial sum would hide growth"
+        return base
+    if state["tainted"]:
+        base["partial"] = True
+        base["error"] = f"could not read the field: {total} live instances found, but {frozen_now} objects were frozen (gc.freeze) after instances were first read, so some may be hidden; no sum is written because a partial sum would hide growth"
+        return base
+    if not values:
+        if descriptor:
+            base["error"] = "could not read the field: the name is a property or descriptor, so it is not read (a probe never runs project code)"
+        elif unsized:
+            base["error"] = "could not read the field: the value is not a built-in container, so its length cannot be read without running project code"
+        else:
+            base["error"] = f"could not read the field: {total} live instances found, none has the attribute set: nothing measured"
+        return base
+    if unsized:
+        note = f"probe {path}: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out"
+        if note not in limitations:
+            limitations.append(note)
+    base["size"] = float(sum(v[0] for v in values))
+    base["instances"] = float(len(values))
+    base["max"] = float(max(v[0] for v in values))
+    top = sorted(values, key=lambda v: v[0], reverse=True)[:_INSTANCE_WALK_TOP]
+    reachable, nbytes, truncated = walk(*[v[1] for v in top])
+    if truncated:
+        base["error"] = f"walk truncated at {_MAX_OBJECTS} objects"
+    else:
+        base["reachable"] = float(reachable)
+        base["bytes"] = float(nbytes)
+        if len(values) > _INSTANCE_WALK_TOP:
+            note = f"probe {path}: reachable and bytes cover the {_INSTANCE_WALK_TOP} largest of {len(values)} instances"
+            if note not in limitations:
+                limitations.append(note)
+    return base
+
+
+
+
+def _probes(limitations, instances=None):
     path = _env("DLA_HARNESS_PROBES")
     if path is None:
         return []
@@ -617,6 +845,7 @@ def _probes(limitations):
     not_loaded = []
     statuses = []  # one `probe <path>: <status>` line per probe, outside the column cap
     deadline = time.monotonic() + _PROBE_DEADLINE_S
+    instance_deadline = time.monotonic() + _instance_deadline_s()
     for spec in specs:
         path = None
         try:
@@ -625,6 +854,11 @@ def _probes(limitations):
             kind = _normalise_kind(target.get("kind"))
             if not kind.startswith("py"):
                 continue  # another runtime's probe
+            if kind not in ("pymodule", "pyglobal", "pyattr", "pyinstance"):
+                note = f"probe {probe_id}: unknown probe kind {target.get('kind')!r} for this agent: nothing measured"
+                if note not in limitations:
+                    limitations.append(note)
+                continue
             modname = target.get("module")
             path = str(modname)
             mark_phase(f"checkpoint: probe {probe_id} ({kind} {modname})")
@@ -633,10 +867,13 @@ def _probes(limitations):
                 path = f"{modname}.{target.get('name')}"
             elif kind == "pyattr":
                 path = f"{modname}.{target.get('qualname')}"
+            elif kind == "pyinstance":
+                path = f"{modname}.{target.get('qualname')}.{target.get('attr')}"
             if mod is None:
                 if str(modname) not in not_loaded:
                     not_loaded.append(str(modname))
-                statuses.append(f"probe {path}: module not imported by the workload at this checkpoint (a probe never imports it)")
+                # The error record says it: its limitation line is `probe <module>: module not loaded ...`.
+                out.append(_record(probe_id, modname, str(modname), None, "module not loaded by the workload at this checkpoint (a probe never imports it)"))
                 continue
             if kind == "pymodule":
                 found = _module_probes(probe_id, modname, mod, deadline)
@@ -645,6 +882,8 @@ def _probes(limitations):
                     statuses.append(f"probe {path}: ok")
                 elif time.monotonic() <= deadline:
                     statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
+                else:
+                    statuses.append(f"probe {path}: attribute path failed: walk stopped at the deadline")
             elif kind == "pyglobal":
                 name = target.get("name")
                 out.append(_record(probe_id, name, path, _resolve_path(mod, name)))
@@ -653,6 +892,11 @@ def _probes(limitations):
                 qual = target.get("qualname")
                 out.append(_record(probe_id, qual, path, _resolve_path(mod, qual)))
                 statuses.append(f"probe {path}: ok")
+            elif kind == "pyinstance":
+                if instances is None:
+                    out.append(_record(probe_id, path, path, None, "instance index not built at this point: nothing measured"))
+                else:
+                    out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations))
         except _PathFailed as exc:
             statuses.append(f"probe {path}: attribute path failed at {exc.part!r}: {type(exc.cause).__name__}: {str(exc.cause)[:120]}")
         except BaseException as exc:
@@ -865,8 +1109,13 @@ def _write_json(path, doc, list_key=None):
         doc[list_key] = doc[list_key][: len(doc[list_key]) // 2]
         doc["truncated"] = True
         text = json.dumps(doc, separators=(",", ":"), default=str)
-    with open(path, "w", encoding="utf-8") as fh:
+    # Written whole or not at all: a file that has its name is complete, so a process killed in
+    # the middle of a write leaves no torn file (the runner lists a retention file of a killed
+    # process only when it parses).
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
+    os.replace(tmp, path)
 
 
 def _dump_here(seq, warmup, rounds, dumps):
@@ -1271,13 +1520,27 @@ def _capture_now(phase, x, last, types_full, objs, limitations, counted=None):
     for kind in sorted(_CAPTURE_KINDS):
         if kind not in ("alloc", "histogram", "nonheap", "heap") and final:
             limitations.append(f"--capture {kind} is not written by the python agent (alloc, histogram, nonheap and heap are)")
-    if "alloc" in _CAPTURE_KINDS and (here or final):
+    # The retention walk is taken first at every final: it reuses the block counts of this record,
+    # so the order costs nothing, and a kill later in the record then leaves the walk written.
+    walked = False
+    if "heap" in _CAPTURE_KINDS and final:
+        _capture_heap(out, directory, objs, counted, final, limitations)
+        walked = True
+    if "alloc" in _CAPTURE_KINDS and (here or final) and _step_fits("alloc", "allocation profile", final, limitations):
+        t_step = time.monotonic()
         _capture_tracemalloc(out, directory, limitations)
-    if "histogram" in _CAPTURE_KINDS and (here or final):
+        _deadline_note("alloc", time.monotonic() - t_step)
+    t_step = time.monotonic()
+    took_other = False
+    if "histogram" in _CAPTURE_KINDS and (here or final) and _step_fits("other", "type histogram", final, limitations):
         _capture_types(out, directory, types_full, len(objs), limitations)
-    if "nonheap" in _CAPTURE_KINDS and (here or final):
+        took_other = True
+    if "nonheap" in _CAPTURE_KINDS and (here or final) and _step_fits("other", "non-heap capture", final, limitations):
         _capture_resources(out, directory, x, objs, limitations)
-    if "heap" in _CAPTURE_KINDS and (here or final):
+        took_other = True
+    if took_other:
+        _deadline_note("other", time.monotonic() - t_step)
+    if "heap" in _CAPTURE_KINDS and (here or final) and not walked:
         _capture_heap(out, directory, objs, counted, final, limitations)
     if final:
         _cap_final = True
@@ -2439,7 +2702,10 @@ def _capture_heap(out, directory, objs, counted, final, limitations):
         if not final:
             return
         base = None if fresh else _heap_base["counts"]
-        doc = _heap_build(objs, base, counts, limitations)
+        bound, why = _walk_bound()
+        t_walk = time.monotonic()
+        doc = _heap_build(objs, base, counts, limitations, bound, why)
+        _deadline_note("walk", time.monotonic() - t_walk)
         _cap_seq["heap"] += 1
         path = os.path.join(directory, f"py-{_cap_seq['heap']}.retain.json")
         _write_json(path, doc, "sites")
@@ -2452,12 +2718,13 @@ def _capture_heap(out, directory, objs, counted, final, limitations):
             _heap_base["counts"] = None
 
 
-def _heap_build(objs, base, counts, limitations):
-    """The document of the file. Everything built here is local and gone when it returns."""
+def _heap_build(objs, base, counts, limitations, bound=None, why=None):
+    """The document of the file. Everything built here is local and gone when it returns. `bound`
+    replaces the time bound (`DLA_HEAP_SECS`) when the time limit leaves less; `why` says so."""
     import tracemalloc
 
     started = time.monotonic()
-    secs = _heap_secs()
+    secs = _heap_secs() if bound is None else bound
     deadline = started + secs
     scan_deadline = started + secs * _HEAP_SCAN_SHARE
     raw = _heap_raw_values()
@@ -2485,6 +2752,11 @@ def _heap_build(objs, base, counts, limitations):
         notes.append("values are not written: a dict key is shown as its type (DLA_RAW_VALUES=1 allows raw values)")
     sites = []
     walk = {"kept": 0, "walked": 0, "not_walked": 0, "scanned": 0, "of": len(objs), "bound_secs": secs}
+    if why:
+        walk["bound_why"] = why
+        notes.append(
+            f"the time limit left {secs:g} s for the walk (the bound is {_heap_secs():g} s): the walk is cut short by the deadline, so a kept object may have no chain"
+        )
     if picked:
         was_on = gc.isenabled()
         gc.disable()
@@ -2582,6 +2854,192 @@ def _heap_build(objs, base, counts, limitations):
 # ---------------------------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------------------------
+# the time limit: the last checkpoint and the retention record are taken before the kill
+# ---------------------------------------------------------------------------------------------
+#
+# `dla harness run` sets DLA_KILL_AT (epoch seconds) for a capture run: when it kills the process.
+# Only the process knows what a checkpoint costs (a block count, one snapshot of every traced
+# block, grows with the heap), so it measures the parts of a checkpoint and of a round. Before a
+# checkpoint, when the time to the kill would not hold this checkpoint, one more round and a full
+# last checkpoint, this checkpoint is made the last one and the series ends (`checkpoint` returns
+# True). Never at the first checkpoint: the walk needs its block counts as a base. The last
+# checkpoint takes the retention walk first, with a bound that fits the time left, then the other
+# captures that fit; a step left out is said in the record. Without DLA_KILL_AT nothing here acts.
+
+_DEADLINE_MARGIN = 1.25  # every cost is read at this share above what was measured
+_DEADLINE_SLACK = 5.0  # seconds always kept back
+_DEADLINE_WALK_MIN = 10.0  # shortest bound the walk is given
+_deadline = {
+    "block": 0.0, "alloc": 0.0, "other": 0.0, "probe": 0.0, "walk": 0.0, "ckpt": 0.0,
+    "traced": 0, "rounds": [], "round_end": None, "stopped": None,
+}
+_series_end_pending = None
+
+
+def _kill_at():
+    raw = _env("DLA_KILL_AT")
+    try:
+        value = float(raw) if raw is not None else None
+    except ValueError:
+        return None
+    return value if value is not None and value == value and value > 0 else None
+
+
+def _deadline_on():
+    return _CAPTURE_ON and _kill_at() is not None
+
+
+def kill_left():
+    """Seconds until the runner kills the process, or None when it did not say."""
+    at = _kill_at()
+    return None if at is None or not _CAPTURE_ON else at - time.time()
+
+
+def _deadline_note(name, secs):
+    """Remembers the dearest reading of a part of a checkpoint and the traced bytes then."""
+    if not _deadline_on():
+        return
+    if name == "block":
+        traced = _traced()
+        _deadline["traced"] = traced[0] if traced else 0
+    if secs > _deadline[name]:
+        _deadline[name] = secs
+
+
+def _prior():
+    """The first guess of one block count, in seconds (DLA_PROBE_PRIOR_SECS sets it and also keeps
+    every later reading from falling under it, for tests)."""
+    raw = _env("DLA_PROBE_PRIOR_SECS")
+    try:
+        return float(raw) if raw is not None else None
+    except ValueError:
+        return None
+
+
+def _scale():
+    """How much dearer a reading is now than when it was taken: traced bytes now over then."""
+    traced = _traced()
+    if not traced or not _deadline["traced"]:
+        return 1.0
+    return max(1.0, traced[0] / _deadline["traced"])
+
+
+def _part(name):
+    """The cost of one part of a checkpoint in seconds, with its margin and the growth of the heap."""
+    forced = _prior()
+    base = forced if forced is not None else 5.0
+    priors = {"block": base, "alloc": 2 * base, "other": base / 2, "probe": 2.0 if forced is None else base / 2}
+    got = _deadline[name]
+    if forced is not None:
+        got = max(got, priors[name])
+    elif got <= 0:
+        got = priors[name]
+    return got * _DEADLINE_MARGIN * _scale()
+
+
+def _walk_cost():
+    """What the walk is expected to take: it grows with the heap as the block count does, up to its bound."""
+    if "heap" not in _CAPTURE_KINDS:
+        return 0.0
+    return min(_heap_secs(), 4.0 * _part("block") + 2.0)
+
+
+def _steps_need(with_walk):
+    """Seconds the parts of a last checkpoint take after the block count."""
+    need = _part("probe")
+    if "alloc" in _CAPTURE_KINDS:
+        need += _part("alloc")
+    if "histogram" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
+        need += _part("other")
+    if with_walk:
+        need += _walk_cost()
+    return need
+
+
+def _final_need():
+    """Seconds a full last checkpoint takes (the reading, every capture and the walk at its estimate)."""
+    return _part("block") + _steps_need(True)
+
+
+def _ckpt_cost():
+    """What one ordinary checkpoint takes."""
+    return max(_part("block") + _part("probe"), _deadline["ckpt"] * _DEADLINE_MARGIN)
+
+
+def ckpt_secs():
+    """What one ordinary checkpoint is expected to take; 0.0 when the runner gave no kill time."""
+    return _ckpt_cost() if _deadline_on() else 0.0
+
+
+def reserve_secs(checkpoints_left):
+    """What a driver should keep for the checkpoints it has left, the last one in full; 0.0 when the
+    runner gave no kill time."""
+    if not _deadline_on():
+        return 0.0
+    ordinary = max(0, checkpoints_left - 1)
+    return ordinary * _ckpt_cost() + _final_need() + _DEADLINE_SLACK
+
+
+def _should_stop(left, this_cost, round_secs, final_need, seq, planned_last):
+    """True when this checkpoint must be the last: the time to the kill would not hold it, one more
+    round and a full last checkpoint. Never at the first checkpoint."""
+    return seq >= 2 and not planned_last and left < this_cost + _DEADLINE_MARGIN * round_secs + final_need
+
+
+def _deadline_decide(x):
+    """The `series_end` of this checkpoint when it must be the last one, else None."""
+    if not _deadline_on():
+        return None
+    try:
+        left = kill_left()
+        rounds = _deadline["rounds"]
+        round_secs = max(rounds) if rounds else 0.0
+        need = _final_need()
+        if not _should_stop(left, _ckpt_cost(), round_secs, need, _checkpoint_count, False):
+            return None
+        return {
+            "why": "deadline",
+            "round": _checkpoint_count,
+            "planned": _int_env("DLA_WARMUP", 0) + _int_env("DLA_ROUNDS", 0),
+            "left_secs": round(left, 1),
+            "need_secs": round(need, 1),
+        }
+    except BaseException:
+        return None
+
+
+def _walk_bound():
+    """`(bound, why)` for the walk of the last checkpoint: the bound the time left allows, between
+    10 s and DLA_HEAP_SECS; `why` is "deadline" when the time limit made it shorter."""
+    full = _heap_secs()
+    if not _deadline_on():
+        return full, None
+    left = kill_left()
+    rest = _part("probe") + _DEADLINE_SLACK + max(_DEADLINE_SLACK, 0.02 * max(left, 0.0))
+    if "alloc" in _CAPTURE_KINDS:
+        rest += _part("alloc")
+    if "histogram" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
+        rest += _part("other")
+    bound = max(min(_DEADLINE_WALK_MIN, full), min(full, left - rest))
+    return bound, ("deadline" if bound < full else None)
+
+
+def _step_fits(name, text, final, limitations):
+    """Whether a capture step of the last checkpoint fits the time left; says so when it is left out."""
+    if not final or not _deadline_on():
+        return True
+    left = kill_left()
+    need = _part(name)
+    keep = _part("probe") + _DEADLINE_SLACK
+    if need <= left - keep:
+        return True
+    limitations.append(
+        f"the {text} of the last round was not taken: it needs about {need:.0f} s and {max(left, 0.0):.0f} s were left before the time limit; the retention record was taken first"
+    )
+    return False
+
+
 def _clear_interpreter_caches():
     """Empties the interpreter's own caches (the type attribute cache keeps a reference to the
     name string of every attribute lookup, and a name built at run time is a new string each
@@ -2604,6 +3062,7 @@ def _clear_interpreter_caches():
 def _build(phase, x, last):
     limitations = []
     tick = phase == "tick"
+    t_build = time.monotonic()
     if not tick:
         mark_phase(f"{phase} record at x={x}: reading the process")
     rec = {
@@ -2644,6 +3103,7 @@ def _build(phase, x, last):
             limitations.append("tracemalloc not tracing: the py.blocks columns are unavailable")
         else:
             counted = _blocks_checkpoint(limitations)
+        _deadline_note("block", time.monotonic() - t_build)
     traced = _traced()
     if traced is not None:
         values["py.traced"] = traced[0]
@@ -2676,9 +3136,14 @@ def _build(phase, x, last):
             captures = _capture_now(phase, x, last, types_full, objs, limitations, counted)
             if captures:
                 rec["captures"] = captures
+        instances = _instance_index(objs, limitations)
         del objs, types_full
         mark_phase(f"{phase} record at x={x}: probes")
-        rec["probes"] = _probes(limitations)
+        t_probe = time.monotonic()
+        rec["probes"] = _probes(limitations, instances)
+        if phase == "checkpoint":
+            _deadline_note("probe", time.monotonic() - t_probe)
+        instances = None
         if _lines["on"]:
             rec["line_counts"] = dict(_lines["counts"])
         elif _lines["note"]:
@@ -2701,6 +3166,9 @@ def _build(phase, x, last):
         limitations.append(_chain_error)
     limitations.extend(_cap_notes)
     limitations.append("py.traced counts only allocations made after tracemalloc started (interpreter start-up excluded)")
+    if phase == "checkpoint" and _series_end_pending is not None:
+        rec["last"] = True
+        rec["series_end"] = _series_end_pending
     rec["limitations"] = limitations
     return rec
 
@@ -2730,11 +3198,31 @@ def dump(phase="exit", x=None, last=True):
 
 
 def checkpoint(x, last=False):
-    """Driver entry: write a checkpoint record; x is the number of units completed."""
-    global _checkpoint_written, _checkpoint_count
+    """Driver entry: write a checkpoint record; x is the number of units completed. Returns True when
+    the series should end here: the time limit leaves no room for another round and the last
+    checkpoint (this one was then written as the last, with the retention record first). A driver
+    that ignores the value is safe: no further record is written after a stop."""
+    global _checkpoint_written, _checkpoint_count, _series_end_pending
     _checkpoint_written = True
+    if _deadline["stopped"] is not None:
+        return True
     _checkpoint_count += 1
-    dump("checkpoint", x, last)
+    t_start = time.monotonic()
+    if _deadline["round_end"] is not None:
+        _deadline["rounds"].append(t_start - _deadline["round_end"])
+    stop = None if last else _deadline_decide(x)
+    _series_end_pending = stop
+    try:
+        dump("checkpoint", x, last or stop is not None)
+    finally:
+        _series_end_pending = None
+    took = time.monotonic() - t_start
+    if stop is not None:
+        _deadline["stopped"] = stop
+    elif not last:
+        _deadline["ckpt"] = max(_deadline["ckpt"], took)
+    _deadline["round_end"] = time.monotonic()
+    return stop is not None
 
 
 def note(text):

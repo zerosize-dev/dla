@@ -1635,6 +1635,17 @@ fn blind_spots(out: &mut String, view: &RunView) {
         any |= evidence_gaps(out, e);
     }
     none_if(out, any, false);
+
+    // Capture items the tool failed at twice stay in the report as not measured. The
+    // subsection is written only when there is one.
+    let parked = gate::parked_items(view);
+    if !parked.is_empty() {
+        out.push_str("### Not measured: the tool failed twice\n\n");
+        for (h, m) in parked {
+            let _ = writeln!(out, "- {h}: {}: {}", m.id, inline(&m.description));
+        }
+        out.push('\n');
+    }
 }
 
 /// Writes the limitations, unknowns and partial coverage of one record.

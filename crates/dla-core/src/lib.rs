@@ -66,6 +66,7 @@ pub mod static_hit;
 mod strict;
 pub mod testloop;
 pub mod timebudget;
+pub mod tool_failed;
 pub mod toolctx;
 pub mod trend;
 pub mod trigger;

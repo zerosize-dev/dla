@@ -613,7 +613,8 @@ fn capture_entry(ctx: &Ctx, id: &str) -> Option<(String, String)> {
     let view = dla_core::RunView::load_for(&ctx.run_dir, ctx.worker.as_deref()).ok()?;
     let u = dla_core::gate::uncaptured_residuals(&view)
         .into_iter()
-        .find(|u| u.series.iter().any(|s| s == id))?;
+        .find(|u| u.series.iter().any(|s| s == id))
+        .filter(|u| u.parked.is_none())?;
     // The capture was taken and not summarized: the `dla summarize` command whose records clear
     // the item (allocation stacks, or the heap summary: `measured_holders` counts retention paths
     // and allocation stacks only), not the capture again and not a histogram or non-heap command
@@ -829,6 +830,7 @@ fn missed_targets_entry(
         dla_core::harness::WiringCause::NoSize,
         dla_core::harness::WiringCause::Unrecorded,
         dla_core::harness::WiringCause::PathFailed,
+        dla_core::harness::WiringCause::NoInstance,
     ] {
         let unwired: Vec<String> = verdicts
             .iter()
@@ -857,7 +859,7 @@ fn missed_targets_entry(
                 String::new()
             },
             cause.advice(),
-            if cause == dla_core::harness::WiringCause::Untracked {
+            if cause.is_driver_fix() {
                 format!(", run {h} again")
             } else {
                 String::new()
@@ -951,7 +953,7 @@ fn entry_path_triggers(ctx: &Ctx, series: &dla_core::SeriesFile, out: &mut Map<S
         )
     } else if !unread.is_empty() {
         format!(
-            "{} was not measured here (its verdict is not constant): give the harness a size reading (a probe of the holder; for Go track the object, see the driver's hook comment), run it again, dla trend; a flat holder is shown only by a size reading",
+            "{} was not measured here (its verdict is not constant): give the harness a size reading (a probe of the holder; a Python instance attribute is read by itself while an instance is alive at the checkpoints; for Go track the object, see the driver's hook comment), run it again, dla trend; a flat holder is shown only by a size reading",
             unread.join(", ")
         )
     } else if !unchecked.is_empty() {

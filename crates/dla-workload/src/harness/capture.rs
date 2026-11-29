@@ -475,6 +475,20 @@ fn prune(base: &Path, keep: Option<u32>) -> Vec<PathBuf> {
     kept
 }
 
+/// What the role of a retention file says when its round record was lost to the kill.
+pub const LOST_ROW_ROLE: &str = "written whole; its round record was lost to the kill";
+
+/// Whether the file is a Python retention record that was written whole: it parses as JSON and
+/// holds the marker and the walk.
+fn whole_retention_file(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .is_some_and(|v| v.get("dla_pyretain").is_some() && v.get("walk").is_some())
+}
+
 /// Lists the capture files of one point after its process ended. `label_dir` is
 /// `out/<label>`, `run_rel` the run-relative path of that directory. Directories of other
 /// processes than `pid` are deleted when `pid` is known.
@@ -514,13 +528,28 @@ pub fn gather(
                 continue;
             }
             let note = notes.find(&name);
-            let confirmed = match kind {
+            let mut confirmed = match kind {
                 CaptureKind::Heap | CaptureKind::Histogram | CaptureKind::Alloc => {
                     note.is_some_and(|(_, c)| c.error.is_none())
                 }
                 CaptureKind::Jfr => !killed,
                 _ => true,
             };
+            // The Python agent writes a retention file whole or not at all, and it takes the
+            // walk before the rest of its last record. A process killed after the walk has the
+            // file but not the row that names it: the file is listed when it parses and holds
+            // the walk.
+            let mut lost_row = false;
+            if !confirmed
+                && note.is_none()
+                && killed
+                && kind == CaptureKind::Heap
+                && name.ends_with(".retain.json")
+                && whole_retention_file(&e.path())
+            {
+                confirmed = true;
+                lost_row = true;
+            }
             if !confirmed {
                 left_out.push(format!("{pid_name}/{name}"));
                 continue;
@@ -531,10 +560,12 @@ pub fn gather(
                 label: label.to_owned(),
                 seq,
                 x: note.and_then(|(x, _)| x).or(x_default),
-                role: Some(
+                role: Some(if lost_row {
+                    format!("{role}; {LOST_ROW_ROLE}")
+                } else {
                     note.and_then(|(_, c)| c.role.clone())
-                        .unwrap_or_else(|| role.to_owned()),
-                ),
+                        .unwrap_or_else(|| role.to_owned())
+                }),
                 bytes: md.len(),
                 ms: note.and_then(|(_, c)| c.ms),
                 captured_at: rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),

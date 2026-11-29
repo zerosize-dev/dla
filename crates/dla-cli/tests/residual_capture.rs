@@ -467,3 +467,133 @@ fn a_row_under_the_growth_floor_demands_no_capture() {
         "capture-not-summarized"
     );
 }
+
+/// Two capture runs of `H1` with the current driver that wrote no file (the second one cut).
+fn two_failed_capture_runs(r: &Run) {
+    let h = r.run_dir().join("harness/H1");
+    fs::create_dir_all(h.join("driver")).unwrap();
+    fs::write(h.join("driver/driver.js"), "a").unwrap();
+    let digest = dla_core::harness::driver_digest(&r.run_dir(), "H1").unwrap();
+    for (n, cut) in [(1, false), (2, true)] {
+        fs::write(
+            h.join(format!("run-S{n}.json")),
+            json!({"series": [format!("S{n}")], "driver_digest": digest,
+                   "limitations": ["--capture alloc: no file was written",
+                                   "--capture heap: no file was written"],
+                   "captures": [],
+                   "exits": [{"label": "p1-fresh", "code": if cut { Value::Null } else { json!(0) }}]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+}
+
+fn parked_items(r: &Run) -> Vec<Value> {
+    r.items(&["--final"])
+        .into_iter()
+        .filter(|m| m["kind"] == "tool_failed")
+        .collect()
+}
+
+/// One `dla gate stop-hook` call, as a hook process.
+fn stop_hook(r: &Run) -> std::process::Output {
+    let away = tempfile::tempdir().unwrap();
+    let mut c = Command::cargo_bin("dla").unwrap();
+    for var in ["DLA_RUN", "DLA_WORKER", "CLAUDE_PROJECT_DIR"] {
+        c.env_remove(var);
+    }
+    let stdin = json!({"session_id": "0f7c2c1e-0000-4000-8000-000000000001",
+        "transcript_path": "/tmp/t.jsonl", "cwd": r.dir.path(), "permission_mode": "default",
+        "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "done",
+        "background_tasks": [], "session_crons": []})
+    .to_string();
+    c.current_dir(away.path())
+        .args(["gate", "stop-hook"])
+        .write_stdin(stdin)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_capture_the_tool_failed_at_twice_is_parked_not_asked_again_and_stays_in_the_gate() {
+    let r = scene("node");
+    assert_eq!(r.capture_items(&["--final"]).len(), 1);
+    two_failed_capture_runs(&r);
+    // The gate no longer asks for the capture; it names the item the tool failed at, last.
+    for target in [&["--stage", "classify"][..], &["--final"][..]] {
+        assert!(r.capture_items(target).is_empty(), "{:?}", r.items(target));
+    }
+    let parked = parked_items(&r);
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0]["id"], "H1:residual-capture");
+    let said = parked[0]["description"].as_str().unwrap();
+    assert!(
+        said.contains("wrote no file in 2 runs of H1 with the same driver (cut at the time limit"),
+        "{said}"
+    );
+    assert!(said.contains("O1"), "{said}");
+    assert!(
+        parked[0]["fix"]
+            .as_str()
+            .unwrap()
+            .starts_with("none to run.")
+    );
+    // The run reads incomplete with it named, and the report prints it as not measured.
+    let (_, st) = r.run(&["run", "status"]);
+    assert_eq!(st["complete"], false, "{st}");
+    let md = String::from_utf8(base(r.dir.path()).arg("report").output().unwrap().stdout).unwrap();
+    assert!(
+        md.contains("### Not measured: the tool failed twice"),
+        "{md}"
+    );
+    assert!(md.contains("- H1: H1:residual-capture: "), "{md}");
+    // Its open item can be left unresolved now: the unresolved item is the record that the growth
+    // was not explained, and the capture is not asked for again.
+    let (code, v) = r.resolve_unresolved();
+    assert_eq!(code, 0, "{v}");
+    assert!(r.capture_items(&["--final"]).is_empty());
+}
+
+#[test]
+fn a_changed_driver_asks_for_the_parked_capture_again() {
+    let r = scene("node");
+    two_failed_capture_runs(&r);
+    assert_eq!(parked_items(&r).len(), 1);
+    fs::write(r.run_dir().join("harness/H1/driver/driver.js"), "b").unwrap();
+    assert!(parked_items(&r).is_empty());
+    assert_eq!(r.capture_items(&["--final"]).len(), 1);
+    assert_eq!(
+        r.resolve_unresolved().1["error"]["code"],
+        "capture-not-summarized"
+    );
+}
+
+#[test]
+fn the_stop_hook_blocks_on_the_live_item_and_names_the_parked_one_once() {
+    let r = scene("node");
+    two_failed_capture_runs(&r);
+    let out = stop_hook(&r);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("block"), "{said}");
+    assert!(said.contains("intake.target"), "{said}");
+    assert_eq!(said.matches("H1:residual-capture").count(), 1, "{said}");
+}
+
+#[test]
+fn the_stop_hook_leaves_the_parked_item_out_of_what_it_stamps() {
+    let r = scene("node");
+    two_failed_capture_runs(&r);
+    // Three attempts with nothing changed stamp the run; the ids it names are what can be done.
+    for _ in 0..3 {
+        stop_hook(&r);
+    }
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(r.run_dir().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["status"], "incomplete", "{state}");
+    let why = state["incomplete_reason"].as_str().unwrap();
+    assert!(
+        why.contains("3 stop attempts with no ledger change"),
+        "{why}"
+    );
+    assert!(!why.contains("H1:residual-capture"), "{why}");
+}

@@ -115,6 +115,69 @@ fn the_python_driver_is_fitted_inside_its_first_round_and_ends_by_itself() {
 }
 
 #[test]
+fn the_python_driver_keeps_the_forecast_of_the_agent_and_ends_at_the_stop() {
+    if !have("python3", "--version") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let t = fs::read_to_string(repo().join("harness/python/dla_harness.py")).unwrap();
+    let t = fill(&t, &[]).replace(
+        "raise NotImplementedError(\"DLA-HOOK unit has not been filled in\")",
+        "pass",
+    );
+    let t = t.replace(
+        "raise NotImplementedError(\"DLA-HOOK setup has not been filled in\")",
+        "pass",
+    );
+    fs::write(dir.path().join("dla_harness.py"), t).unwrap();
+    let out = dir.path().join("out.jsonl");
+    let kill_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 120;
+    let o = Command::new("python3")
+        .arg("dla_harness.py")
+        .current_dir(dir.path())
+        .env(
+            "PYTHONPATH",
+            format!("{}:.", repo().join("harness/python").display()),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("DLA_HARNESS_OUT", &out)
+        .env("DLA_PROJECT", dir.path())
+        .env("DLA_CAPTURE", "heap")
+        .env("DLA_CAPTURE_DIR", dir.path().join("cap"))
+        .env("DLA_CAPTURE_DUMPS", "4")
+        .env("DLA_TIME_LIMIT_SECS", "1000")
+        .env("DLA_KILL_AT", kill_at.to_string())
+        .env("DLA_PROBE_PRIOR_SECS", "100")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    let text = fs::read_to_string(&out).unwrap();
+    let recs: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|r: &Value| r["phase"] == "checkpoint")
+        .collect();
+    // Five rounds are planned. The forecast of the agent for the checkpoints left is far above the
+    // 120 s to the kill, so the step is lowered at once (the 1000 s limit alone would not), and the
+    // second checkpoint is the last, with the series end.
+    assert_eq!(recs.len(), 2, "{err}");
+    assert!(recs[0].get("series_end").is_none(), "{}", recs[0]);
+    assert_eq!(recs[1]["series_end"]["round"], 2, "{}", recs[1]);
+    assert!(err.contains("the series stopped at round 2 of 5"), "{err}");
+    let lowered = recs
+        .iter()
+        .flat_map(|r| r["limitations"].as_array().cloned().unwrap_or_default())
+        .filter_map(|l| l.as_str().map(str::to_owned))
+        .any(|l| l.starts_with("the driver lowered its step"));
+    assert!(lowered, "the step was not lowered by the forecast: {text}");
+}
+
+#[test]
 fn the_go_driver_is_fitted_inside_its_first_round() {
     if !have("go", "version") {
         return;

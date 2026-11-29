@@ -279,6 +279,20 @@ pub fn choices_line(series: &SeriesFile) -> Option<&str> {
         .find(|l| l.starts_with("the units took ") && l.contains(" combinations of "))
 }
 
+/// The words a series carries in its limitations when the measured process ended it on purpose
+/// ("driver X stopped its series at round K of N on purpose"), to keep its retention record
+/// before the time limit.
+pub const SERIES_STOPPED_MARK: &str = " stopped its series at round ";
+
+/// True when the process ended this series on purpose. Such a series is short whatever its point
+/// count: a flat tail of it is no flat reading, and it never settles a target alone.
+pub fn stopped_early(series: &SeriesFile) -> bool {
+    series
+        .limitations
+        .iter()
+        .any(|l| l.starts_with("driver ") && l.contains(SERIES_STOPPED_MARK))
+}
+
 /// The number in an ID such as `S3` or `T12`, or `None` when `id` is not `<prefix><n>`.
 pub fn numbered(prefix: char, id: &str) -> Option<u32> {
     let digits = id.strip_prefix(prefix)?;

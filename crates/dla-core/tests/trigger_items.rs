@@ -193,7 +193,7 @@ fn after_one_entry_path_run_that_did_not_measure_the_holder_the_fix_says_what_is
     assert_eq!(it.len(), 1);
     assert!(
         it[0].fix.starts_with(
-            "the entry-path harness H2 ran but did not measure F1: give it a size reading (a probe of the holder; for Go track the object, see the driver's hook comment), then run H2 again"
+            "the entry-path harness H2 ran but did not measure F1: give it a size reading (a probe of the holder; a Python instance attribute is read by itself while an instance is alive at the checkpoints; for Go track the object, see the driver's hook comment), then run H2 again"
         ),
         "{}",
         it[0].fix

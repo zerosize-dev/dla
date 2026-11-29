@@ -204,3 +204,37 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   site, at the line that calls into the extension (driver runs). Memory the extension takes with `malloc`
   does not: only native growth shows it (`os.rss_anon`).
 - Task and thread leaks in async code are visible only while the tasks can be enumerated.
+
+## Instance attributes
+- A holder that is an attribute of an object (`self._x = {}`; census kinds `instance-field` and `registry-field`)
+  gets a probe of its own, `py-instance`: the agent finds the live instances of the class (and its subclasses)
+  at each checkpoint itself. The driver tracks nothing and holds nothing: the object may be made by project
+  code inside the entry path, and the probe still reads it. It works in the pytest loop and in command mode.
+- The column `probe:<module>.<Class>.<attr>` is the exact sum of the sizes over the live instances that hold
+  the attribute. Its siblings are `.instances` (how many), `.max` (the largest one), `.reachable` and `.bytes`.
+  Read the growth through them: a sum that grows while `.instances` is flat is one field that grew; a sum that
+  follows `.instances` with a flat `.max` is the number of instances that grew, so look at what holds the
+  instances, not at the field.
+- A point with no sum has no value, never 0. No live instance at any checkpoint is `not_wired` (not measured; the code
+  may have run): keep one instance of the class alive until the last checkpoint, built in setup or kept in the
+  state the units share, then run the harness again. A flat sum over a changing set of instances says so in the
+  verdict; read the range of `.instances`.
+- Limits: an object frozen with `gc.freeze` is not scanned, so once objects are frozen after instances were
+  first read no sum is written; a class made inside a function has no module-level name and is not found; an
+  attribute with the same name as a class attribute is read as the class attribute; an instance of a class
+  whose objects the collector does not track (a `__slots__` class with only plain values) is not in the list;
+  a property or other descriptor is not read, because a probe never runs project code; a read that takes more
+  than `DLA_INSTANCE_SECS` (default 10) writes no sum.
+
+## A capture run that ends its series early
+- A capture run is given a time before it is killed, and the Python agent measures what its checkpoints cost.
+  When the time left would not hold another round and the last checkpoint, the agent makes this checkpoint the
+  last one, takes the retention walk first, and ends the series. The run says `SERIES STOPPED EARLY` and not
+  `PROCESS CUT`: the series is short on purpose and its retention record is taken. A short series shows no flat
+  line, so do not close a target as flat from it.
+- The walk may have less than `DLA_HEAP_SECS` then: `dla summarize heap-graph` says `WALK CUT SHORT: the time
+  limit left only S s for the walk`. Give the harness more time (`timeout_secs` in `harness.json`) or use a
+  cheaper unit; do not read a kept object with no chain as a holder that does not exist.
+- A killed capture run may still list a retention file the agent wrote whole before the kill. The run says
+  "its round record was lost" for it. A torn file is never listed.
+

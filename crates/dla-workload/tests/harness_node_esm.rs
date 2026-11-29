@@ -391,3 +391,74 @@ fn a_harness_with_the_old_js_agent_name_still_runs() {
     assert!(passes(&series, "probe:load.js:ordersById.size"));
     assert!(passes(&series, "node.listeners@load.js:11"));
 }
+
+/// A module whose only binding the probe cannot measure (a class instance whose state is in
+/// private fields) loaded: the agent says the path failed, so the verdict is not "never loaded".
+#[test]
+fn a_loaded_module_whose_only_binding_cannot_be_measured_says_the_read_failed() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         class Priv { #m = new Map(); add(k) { this.#m.set(k, k); } }\n\
+         const p = new Priv();\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n; i += 1) p.add(i);\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![probe("P1", ProbeTarget::NodeModule { file: s("load.js") })];
+    let (out, _) = run_it(&fx, &m, &["p"]);
+    assert!(
+        out.limitations
+            .iter()
+            .any(|l| l.starts_with("probe load.js: attribute path failed:")),
+        "{:?}",
+        out.limitations
+    );
+}
+
+/// A module that loaded and holds its entries in an instance field has no binding the probe can
+/// read: the agent says so in a limitation line, so the verdict can tell it from a module that
+/// never loaded. A probe that read a holder says `ok`.
+#[test]
+fn a_loaded_module_with_no_readable_binding_says_so() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         class Holder { constructor() { this.items = []; } }\n\
+         const ordersById = new Map();\n\
+         const h = new Holder();\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n; i += 1) { h.items.push(i); ordersById.set(i, i); }\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![
+        probe("P1", ProbeTarget::NodeModule { file: s("load.js") }),
+        probe("P2", ProbeTarget::NodeModule { file: s("none.js") }),
+    ];
+    let (out, _) = run_it(&fx, &m, &["Holder"]);
+    assert!(
+        out.limitations
+            .iter()
+            .any(|l| l.starts_with("probe load.js: loaded, no container")),
+        "{:?}",
+        out.limitations
+    );
+    let (out, _) = run_it(&fx, &m, &["Holder", "ordersById"]);
+    assert!(
+        out.limitations.iter().any(|l| l == "probe load.js: ok"),
+        "{:?}",
+        out.limitations
+    );
+}

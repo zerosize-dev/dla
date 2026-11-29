@@ -95,6 +95,9 @@ struct WalkIn {
     of: u64,
     #[serde(default)]
     bound_secs: f64,
+    /// `deadline` when the time limit of the run, not the agent's bound, made the walk short.
+    #[serde(default)]
+    bound_why: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -972,13 +975,24 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
                 "the walk was cut short: {} of {} kept objects walked, {} not{scan} (bound {} s)",
                 w.walked, w.kept, w.not_walked, w.bound_secs
             ));
+            let by_deadline = w.bound_why.as_deref() == Some("deadline");
             attention.push(clip(
-                &format!(
-                    "WALK CUT SHORT: {} of {} kept objects walked{scan}; a smaller driver for one of {} gives the walk time",
-                    w.walked,
-                    w.kept,
-                    named.join(", ")
-                ),
+                &if by_deadline {
+                    format!(
+                        "WALK CUT SHORT: the time limit left only {} s for the walk; {} of {} kept objects walked; more time (timeout_secs) or a smaller driver for {}",
+                        w.bound_secs,
+                        w.walked,
+                        w.kept,
+                        named.join(", ")
+                    )
+                } else {
+                    format!(
+                        "WALK CUT SHORT: {} of {} kept objects walked{scan}; a smaller driver for one of {} gives the walk time",
+                        w.walked,
+                        w.kept,
+                        named.join(", ")
+                    )
+                },
                 160,
             ));
         }
@@ -1044,41 +1058,57 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
                 std::cmp::Reverse(holders[k].kept),
             )
         });
-        let build =
-            |n: usize, sites: usize, steps: usize, types: usize, with_ties: bool| -> Value {
-                let mut base = Map::new();
-                base.insert("file".into(), json!(clip(i.shown(), 80)));
-                base.insert("sites".into(), json!(f.sites.len()));
+        let build = |n: usize,
+                     sites: usize,
+                     steps: usize,
+                     types: usize,
+                     with_ties: bool|
+         -> Value {
+            let mut base = Map::new();
+            base.insert("file".into(), json!(clip(i.shown(), 80)));
+            base.insert("sites".into(), json!(f.sites.len()));
+            base.insert(
+                "kept".into(),
+                json!(holders.iter().map(|h| h.kept).sum::<u64>()),
+            );
+            base.insert(
+                "holders".into(),
+                json!(
+                    order
+                        .iter()
+                        .take(n)
+                        .map(|&k| record_entry(&holders[k], sites, steps, types))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            if holders.len() > n {
+                base.insert("more".into(), json!(holders.len() - n));
+            }
+            // A walk the time limit cut, with most kept objects not walked, is no complete
+            // record: the gate keeps the capture item open for it.
+            if let Some(w) = f
+                .walk
+                .as_ref()
+                .filter(|w| w.bound_why.as_deref() == Some("deadline") && w.not_walked * 2 > w.kept)
+            {
                 base.insert(
-                    "kept".into(),
-                    json!(holders.iter().map(|h| h.kept).sum::<u64>()),
-                );
-                base.insert(
-                    "holders".into(),
-                    json!(
-                        order
-                            .iter()
-                            .take(n)
-                            .map(|&k| record_entry(&holders[k], sites, steps, types))
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                if holders.len() > n {
-                    base.insert("more".into(), json!(holders.len() - n));
-                }
-                if no_chain > 0 {
-                    base.insert(
-                        "no_chain".into(),
-                        json!({"sites": no_chain, "why": clip(&no_chain_why, 100)}),
+                        "walk_cut".into(),
+                        json!({"why": "deadline", "not_walked": w.not_walked, "kept": w.kept, "bound_secs": w.bound_secs}),
                     );
-                }
-                if with_ties && !stated.is_empty() {
-                    base.insert("finding".into(), json!(cited[0]));
-                    base.insert("candidates".into(), json!(cited));
-                    base.insert("ties".into(), json!(stated));
-                }
-                Value::Object(base)
-            };
+            }
+            if no_chain > 0 {
+                base.insert(
+                    "no_chain".into(),
+                    json!({"sites": no_chain, "why": clip(&no_chain_why, 100)}),
+                );
+            }
+            if with_ties && !stated.is_empty() {
+                base.insert("finding".into(), json!(cited[0]));
+                base.insert("candidates".into(), json!(cited));
+                base.insert("ties".into(), json!(stated));
+            }
+            Value::Object(base)
+        };
         let (mut n, mut sites, mut steps, mut types, mut with_ties) = (
             holders.len(),
             RECORD_SITES,

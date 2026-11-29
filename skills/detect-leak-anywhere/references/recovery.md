@@ -255,6 +255,14 @@ Moves that feel like progress and are not. Where a gate also refuses the move, i
 no size). A close is refused with the fix "not measured: call dlaTrack(<your T>) in setup of the
 driver, run the harness again". It is not a reason to close by itself.
 
+A Python or Node probe can read `not_wired` too, and then the cause is the tool's, not the
+driver's: the agent says in the limitations why (`probe <path>: ...`). "attribute path failed at
+<part>" means the module loaded and the tool could not resolve the holder's path (a `src/` layout
+name, or an attribute the class does not have); "loaded, no container" means the module holds no
+container the probe reads (an instance field, a stdlib type). No driver fixes either: the target is
+settled as not measured, and the coverage line says whether its function ran. Only "module not
+loaded" is `not_loaded`: the workload did not import that module.
+
 ## A driver that does not exit
 
 The limitation "all N rounds were written; the process did not exit after S s" means the series is
@@ -270,3 +278,20 @@ alive. The run record lists the label as `hung_at_exit`.
 - If the stack shows a thread, timer or goroutine of the workload and not the hooks' cleanup, it may
   itself be a leak: say so in the finding.
 - Set `DLA_EXIT_GRACE_SECS` only to wait longer for a slow exit; it never moves the timeout.
+
+## When the tool failed twice at a capture
+
+An item of kind `tool_failed` (`S1:capture`, `H2:residual-capture`) means the last two capture runs of
+that harness, with the driver as it is now, wrote no capture file. The runs were cut at the time
+limit or ended by themselves; the item says which.
+
+- Do not run the capture a third time. The stop hook does not ask for it and does not count it.
+- The item stays in the final gate and in the report as not measured. The growth it was meant to
+  explain stays unexplained; do not write it up as flat.
+- Spend the time on what the hook lists: the queue, the open growth, the findings.
+- A cut run is often a driver that is too slow for the time limit. A changed driver (shorter units,
+  another hook) asks again, and so does a later capture run that writes a file.
+- The open item of a parked heap residual can be left unresolved with the remedy "the capture could
+  not be taken"; the report prints it as a limitation.
+- `dla run abort --blocker tool` is not for this while other work can be measured. It names a
+  harness that recorded a failure; a parked capture does not hold the run.
