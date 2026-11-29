@@ -794,12 +794,13 @@ fn close_rest_says_inconclusive_for_a_measured_candidate_and_not_exercised_for_t
         "--remedy",
         "no harness here",
     ]);
-    let cases: [(&str, bool, &str); 7] = [
+    let cases: [(&str, bool, &str); 8] = [
         ("constant", true, "unresolved(inconclusive)"),
         ("changed", true, "unresolved(inconclusive)"),
         ("executed", true, "unresolved(inconclusive)"),
         ("not_executed", true, "unresolved(not_exercised)"),
         ("not_loaded", true, "unresolved(not_exercised)"),
+        ("not_wired", true, "unresolved(not_exercised)"),
         ("unknown", true, "unresolved(not_exercised)"),
         // An automatic probe's candidate that no harness declared.
         ("constant", false, "unresolved(not_exercised)"),
@@ -825,8 +826,8 @@ fn close_rest_says_inconclusive_for_a_measured_candidate_and_not_exercised_for_t
 
     let out = r.ok(&["ledger", "close-rest"]);
     assert_eq!(out["reason"]["inconclusive"], 3, "{out}");
-    // The four above and the project's own three, which no harness reached.
-    assert_eq!(out["reason"]["not_exercised"], 7, "{out}");
+    // The five above and the project's own three, which no harness reached.
+    assert_eq!(out["reason"]["not_exercised"], 8, "{out}");
     assert_eq!(out["reason"]["time_budget"], 0, "{out}");
     let (_, lines) = r.list();
     for ((verdict, declared, want), id) in cases.iter().zip(&ids) {

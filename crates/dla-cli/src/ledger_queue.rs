@@ -173,12 +173,39 @@ pub fn list(ctx: &Ctx, a: ListArgs) -> Res<String> {
                 Why::Moved => "growth",
                 Why::Executed => "executed",
                 Why::NotReached => "not_reached",
+                Why::NotWired => "not_wired",
             });
+            if why == Why::NotWired {
+                let cause = ix
+                    .wiring_miss(id)
+                    .map_or(dla_core::harness::WiringCause::Unrecorded, |m| {
+                        m.wiring_cause()
+                    });
+                e["not_wired_in"] = json!(format!(
+                    "{}: {}, so nothing was measured: not measured, not \"not reached\"",
+                    ix.wiring_harnesses(id).join(" and "),
+                    cause.not_measured().trim_start_matches("not measured: ")
+                ));
+            }
             if let Some(h) = ix.not_reached_in(id) {
                 e["not_reached_in"] = json!(format!(
                     "missed by two different drivers, the focused harness {h} among them"
                 ));
             }
+        } else if let (None, Some(m)) = (ix.missed_in(id), ix.wiring_miss(id)) {
+            // Read by a probe that was never wired: not a miss. The fix is in the driver.
+            let cause = m.wiring_cause();
+            e["wiring"] = json!(format!(
+                "pending: {} in {}: {}{}",
+                cause.not_measured(),
+                m.harness,
+                cause.advice(),
+                if cause == dla_core::harness::WiringCause::Untracked {
+                    format!(" and run {} again", m.harness)
+                } else {
+                    String::new()
+                }
+            ));
         } else if let Some(m) = ix.missed_in(id) {
             // Missed once: it waits for a focus harness.
             e["missed_in"] = json!(format!(
@@ -368,6 +395,14 @@ fn default_remedy(
         Some(Verdict::NotLoaded) => {
             "its probe never loaded: the workload did not import its module".to_owned()
         }
+        Some(Verdict::NotWired) => {
+            let cause = ix
+                .wiring_miss(&f.id)
+                .map_or(dla_core::harness::WiringCause::Unrecorded, |m| {
+                    m.wiring_cause()
+                });
+            format!("{}: {}", cause.not_measured(), cause.advice())
+        }
         Some(Verdict::NotExecuted) => "its code did not run".to_owned(),
         Some(Verdict::WriterNotExecuted) => {
             "its function ran but the lines that add to the holder never ran".to_owned()
@@ -526,10 +561,18 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
                 .setup_hold(&f.id)
                 .map(|h| format!("{}. Then: ", queue::setup_hold_sentence(&f.id, &h, None)))
                 .unwrap_or_default();
+            // A probe that was never wired is not measured: say so, with the fix.
+            let unwired = match (ix.missed_in(&f.id), ix.wiring_miss(&f.id)) {
+                (None, Some(m)) => format!(
+                    "not measured: the probe was never wired in {}, call dlaTrack(<your T>) in setup of the driver and run it again. Then: ",
+                    m.harness
+                ),
+                _ => String::new(),
+            };
             left.push((
                 f.id.to_string(),
                 format!(
-                    "pending in the {} queue: {gated}{held}{cmd}",
+                    "pending in the {} queue: {unwired}{gated}{held}{cmd}",
                     runtime.unwrap_or_default()
                 ),
             ));

@@ -312,9 +312,7 @@ fn run_clone(
     let idx: Vec<usize> = (0..series.columns.len()).collect();
     let trend = analysis::analyze_series(&series, &idx, th);
     // A run the deadline cut short is not a run of the plan: no verdict from it.
-    let run_ok = !out.exits.is_empty()
-        && out.exits.iter().all(|(_, c)| *c == Some(0))
-        && out.partial.is_empty();
+    let run_ok = run_gives_verdict(&out);
     let mut limitations = out.limitations;
     limitations.extend(out.gaps);
     Ok(Ran::Ok(Box::new(Measured {
@@ -324,6 +322,17 @@ fn run_clone(
         limitations,
         env_reused: out.env_reused,
     })))
+}
+
+/// Whether a run of the clone completed its plan: every process exited 0, or was a driver
+/// stopped at the finish line after it wrote its whole series; nothing was cut by the deadline.
+fn run_gives_verdict(out: &dla_workload::harness::run::RunOutput) -> bool {
+    !out.exits.is_empty()
+        && out.partial.is_empty()
+        && out
+            .exits
+            .iter()
+            .all(|(l, c)| *c == Some(0) || out.hung_at_exit.contains(l))
 }
 
 /// The control's `(x, seconds)` pairs: what a run of the clone is expected to cost.
@@ -879,6 +888,19 @@ mod tests {
             "n": 8, "noise": 0.0, "rise": 0.0, "shape": "flat", "gate": "fail"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_driver_stopped_at_the_finish_line_still_gives_a_verdict() {
+        let mut out = dla_workload::harness::run::RunOutput {
+            exits: vec![("p1".to_owned(), None), ("p2".to_owned(), Some(0))],
+            ..Default::default()
+        };
+        assert!(!run_gives_verdict(&out), "a signal exit without a reason");
+        out.hung_at_exit = vec!["p1".to_owned()];
+        assert!(run_gives_verdict(&out));
+        out.partial = vec!["cut".to_owned()];
+        assert!(!run_gives_verdict(&out), "a partial run has no verdict");
     }
 
     #[test]

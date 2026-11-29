@@ -21,6 +21,22 @@
 //!    harness that was tried from one never run (`hooks_unfilled` and `interrupted` are not
 //!    a try).
 //!
+//! # A driver that does not exit
+//!
+//! A driver writes one checkpoint row per planned round. While its process runs, the runner
+//! counts those rows ([`finish`]). Once all are written, the series is complete: the process is
+//! given an exit grace (three times the time to that point, 10 to 120 s, at least 60 s with a
+//! capture or the allocator shim; `DLA_EXIT_GRACE_SECS` sets it, the timeout is never moved by
+//! it) that any new row other than a tick, or any file written under the point's output
+//! directory, restarts. Then the process group is stopped and the limitation says "all N rounds
+//! were written; the process did not exit after S s", the label goes into `hung_at_exit`, and no
+//! coverage process is run. A run cut before its last checkpoint keeps the "did not finish"
+//! wording. Before any stop on Unix (this one or the timeout) the runtime is asked for a stack
+//! (Go and the JVM: SIGQUIT; the Python agent: SIGQUIT with `faulthandler`; the Node agent: a
+//! report on SIGUSR2 into `DLA_STACK_FILE`), for at most 3 s; Rust, native and Windows runs are
+//! not asked and the limitation says so. The log is opened empty and written through append
+//! handles only, so the runner's `dla:` marker lines and the process's own lines keep their order.
+//!
 //! # Environment of a measured process
 //!
 //! The manifest's `run.env` is merged over the inherited environment (`JAVA_TOOL_OPTIONS`
@@ -62,6 +78,7 @@ use dla_sample::os::{self, OsSample, Sampler, SamplerConfig, SamplerOutput};
 use regex::Regex;
 use serde_json::{Value, json};
 
+mod finish;
 mod goleak;
 mod tool;
 mod vgdb;
@@ -71,6 +88,7 @@ use super::{
     build::{PointInput, SeriesParams, build_series},
     capture::{self, AgentNotes, CaptureSet, NativeTool},
     cover::{self, CoverageOutcome},
+    cover_cache::{self, Cached, LongerPlan},
     dumps::{self, DumpFile, Rec},
     harness_dir, keep, limit, lines,
     pace::{self, Pace},
@@ -129,6 +147,9 @@ pub struct RunOptions {
     /// Python: lines (`file:line`) whose executions the agent counts besides the sites of the
     /// harness's targets (`DLA_LINES`): the site of the finding an alloc-test is about.
     pub lines: Vec<String>,
+    /// Take the coverage processes of a Go or Rust driver again even when a cached profile of
+    /// the same driver, step and key mode exists.
+    pub no_cover_cache: bool,
 }
 
 /// The holder a test loop attributes to its test classes (`dla alloc-test <H> --finding <F>`).
@@ -158,6 +179,7 @@ impl Default for RunOptions {
             pace_seed: Vec::new(),
             attribute: None,
             lines: Vec::new(),
+            no_cover_cache: false,
         }
     }
 }
@@ -219,6 +241,8 @@ pub struct RunOutput {
     pub gaps: Vec<String>,
     /// What this execution could not see.
     pub limitations: Vec<String>,
+    /// The names of the probe columns (`probe:<path>...`) the series of this execution have.
+    pub probe_columns: Vec<String>,
     /// Run-relative log paths.
     pub logs: Vec<String>,
     /// Key modes run, in order.
@@ -253,6 +277,9 @@ pub struct RunOutput {
     /// One sentence per process an earlier command of this harness left running that this
     /// command stopped (or could not stop).
     pub left_stopped: Vec<String>,
+    /// Labels of the drivers that wrote all their rounds and did not exit: the series is
+    /// complete, what holds the process is in the log.
+    pub hung_at_exit: Vec<String>,
     /// The run asked for a capture the runtime writes.
     pub capture_run: bool,
     /// A series of this harness with enough points for the gate existed before this run.
@@ -490,6 +517,12 @@ struct ExecSpec<'a> {
     command: &'a str,
     /// Ask the stopped process questions through `vgdb` (valgrind runs only).
     vgdb: Option<vgdb::VgdbPlan>,
+    /// A driver process whose checkpoint count is fixed: stopped after an exit grace once all of
+    /// them are written (see [`finish`]).
+    finish: Option<finish::FinishLine>,
+    /// The runtime of the process, to ask it for a stack before a kill; `None` sends nothing
+    /// (builds, tools).
+    runtime: Option<dla_core::runtime::Runtime>,
 }
 
 #[derive(Default)]
@@ -502,12 +535,103 @@ struct ExecResult {
     spawn_error: Option<String>,
     /// What the vgdb chain wrote, when one ran.
     vgdb: Option<vgdb::VgdbOutcome>,
+    /// Set when the runner stopped the process because it did not exit after its last planned
+    /// checkpoint (`timed_out` is then false and `code` is `None`).
+    finish_stop: Option<FinishStop>,
+    /// Milliseconds from the start to the planned checkpoint count, when the watch saw it.
+    reached_ms: Option<u64>,
+    /// The size of the last checkpoint the watch saw and the milliseconds to it.
+    progress: Option<(f64, u64)>,
+    /// What was asked of the process before a stop.
+    stack: finish::StackAsk,
+    /// The file a Node process writes its report to.
+    stack_file: Option<PathBuf>,
+}
+
+/// A process stopped at the finish line.
+struct FinishStop {
+    grace_secs: u64,
+}
+
+impl ExecResult {
+    /// Whether the runner killed the process (the timeout or the finish line).
+    fn stopped(&self) -> bool {
+        self.timed_out || self.finish_stop.is_some()
+    }
+
+    fn stack_clause(&self) -> String {
+        finish::stack_clause(
+            self.stack,
+            self.stack_file.as_deref().filter(|p| p.is_file()),
+        )
+    }
+}
+
+/// Stops the process group of a running child: asks for a stack first (a signal, Unix only,
+/// at most [`finish::STACK_WAIT`] to answer), says so in the log, then kills the group.
+fn stop_with_stack(
+    spec: &ExecSpec<'_>,
+    child: &mut Child,
+    pid: u32,
+    res: &mut ExecResult,
+    why: &str,
+) {
+    let plan = finish::stack_plan(cfg!(unix), spec.runtime);
+    res.stack = plan;
+    // Only the Sent line is written while the child lives (its stack output must follow it).
+    // The other marker lines come after the stop: a child with a plain log handle could write
+    // over them.
+    if let finish::StackAsk::Sent(sig) = plan {
+        finish::append_log(
+            &spec.log,
+            &format!("dla: {why}; asking for a stack with SIG{sig}"),
+        );
+        if !dla_core::proc::kill_group(pid, sig) {
+            res.stack = finish::StackAsk::Unsupported("the signal could not be sent");
+        } else {
+            let until = Instant::now() + finish::STACK_WAIT;
+            while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    // The exit status of a stopped process is never read into `res.code`.
+    kill_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    // `res.stack`, not `plan`: a signal that could not be sent is said here too.
+    if let finish::StackAsk::Unsupported(reason) = res.stack {
+        finish::append_log(
+            &spec.log,
+            &format!("dla: {why}; no stack was asked: {reason}"),
+        );
+    }
+    finish::append_log(&spec.log, "dla: stopped the process group");
 }
 
 /// Kills the process group of `pid` (`dla_core::proc`: `kill -s KILL -- -pgid`, or
 /// `taskkill /T /F` on Windows).
 fn kill_group(pid: u32) {
     let _ = dla_core::proc::kill_group(pid, "KILL");
+}
+
+/// Starts the process log empty and returns the handle the child gets for its output.
+///
+/// On Unix the handle appends, so the runner's marker lines and the process never overwrite
+/// each other. On Windows an append-only handle has no plain write right, and a POSIX shell
+/// there writes at an explicit offset and is refused; the child gets a plain write handle and
+/// the runner writes its lines after the process has stopped.
+fn open_process_log(path: &Path) -> std::io::Result<File> {
+    let plain = File::create(path)?;
+    #[cfg(unix)]
+    {
+        drop(plain);
+        fs::OpenOptions::new().append(true).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(plain)
+    }
 }
 
 /// Spawns, registers, samples and waits for one process; kills its group at the timeout.
@@ -520,7 +644,7 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
     if let Some(dir) = spec.log.parent() {
         fs::create_dir_all(dir).map_err(|e| io_refusal(dir, e))?;
     }
-    let mut log = File::create(&spec.log).map_err(|e| io_refusal(&spec.log, e))?;
+    let mut log = open_process_log(&spec.log).map_err(|e| io_refusal(&spec.log, e))?;
     let (env, reused) = with_reused_env(&spec.env);
     if let Some((harness, names)) = &reused {
         use std::io::Write as _;
@@ -627,6 +751,10 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
             })
         })
     });
+    let mut watcher = spec
+        .finish
+        .as_ref()
+        .map(|f| finish::Watcher::new(f, started));
     loop {
         match guard.child.try_wait() {
             Ok(Some(status)) => {
@@ -635,10 +763,17 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
             }
             Ok(None) => {
                 if started.elapsed() >= spec.timeout {
-                    kill_group(pid);
-                    let _ = guard.child.kill();
-                    let _ = guard.child.wait();
+                    let why = format!("the run reached its {} s timeout", spec.timeout.as_secs());
+                    stop_with_stack(spec, &mut guard.child, pid, &mut res, &why);
                     res.timed_out = true;
+                    break;
+                }
+                if let Some(grace) = watcher.as_mut().and_then(|w| w.check(started)) {
+                    let why = format!(
+                        "all rounds were written and the process had not exited after {grace} s"
+                    );
+                    stop_with_stack(spec, &mut guard.child, pid, &mut res, &why);
+                    res.finish_stop = Some(FinishStop { grace_secs: grace });
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -653,6 +788,27 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
         }
     }
     res.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(w) = &watcher {
+        res.reached_ms = w.reached_ms(started);
+        res.progress = w.progress(started);
+    }
+    if matches!(res.stack, finish::StackAsk::Sent(_)) {
+        // A process that died of the signal, or exited by itself after a stack dump, did not
+        // exit on its own: `res.code` stays `None` for it (the stop path never reads a status).
+        res.stack_file = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == finish::STACK_FILE_ENV)
+            .map(|(_, v)| PathBuf::from(v));
+        if let Some(p) = res.stack_file.as_ref().filter(|p| p.is_file())
+            && let Ok(text) = fs::read_to_string(p)
+        {
+            for l in finish::node_report_extract(&text) {
+                finish::append_log(&spec.log, &l);
+            }
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     res.vgdb = chain.and_then(|t| t.join().ok());
     // Anything the process left running in its group goes with it.
@@ -1106,7 +1262,7 @@ fn cwd_of(paths: &Paths, spec: &CommandSpec) -> PathBuf {
 // Build
 
 /// FNV-1a content hash of the files under `dir` (names and bytes, sorted); 0 when absent.
-fn hash_dir(dir: &Path) -> u64 {
+pub(super) fn hash_dir(dir: &Path) -> u64 {
     fn feed(h: &mut u64, bytes: &[u8]) {
         for b in bytes {
             *h ^= u64::from(*b);
@@ -1290,6 +1446,8 @@ fn build_once(
             sample: false,
             command: &command,
             vgdb: None,
+            finish: None,
+            runtime: None,
         },
     )?;
     let log_rel = paths.rel(ctx, &log);
@@ -1477,16 +1635,45 @@ impl PointEnv<'_> {
         for (k, v) in env_extra {
             set(k, (*v).to_owned());
         }
+        let log = self.paths.logs.join(format!("{}.log", self.label));
+        // A Node process writes its report here when it is asked for a stack.
+        if m.runtime == dla_core::runtime::Runtime::Node && cfg!(unix) {
+            let report = self
+                .paths
+                .logs
+                .join(format!("{}.node-report.json", self.label));
+            // An old report must not be shown as this run's stack.
+            let _ = fs::remove_file(&report);
+            set(
+                finish::STACK_FILE_ENV,
+                dla_core::paths::plain(report)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        // A driver with a fixed number of checkpoints has a finish line (a test loop does not).
+        let finish = (m.mode == HarnessMode::Driver && !m.is_test_loop())
+            .then(|| {
+                finish::FinishLine::of_env(
+                    &env,
+                    self.dump_path(),
+                    self.paths.out.join(&self.label),
+                    m.step,
+                )
+            })
+            .flatten();
         ExecSpec {
             argv: m.run.argv.iter().map(|a| subst(a, &tokens)).collect(),
             cwd: cwd_of(self.paths, &m.run),
             env,
-            log: self.paths.logs.join(format!("{}.log", self.label)),
+            log,
             stderr_log: None,
             timeout,
             sample: true,
             command,
             vgdb: None,
+            finish,
+            runtime: Some(m.runtime),
         }
     }
 }
@@ -1550,6 +1737,8 @@ struct ModeRun {
     partial: Vec<String>,
     /// The time the process of a test loop was given.
     plan: Option<limit::Plan>,
+    /// Labels of the drivers that wrote all their rounds and did not exit.
+    hung_at_exit: Vec<String>,
 }
 
 /// The time the run may still use: the nearest deadline less a reserve for the work that
@@ -1925,20 +2114,17 @@ fn clear_phase(dump: &Path) {
 /// (the import of the driver, a named hook, a named probe at a checkpoint), or that it wrote
 /// nothing (agents of other runtimes, or a process stuck before the agent started).
 fn phase_note(dump: &Path) -> String {
-    match fs::read_to_string(phase_path(dump)) {
-        Ok(text) if !text.trim().is_empty() => {
-            let line: String = text
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(300)
-                .collect();
-            format!("; it was killed in: {line}")
-        }
-        _ => "; the agent recorded no phase, so where it was stuck is not known".to_owned(),
+    match phase_line(dump) {
+        Some(line) => format!("; it was killed in: {line}"),
+        None => "; the agent recorded no phase, so where it was stuck is not known".to_owned(),
     }
+}
+
+/// What the agent wrote last into the phase file, when it wrote anything.
+fn phase_line(dump: &Path) -> Option<String> {
+    let text = fs::read_to_string(phase_path(dump)).ok()?;
+    let line: String = text.trim().lines().next()?.chars().take(300).collect();
+    (!line.is_empty()).then_some(line)
 }
 
 fn exit_note(label: &str, res: &ExecResult) -> Option<String> {
@@ -2056,8 +2242,9 @@ fn run_command_mode(
         }
         if res.timed_out {
             let note = format!(
-                "point {label} (n={n}) did not finish in {} s and was killed (log {log_rel}); it is missing and larger points were not run{}",
+                "point {label} (n={n}) did not finish in {} s and was killed (log {log_rel}){}; it is missing and larger points were not run{}",
                 timeout.as_secs(),
+                res.stack_clause(),
                 phase_note(&dump)
             );
             if capped {
@@ -2319,35 +2506,52 @@ fn run_driver_mode(
         run.limitations.push(format!("driver {label}: {e}"));
         return Ok(run);
     }
-    if res.timed_out {
-        let note = format!(
-            "driver {label} did not finish in {} s and was killed (log {log_rel}); the rounds written so far are kept{}",
-            timeout.as_secs(),
-            phase_note(&dump)
-        );
-        if capped {
-            run.partial.push(format!(
-                "{note}: the limit was the time left before the {}",
-                allow.map_or("run deadline", |a| a.deadline.as_str())
-            ));
-        }
-        run.limitations.push(note);
-    } else if res.code == Some(0) {
-        pace.push(planned, res.wall_ms as f64 / 1000.0);
-    } else if let Some(note) = exit_note(&label, &res) {
-        run.limitations.push(format!("{note} (log {log_rel})"));
-    }
     if let Some(s) = &res.sampler {
         run.limitations.extend(s.limitations.iter().cloned());
     }
-    if manifest.runtime == dla_core::runtime::Runtime::Go && !res.timed_out {
-        go_cover_point(ctx, manifest, paths, mode, timeout, rounds, &mut run)?;
+    let go_cover = manifest.runtime == dla_core::runtime::Runtime::Go;
+    let rust_cover = manifest.runtime == dla_core::runtime::Runtime::Rust
+        && manifest.mode == HarnessMode::Driver;
+    if (go_cover || rust_cover) && res.stopped() {
+        if res.finish_stop.is_some() {
+            // The profile of a process is written when it exits: this one did not.
+            run.limitations.push(format!(
+                "driver {label}: the coverage process was not run because the driver did not exit after its last round (a coverage run of it would hang the same way): which entry points ran is not known from this run"
+            ));
+        }
+        // A profile left by an earlier driver must not be read for this one.
+        drop_stale_cover(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            if go_cover { "go" } else { "rust" },
+            opts.no_cover_cache,
+        );
     }
-    if manifest.runtime == dla_core::runtime::Runtime::Rust
-        && manifest.mode == HarnessMode::Driver
-        && !res.timed_out
-    {
-        rust_cover_point(ctx, manifest, paths, mode, timeout, rounds, &mut run)?;
+    if go_cover && !res.timed_out && res.finish_stop.is_none() {
+        go_cover_point(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            timeout,
+            rounds,
+            opts.no_cover_cache,
+            &mut run,
+        )?;
+    }
+    if rust_cover && !res.timed_out && res.finish_stop.is_none() {
+        rust_cover_point(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            timeout,
+            rounds,
+            opts.no_cover_cache,
+            &mut run,
+        )?;
     }
     let file: DumpFile = dumps::read_dumps(&dump);
     if file.bad_lines > 0 {
@@ -2360,7 +2564,33 @@ fn run_driver_mode(
     run.limitations.extend(notes);
     split_shim(manifest, paths, &label, opts, pid, &mut run);
     if capturing {
-        gather_captures(ctx, paths, &pe, pid, &file, None, res.timed_out, &mut run);
+        gather_captures(ctx, paths, &pe, pid, &file, None, res.stopped(), &mut run);
+    }
+    let complete = cps.len() >= total_rounds as usize;
+    if res.stopped() {
+        stop_limitations(
+            &mut run,
+            &StopFacts {
+                label: &label,
+                log_rel: &log_rel,
+                total_rounds,
+                written: cps.len(),
+                complete,
+                last_t_ms: cps.last().and_then(|r| r.dump.t_ms),
+                timeout,
+                capped,
+                deadline: allow.map(|a| a.deadline.as_str()),
+                phase: phase_line(&dump),
+            },
+            &res,
+        );
+        if let Some((x, secs)) = stop_pace_sample(complete, planned, &res) {
+            pace.push(x, secs);
+        }
+    } else if res.code == Some(0) {
+        pace.push(planned, res.wall_ms as f64 / 1000.0);
+    } else if let Some(note) = exit_note(&label, &res) {
+        run.limitations.push(format!("{note} (log {log_rel})"));
     }
     if cps.is_empty() {
         run.limitations.push(format!(
@@ -2420,6 +2650,93 @@ fn run_driver_mode(
     Ok(run)
 }
 
+/// The pace sample of a driver the runner stopped, a lower bound on the clock of a run that
+/// exits 0 (the runner's own, from the start of the process): a driver that wrote all its rounds
+/// gives the planned size at the time the last one was seen; a cut one gives the size of its
+/// last checkpoint at the time it was seen.
+fn stop_pace_sample(complete: bool, planned: f64, res: &ExecResult) -> Option<(f64, f64)> {
+    if complete {
+        res.reached_ms.map(|ms| (planned, ms as f64 / 1000.0))
+    } else {
+        res.progress.map(|(x, ms)| (x, ms as f64 / 1000.0))
+    }
+}
+
+/// What the limitation of a stopped driver says.
+struct StopFacts<'a> {
+    label: &'a str,
+    log_rel: &'a str,
+    total_rounds: u32,
+    written: usize,
+    complete: bool,
+    last_t_ms: Option<u64>,
+    timeout: Duration,
+    capped: bool,
+    deadline: Option<&'a str>,
+    phase: Option<String>,
+}
+
+/// The limitations of a driver the runner stopped: at the timeout, or at the finish line. A
+/// driver that wrote all its rounds and did not exit has a complete series; one cut before its
+/// last checkpoint keeps the plain wording.
+fn stop_limitations(run: &mut ModeRun, f: &StopFacts<'_>, res: &ExecResult) {
+    let label = f.label;
+    let log = f.log_rel;
+    let stack = res.stack_clause();
+    if f.complete {
+        let after = match &res.finish_stop {
+            Some(s) => format!("the process did not exit after {} s", s.grace_secs),
+            None => format!(
+                "the process did not exit before the {} s limit",
+                f.timeout.as_secs()
+            ),
+        };
+        let last = f.last_t_ms.map_or(String::new(), |t| {
+            format!(" (the last checkpoint at {} s)", t / 1000)
+        });
+        let seen = match res.stack {
+            finish::StackAsk::Sent(_) => format!("; its stack is in {log}"),
+            _ => format!("; log {log}{stack}"),
+        };
+        let phase = f
+            .phase
+            .as_ref()
+            .map_or(String::new(), |p| format!("; it was last in: {p}"));
+        run.limitations.push(format!(
+            "driver {label}: all {} rounds were written; {after}{last}{seen}{phase}; the series is complete",
+            f.total_rounds
+        ));
+        run.limitations.push(format!(
+            "driver {label}: a hook, test cleanup, thread, timer or goroutine of the workload still holds the process at exit; if it is not the hooks' own cleanup, it may itself be a leak (see the stack)"
+        ));
+        run.hung_at_exit.push(label.to_owned());
+        return;
+    }
+    let phase = f.phase.as_ref().map_or_else(
+        || "; the agent recorded no phase, so where it was stuck is not known".to_owned(),
+        |p| format!("; it was killed in: {p}"),
+    );
+    let note = if res.timed_out {
+        format!(
+            "driver {label} did not finish in {} s and was killed (log {log}){stack}; the rounds written so far are kept{phase}",
+            f.timeout.as_secs()
+        )
+    } else {
+        let grace = res.finish_stop.as_ref().map_or(0, |s| s.grace_secs);
+        format!(
+            "driver {label} was stopped {grace} s after its last planned checkpoint, with {} of {} rounds read (log {log}){stack}",
+            f.written, f.total_rounds
+        )
+    };
+    if f.capped && res.timed_out {
+        run.partial.push(format!(
+            "{note}: the limit was the time left before the {}",
+            f.deadline.unwrap_or("run deadline")
+        ));
+    }
+    run.limitations.push(note);
+}
+
 /// The module paths a Go coverage profile should cover: `go list -m` in the harness's
 /// working directory (every module of a `go.work` workspace, one pattern each), as
 /// `<module>/...`; `./...` when the go command cannot say. The driver package is rarely the
@@ -2462,6 +2779,11 @@ fn go_coverpkg(spec: &ExecSpec<'_>) -> String {
 /// When every writer line of a target counted 0 in that one round and the measured process ran
 /// more than one round, the process is run once more for `rounds` rounds (see [`longer_cover`])
 /// and its profile replaces the first; a longer run that fails leaves the first profile.
+///
+/// A profile of a process that exited 0 is kept (see [`cover_cache`]) and read again by a later
+/// run of the same driver, step and key mode; the longer run is then taken only when a writer
+/// line of the targets at hand still counts 0 and none was taken at that many units.
+#[allow(clippy::too_many_arguments)]
 fn go_cover_point(
     ctx: &ToolCtx,
     manifest: &HarnessManifest,
@@ -2469,9 +2791,112 @@ fn go_cover_point(
     mode: KeyMode,
     timeout: Duration,
     rounds: u32,
+    no_cache: bool,
     run: &mut ModeRun,
 ) -> Result<(), Refusal> {
     let label = format!("p1-{}-cover", mode.as_str());
+    let key = if no_cache {
+        None
+    } else {
+        cover_cache::cover_key(ctx, manifest, &paths.hdir, &paths.work, mode)
+    };
+    let mut state = CoverState {
+        cache: None,
+        valid: false,
+    };
+    let done = go_cover_steps(
+        ctx, manifest, paths, mode, timeout, rounds, key, &label, run, &mut state,
+    );
+    state.store(paths, &label);
+    done
+}
+
+/// Removes the stored coverage of a driver whose coverage process is skipped (it was stopped or
+/// timed out), unless the cached profile is a clean one for the key of this run: the files in
+/// `cov/` are read for the driver at hand, and an older driver's lines must not be credited to
+/// it.
+fn drop_stale_cover(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    paths: &Paths,
+    mode: KeyMode,
+    runtime: &str,
+    no_cache: bool,
+) {
+    let label = format!("p1-{}-cover", mode.as_str());
+    if !no_cache
+        && let Some(k) = cover_cache::cover_key(ctx, manifest, &paths.hdir, &paths.work, mode)
+        && cover_cache::load(&paths.cov, &label, runtime, &k).is_ok()
+    {
+        return;
+    }
+    cover_cache::clear(&paths.cov, &label);
+    let _ = fs::remove_file(paths.cov.join(format!("{label}.out")));
+    let _ = fs::remove_file(
+        paths
+            .cov
+            .join(format!("{label}{}", cover::RUST_COVER_SUFFIX)),
+    );
+}
+
+/// What the coverage point of a driver may write to the cache when it ends.
+struct CoverState {
+    /// The sidecar to write: the loaded one, or one for the profile just taken; `None` when the
+    /// run has no key.
+    cache: Option<Cached>,
+    /// Whether the profile on disk is a clean one (reused, or taken by a process that exited 0).
+    valid: bool,
+}
+
+impl CoverState {
+    /// Writes the sidecar when the profile is a clean one. The stamp of the sources is taken
+    /// again: a coverage process may rewrite a lock file.
+    fn store(&mut self, paths: &Paths, label: &str) {
+        if let (Some(c), true) = (self.cache.as_mut(), self.valid) {
+            c.key.work = cover_cache::work_stamp(&paths.work);
+            cover_cache::store(&paths.cov, label, c);
+        }
+    }
+}
+
+/// The limitation a reused coverage leaves in the run record.
+fn cover_reuse_note(label: &str, c: &Cached) -> String {
+    format!(
+        "the coverage of {label} was reused from an earlier run of this driver (driver {}, step {}, counted at {} units): no coverage process was run",
+        c.key.digest, c.key.step, c.units
+    )
+}
+
+/// The limitation for a longer run that is not taken again.
+fn cover_settled_note(label: &str, missed: &[String], did: u64, asked: u64) -> String {
+    format!(
+        "the coverage of {label} was not taken again: a writer line of {} still counted 0 in the cached coverage, which was already taken again at {did} units (asked {asked}); it reads as not run",
+        missed.join(", ")
+    )
+}
+
+/// The limitation for a longer run that failed in an earlier run and is not tried again.
+fn cover_failed_note(label: &str, missed: &[String], units: u64, step: u64) -> String {
+    format!(
+        "the coverage of {label} was not taken again at {units} units: that run failed in an earlier run of this driver for {} and is not tried again (the counts of one round of {step} units are kept; run with --no-cover-cache to try it once more)",
+        missed.join(", ")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn go_cover_steps(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    paths: &Paths,
+    mode: KeyMode,
+    timeout: Duration,
+    rounds: u32,
+    key: Option<cover_cache::CoverKey>,
+    label: &str,
+    run: &mut ModeRun,
+    state: &mut CoverState,
+) -> Result<(), Refusal> {
+    let label = label.to_owned();
     let pe = PointEnv {
         manifest,
         paths,
@@ -2489,35 +2914,96 @@ fn go_cover_point(
     }
     fs::create_dir_all(&paths.cov).map_err(|e| io_refusal(&paths.cov, e))?;
     let profile = paths.cov.join(format!("{label}.out"));
-    let _ = fs::remove_file(&profile);
-    let Some((res, log_rel)) = go_cover_process(ctx, &pe, &profile, timeout, None)? else {
-        return Ok(());
-    };
-    run.logs.push(log_rel.clone());
-    if let Some(e) = &res.spawn_error {
-        run.limitations
-            .push(format!("the coverage run {label} did not start: {e}"));
-    } else if res.timed_out {
-        run.limitations.push(format!(
-            "the coverage run {label} did not finish in {} s and was killed (log {log_rel}): which entry points ran is not known",
-            timeout.as_secs()
-        ));
-    } else if res.code != Some(0) {
-        run.limitations.push(format!(
-            "the coverage run {label} exited with {} (log {log_rel}): which entry points ran may be incomplete",
-            res.code
-                .map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"))
-        ));
-    }
-    if res.spawn_error.is_some() || res.timed_out || !profile.is_file() {
-        return Ok(());
+    let loaded = key
+        .as_ref()
+        .map(|k| cover_cache::load(&paths.cov, &label, "go", k));
+    let mut first_wall = 0u64;
+    match loaded {
+        Some(Ok(c)) => {
+            run.limitations.push(cover_reuse_note(&label, &c));
+            if let Some(n) = &c.note {
+                run.limitations.push(format!("from an earlier run: {n}"));
+            }
+            state.cache = Some(c);
+            state.valid = true;
+        }
+        other => {
+            if let Some(Err(why)) = &other
+                && !why.is_empty()
+            {
+                run.limitations.push(format!(
+                    "the cached coverage of {label} was not used: {why}"
+                ));
+            }
+            // Cleared with or without a key: a profile rewritten here must not keep a sidecar
+            // that describes an earlier one.
+            cover_cache::clear(&paths.cov, &label);
+            let _ = fs::remove_file(&profile);
+            let Some((res, log_rel)) = go_cover_process(ctx, &pe, &profile, timeout, None)? else {
+                return Ok(());
+            };
+            run.logs.push(log_rel.clone());
+            if let Some(e) = &res.spawn_error {
+                run.limitations
+                    .push(format!("the coverage run {label} did not start: {e}"));
+            } else if res.timed_out {
+                run.limitations.push(format!(
+                    "the coverage run {label} did not finish in {} s and was killed (log {log_rel}){}: which entry points ran is not known",
+                    timeout.as_secs(),
+                    res.stack_clause()
+                ));
+            } else if res.finish_stop.is_some() {
+                run.limitations.push(format!(
+                    "the coverage run {label} wrote all its rounds, did not exit and was stopped (log {log_rel}){}: it wrote no profile, so which entry points ran is not known",
+                    res.stack_clause()
+                ));
+            } else if res.code != Some(0) {
+                run.limitations.push(format!(
+                    "the coverage run {label} exited with {} (log {log_rel}): which entry points ran may be incomplete",
+                    res.code
+                        .map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"))
+                ));
+            }
+            if res.spawn_error.is_some() || res.stopped() || !profile.is_file() {
+                return Ok(());
+            }
+            first_wall = res.wall_ms;
+            // Only a profile of a process that exited 0 is kept for a later run.
+            state.valid = res.code == Some(0);
+            state.cache = key.map(|k| Cached::fresh(k, "go", manifest.step));
+        }
     }
     let counted = lines::go_line_counts(&paths.cov, &writer_lines(ctx, manifest));
-    let Some(missed) = longer_cover(&writer_groups(ctx, manifest), &counted, rounds) else {
-        return Ok(());
-    };
+    let missed = longer_cover(&writer_groups(ctx, manifest), &counted, rounds);
     let units = manifest.step.saturating_mul(u64::from(rounds));
-    let left = timeout.saturating_sub(Duration::from_millis(res.wall_ms));
+    let plan = match &state.cache {
+        Some(c) => cover_cache::longer_plan(
+            &missed,
+            units,
+            c.longer_asked,
+            c.units,
+            c.has_failed(units, missed.as_deref().unwrap_or_default()),
+        ),
+        None if missed.is_some() => LongerPlan::Run,
+        None => LongerPlan::None,
+    };
+    let missed = missed.unwrap_or_default();
+    match plan {
+        LongerPlan::None => return Ok(()),
+        LongerPlan::Settled { did, .. } => {
+            let asked = state.cache.as_ref().map_or(0, Cached::last_asked);
+            run.limitations
+                .push(cover_settled_note(&label, &missed, did, asked));
+            return Ok(());
+        }
+        LongerPlan::Failed => {
+            run.limitations
+                .push(cover_failed_note(&label, &missed, units, manifest.step));
+            return Ok(());
+        }
+        LongerPlan::Run => {}
+    }
+    let left = timeout.saturating_sub(Duration::from_millis(first_wall));
     if left < Duration::from_secs(1) {
         run.limitations.push(format!(
             "the coverage of {label} was not taken again at {units} units: no time was left of the {} s limit (the counts of one round of {} units are kept)",
@@ -2545,8 +3031,14 @@ fn go_cover_point(
         Some(format!("it did not start: {e}"))
     } else if long.timed_out {
         Some(format!(
-            "it did not finish in {} s and was killed",
-            left.as_secs()
+            "it did not finish in {} s and was killed{}",
+            left.as_secs(),
+            long.stack_clause()
+        ))
+    } else if long.finish_stop.is_some() {
+        Some(format!(
+            "it wrote all its rounds and did not exit, so it was stopped{}",
+            long.stack_clause()
         ))
     } else if long.code != Some(0) {
         Some(format!(
@@ -2567,16 +3059,17 @@ fn go_cover_point(
                 "go",
                 units,
             );
-            run.limitations.push(longer_cover_note(
-                &label,
-                did,
-                units,
-                &missed,
-                manifest.step,
-            ));
+            let note = longer_cover_note(&label, did, units, &missed, manifest.step);
+            if let Some(c) = state.cache.as_mut() {
+                c.record_longer(units, did, &missed, &note);
+            }
+            run.limitations.push(note);
         }
         Some(why) => {
             let _ = fs::remove_file(&long_profile);
+            if let Some(c) = state.cache.as_mut() {
+                c.record_failed(units, &missed);
+            }
             run.limitations.push(format!(
                 "the coverage of {label} could not be taken again at {units} units: {why} (log {long_rel}); the counts of one round of {} units are kept",
                 manifest.step
@@ -2601,6 +3094,9 @@ fn go_cover_process(
     let Some(at) = spec.argv.iter().position(|a| a == "test") else {
         return Ok(None);
     };
+    // An earlier run's rows must not pass for this process's checkpoints.
+    let _ = fs::remove_file(pe.dump_path());
+    clear_phase(&pe.dump_path());
     let pkgs = go_coverpkg(&spec);
     spec.argv.splice(
         at + 1..at + 1,
@@ -2819,6 +3315,8 @@ fn rust_alloc_points(
         );
         spec.env.retain(|(k, _)| k != "DLA_SHIM_DISABLE");
         spec.sample = false;
+        // A run stopped at the finish line has no dump of the shim: it times out like before.
+        spec.finish = None;
         let command = spec.argv.join(" ");
         spec.command = &command;
         let res = exec(ctx, &spec)?;
@@ -3011,7 +3509,10 @@ fn rust_llvm_tools(cwd: &Path, env: &[(String, String)]) -> Result<(PathBuf, Pat
 /// to fill first) has run. When every writer line of a target counted 0 in that step and the
 /// measured process ran more than one round, the process is run once more for the `rounds` of
 /// the measured process (one process, no warm-up) within the time left of `timeout`, and its
-/// counts and units replace the first ones (see [`longer_cover`]).
+/// counts and units replace the first ones (see [`longer_cover`]). The file is kept like a Go
+/// profile (see [`cover_cache`]) and read again while the driver is unchanged and it lists every
+/// writer line of the targets.
+#[allow(clippy::too_many_arguments)]
 fn rust_cover_point(
     ctx: &ToolCtx,
     manifest: &HarnessManifest,
@@ -3019,11 +3520,235 @@ fn rust_cover_point(
     mode: KeyMode,
     timeout: Duration,
     rounds: u32,
+    no_cache: bool,
     run: &mut ModeRun,
 ) -> Result<(), Refusal> {
     let label = format!("p1-{}-cover", mode.as_str());
-    let Some(build) = &manifest.build else {
+    if manifest.build.is_none() {
         return Ok(());
+    }
+    let key = if no_cache {
+        None
+    } else {
+        cover_cache::cover_key(ctx, manifest, &paths.hdir, &paths.work, mode)
+    };
+    let file = paths
+        .cov
+        .join(format!("{label}{}", cover::RUST_COVER_SUFFIX));
+    // The writer lines of the targets, counted from the regions of the same export, with the
+    // key mode and the units of this point (what the counts are per unit of).
+    let wanted = writer_lines(ctx, manifest);
+    let pe = PointEnv {
+        manifest,
+        paths,
+        label: label.clone(),
+        mode,
+        n: manifest.step,
+        purge: None,
+        rounds: 1,
+        capture: None,
+        dumps: 0,
+    };
+    let loaded = key
+        .as_ref()
+        .map(|k| cover_cache::load(&paths.cov, &label, "rust", k));
+    // A cached profile is used only when it lists every writer line the targets have now.
+    let hit = match loaded {
+        Some(Ok(c)) => {
+            let cached_lines = fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("lines").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            if cover_cache::rust_lines_listed(&cached_lines, &wanted) {
+                Some((c, cached_lines))
+            } else {
+                run.limitations.push(format!(
+                    "the cached coverage of {label} was not used: it did not count every writer line of the targets"
+                ));
+                None
+            }
+        }
+        Some(Err(why)) => {
+            if !why.is_empty() {
+                run.limitations.push(format!(
+                    "the cached coverage of {label} was not used: {why}"
+                ));
+            }
+            None
+        }
+        None => None,
+    };
+    let units_asked = manifest.step.saturating_mul(u64::from(rounds));
+    let mut cache: Option<Cached>;
+    let mut counted: Vec<Value>;
+    let mut doc: Option<Value> = None;
+    let mut units = manifest.step;
+    let mut built: Option<RustBuilt> = None;
+    let mut wall_ms = 0u64;
+    let mut clean = false;
+    let mut reused = false;
+    match hit {
+        Some((c, cached_lines)) => {
+            run.limitations.push(cover_reuse_note(&label, &c));
+            if let Some(n) = &c.note {
+                run.limitations.push(format!("from an earlier run: {n}"));
+            }
+            units = c.units;
+            counted = cached_lines;
+            cache = Some(c);
+            reused = true;
+        }
+        None => {
+            cover_cache::clear(&paths.cov, &label);
+            // A profile of another driver must not feed the readers of `cov/`.
+            let _ = fs::remove_file(&file);
+            let Some(b) = rust_cover_build(ctx, manifest, paths, &label, run)? else {
+                return Ok(());
+            };
+            let first_log = paths.logs.join(format!("{label}.log"));
+            run.logs.push(paths.rel(ctx, &first_log));
+            let mut notes: Vec<String> = Vec::new();
+            let (d, wall) =
+                rust_cover_process(ctx, paths, &pe, &b.0, &b.1, timeout, &first_log, &mut notes)?;
+            clean = notes.is_empty();
+            run.limitations.append(&mut notes);
+            let Some(d) = d else {
+                return Ok(());
+            };
+            counted = lines::rust_line_counts(&d, &paths.work, &wanted);
+            doc = Some(d);
+            wall_ms = wall;
+            built = Some(b);
+            cache = key.map(|k| Cached::fresh(k, "rust", manifest.step));
+        }
+    }
+    let missed = longer_cover(&writer_groups(ctx, manifest), &counted, rounds);
+    let plan = match &cache {
+        Some(c) => cover_cache::longer_plan(
+            &missed,
+            units_asked,
+            c.longer_asked,
+            c.units,
+            c.has_failed(units_asked, missed.as_deref().unwrap_or_default()),
+        ),
+        None if missed.is_some() => LongerPlan::Run,
+        None => LongerPlan::None,
+    };
+    let missed = missed.unwrap_or_default();
+    let mut rewrite = !reused;
+    match plan {
+        LongerPlan::None => {}
+        LongerPlan::Settled { did, .. } => {
+            let asked = cache.as_ref().map_or(0, Cached::last_asked);
+            run.limitations
+                .push(cover_settled_note(&label, &missed, did, asked));
+        }
+        LongerPlan::Failed => {
+            run.limitations.push(cover_failed_note(
+                &label,
+                &missed,
+                units_asked,
+                manifest.step,
+            ));
+        }
+        LongerPlan::Run => {
+            let long_units = units_asked;
+            let left = timeout.saturating_sub(Duration::from_millis(wall_ms));
+            let log = paths.logs.join(format!("{label}-long.log"));
+            let log_rel = paths.rel(ctx, &log);
+            if left < Duration::from_secs(1) {
+                run.limitations.push(format!(
+                    "the coverage of {label} was not taken again at {long_units} units: no time was left of the {} s limit (the counts of one step of {} units are kept)",
+                    timeout.as_secs(),
+                    manifest.step
+                ));
+            } else if let Some(b) = match built.take() {
+                Some(b) => Some(b),
+                // A reused profile has no build in hand; cargo only checks the coverage build.
+                None => rust_cover_build(ctx, manifest, paths, &label, run)?,
+            } {
+                let long = PointEnv {
+                    n: long_units,
+                    rounds,
+                    ..pe
+                };
+                let mut notes: Vec<String> = Vec::new();
+                run.logs.push(log_rel.clone());
+                // The first process left its dump here: the units read back must be the longer
+                // run's.
+                let _ = fs::remove_file(long.dump_path());
+                let (again_doc, _) =
+                    rust_cover_process(ctx, paths, &long, &b.0, &b.1, left, &log, &mut notes)?;
+                match again_doc {
+                    // Taken only when its process was clean, like the first one.
+                    Some(d) if notes.is_empty() => {
+                        counted = lines::rust_line_counts(&d, &paths.work, &wanted);
+                        doc = Some(d);
+                        units = longer_cover_units(
+                            fs::read_to_string(long.dump_path()).ok().as_deref(),
+                            "rust",
+                            long_units,
+                        );
+                        let note =
+                            longer_cover_note(&label, units, long_units, &missed, manifest.step);
+                        if let Some(c) = cache.as_mut() {
+                            c.record_longer(long_units, units, &missed, &note);
+                        }
+                        run.limitations.push(note);
+                        rewrite = true;
+                        clean = clean || reused;
+                    }
+                    _ => {
+                        if let Some(c) = cache.as_mut() {
+                            c.record_failed(long_units, &missed);
+                        }
+                        run.limitations.push(format!(
+                            "the coverage of {label} could not be taken again at {long_units} units (log {log_rel}); the counts of one step of {} units are kept: {}",
+                            manifest.step,
+                            notes.join("; ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if rewrite && let Some(doc) = &doc {
+        let functions = cover::rust_export_functions(doc, &paths.work);
+        fs::write(
+            &file,
+            json!({
+                "functions": functions, "lines": counted,
+                "mode": mode.as_str(), "units": units,
+            })
+            .to_string(),
+        )
+        .map_err(|e| io_refusal(&file, e))?;
+    }
+    // Only a clean first process, or a profile that was reused, is kept for a later run.
+    let mut state = CoverState {
+        cache,
+        valid: (clean || reused) && (rewrite || reused),
+    };
+    state.store(paths, &label);
+    Ok(())
+}
+
+/// The llvm tools `(llvm-profdata, llvm-cov)` and the path of the instrumented driver binary.
+type RustBuilt = ((PathBuf, PathBuf), String);
+
+/// The instrumented build of a Rust coverage point: the llvm tools, the same build command in
+/// its own target directory with `-C instrument-coverage`, and the driver binary's path in that
+/// directory. `None` after a limitation when a step cannot be made.
+fn rust_cover_build(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    paths: &Paths,
+    label: &str,
+    run: &mut ModeRun,
+) -> Result<Option<RustBuilt>, Refusal> {
+    let Some(build) = &manifest.build else {
+        return Ok(None);
     };
     let cwd = cwd_of(paths, build);
     let tokens = [
@@ -3036,7 +3761,7 @@ fn rust_cover_point(
         Err(why) => {
             run.limitations
                 .push(format!("the coverage run {label} was not made: {why}"));
-            return Ok(());
+            return Ok(None);
         }
     };
     // The coverage build: the same command, its own target directory, instrumented.
@@ -3075,6 +3800,8 @@ fn rust_cover_point(
             sample: false,
             command: &command,
             vgdb: None,
+            finish: None,
+            runtime: None,
         },
     )?;
     let build_rel = paths.rel(ctx, &build_log);
@@ -3082,10 +3809,10 @@ fn rust_cover_point(
         run.limitations.push(format!(
             "the instrumented build for {label} failed (log {build_rel}): the targets read unknown"
         ));
-        return Ok(());
+        return Ok(None);
     }
     let Some(program) = manifest.run.argv.first() else {
-        return Ok(());
+        return Ok(None);
     };
     let exe = match old_target.as_deref().and_then(|t| program.strip_prefix(t)) {
         Some(rest) => format!("{}{rest}", cov_target.to_string_lossy()),
@@ -3093,100 +3820,10 @@ fn rust_cover_point(
             run.limitations.push(format!(
                 "the coverage run {label} was not made: the driver binary {program} is not in the build's target directory"
             ));
-            return Ok(());
+            return Ok(None);
         }
     };
-    let pe = PointEnv {
-        manifest,
-        paths,
-        label: label.clone(),
-        mode,
-        n: manifest.step,
-        purge: None,
-        rounds: 1,
-        capture: None,
-        dumps: 0,
-    };
-    let first_log = paths.logs.join(format!("{label}.log"));
-    run.logs.push(paths.rel(ctx, &first_log));
-    let mut notes: Vec<String> = Vec::new();
-    let (doc, wall_ms) = rust_cover_process(
-        ctx, paths, &pe, &tools, &exe, timeout, &first_log, &mut notes,
-    )?;
-    run.limitations.append(&mut notes);
-    let Some(mut doc) = doc else {
-        return Ok(());
-    };
-    // The writer lines of the targets, counted from the regions of the same export, with the
-    // key mode and the units of this point (what the counts are per unit of).
-    let wanted = writer_lines(ctx, manifest);
-    let mut counted = lines::rust_line_counts(&doc, &paths.work, &wanted);
-    let mut units = manifest.step;
-    if let Some(missed) = longer_cover(&writer_groups(ctx, manifest), &counted, rounds) {
-        let long_units = manifest.step.saturating_mul(u64::from(rounds));
-        let left = timeout.saturating_sub(Duration::from_millis(wall_ms));
-        let log = paths.logs.join(format!("{label}-long.log"));
-        let log_rel = paths.rel(ctx, &log);
-        if left < Duration::from_secs(1) {
-            run.limitations.push(format!(
-                "the coverage of {label} was not taken again at {long_units} units: no time was left of the {} s limit (the counts of one step of {} units are kept)",
-                timeout.as_secs(),
-                manifest.step
-            ));
-        } else {
-            let long = PointEnv {
-                n: long_units,
-                rounds,
-                ..pe
-            };
-            let mut notes: Vec<String> = Vec::new();
-            run.logs.push(log_rel.clone());
-            // The first process left its dump here: the units read back must be the longer run's.
-            let _ = fs::remove_file(long.dump_path());
-            let (again_doc, _) =
-                rust_cover_process(ctx, paths, &long, &tools, &exe, left, &log, &mut notes)?;
-            match again_doc {
-                Some(d) => {
-                    run.limitations.append(&mut notes);
-                    counted = lines::rust_line_counts(&d, &paths.work, &wanted);
-                    doc = d;
-                    units = longer_cover_units(
-                        fs::read_to_string(long.dump_path()).ok().as_deref(),
-                        "rust",
-                        long_units,
-                    );
-                    run.limitations.push(longer_cover_note(
-                        &label,
-                        units,
-                        long_units,
-                        &missed,
-                        manifest.step,
-                    ));
-                }
-                None => {
-                    run.limitations.push(format!(
-                        "the coverage of {label} could not be taken again at {long_units} units (log {log_rel}); the counts of one step of {} units are kept: {}",
-                        manifest.step,
-                        notes.join("; ")
-                    ));
-                }
-            }
-        }
-    }
-    let functions = cover::rust_export_functions(&doc, &paths.work);
-    let file = paths
-        .cov
-        .join(format!("{label}{}", cover::RUST_COVER_SUFFIX));
-    fs::write(
-        &file,
-        json!({
-            "functions": functions, "lines": counted,
-            "mode": mode.as_str(), "units": units,
-        })
-        .to_string(),
-    )
-    .map_err(|e| io_refusal(&file, e))?;
-    Ok(())
+    Ok(Some((tools, exe)))
 }
 
 /// One process of the Rust coverage point: `exe` run under `pe` (its units and rounds), its
@@ -3209,6 +3846,8 @@ fn rust_cover_process(
     if let Some(d) = dump.parent() {
         fs::create_dir_all(d).map_err(|e| io_refusal(d, e))?;
     }
+    let _ = fs::remove_file(&dump);
+    clear_phase(&dump);
     fs::create_dir_all(&paths.cov).map_err(|e| io_refusal(&paths.cov, e))?;
     let raw = |name: &str| paths.cov.join(format!("{label}{name}"));
     if let Ok(rd) = fs::read_dir(&paths.cov) {
@@ -3249,8 +3888,14 @@ fn rust_cover_process(
     }
     if res.timed_out {
         notes.push(format!(
-            "the coverage run {label} did not finish in {} s and was killed (log {log_rel}): which entry points ran is not known",
-            timeout.as_secs()
+            "the coverage run {label} did not finish in {} s and was killed (log {log_rel}){}: which entry points ran is not known",
+            timeout.as_secs(),
+            res.stack_clause()
+        ));
+    } else if res.finish_stop.is_some() {
+        notes.push(format!(
+            "the coverage run {label} wrote all its rounds, did not exit and was stopped (log {log_rel}){}: the profile may be missing",
+            res.stack_clause()
         ));
     } else if res.code != Some(0) {
         notes.push(format!(
@@ -3609,6 +4254,7 @@ pub fn run_points(
         out.processes += run.processes;
         out.logs.extend(run.logs.iter().cloned());
         out.exits.extend(run.exits.iter().cloned());
+        out.hung_at_exit.extend(run.hung_at_exit.iter().cloned());
         out.captures.extend(run.captures.iter().cloned());
         first_log = first_log.or_else(|| run.logs.first().cloned());
         scan_logs.extend(run.scan_logs.iter().cloned());
@@ -3714,6 +4360,15 @@ pub fn run_points(
         for l in &series.limitations {
             if !out.limitations.contains(l) {
                 out.limitations.push(l.clone());
+            }
+        }
+        for c in series
+            .columns
+            .iter()
+            .filter(|c| c.name.starts_with("probe:"))
+        {
+            if !out.probe_columns.contains(&c.name) {
+                out.probe_columns.push(c.name.clone());
             }
         }
         out.modes.push(mode);
@@ -4287,6 +4942,7 @@ fn run_loaded(
         "units": out.units,
         "processes": out.processes,
         "exits": out.exits.iter().map(|(l, c)| json!({"label": l, "code": c})).collect::<Vec<_>>(),
+        "hung_at_exit": out.hung_at_exit,
         "detectors": out.detectors,
         "gaps": out.gaps,
         "limitations": out.limitations,
@@ -4334,7 +4990,11 @@ fn run_loaded(
         "warmup": manifest.warmup,
         "series": ids,
         "processes": out.processes,
-        "failed_processes": out.exits.iter().filter(|(_, c)| *c != Some(0)).count(),
+        "failed_processes": out
+            .exits
+            .iter()
+            .filter(|(l, c)| *c != Some(0) && !out.hung_at_exit.contains(l))
+            .count(),
         "detectors": {
             "count": hits.len(),
             "first": hits.iter().take(3).map(|h| json!({
@@ -4347,6 +5007,9 @@ fn run_loaded(
             "first": out.limitations.iter().take(3).map(|l| clip(l, 140)).collect::<Vec<_>>(),
         },
     });
+    if !out.hung_at_exit.is_empty() {
+        result["hung_at_exit"] = json!(out.hung_at_exit);
+    }
     if !out.partial.is_empty() {
         result["partial"] = json!({
             "reason": "the run deadline stopped it before its plan",
@@ -4522,6 +5185,9 @@ fn run_loaded(
     if !out.env_reused.is_empty() {
         summary["env_reused"] = json!(out.env_reused);
     }
+    if !out.hung_at_exit.is_empty() {
+        summary["hung_at_exit"] = json!(out.hung_at_exit);
+    }
     let planned = manifest.warmup + opts.iterations.unwrap_or(manifest.iterations) + opts.extra;
     let attention = attention_lines(
         &manifest,
@@ -4531,6 +5197,12 @@ fn run_loaded(
         &hdir_of_run.join(format!("executed-{first}.json")),
     );
     let mut attention = attention;
+    if !out.hung_at_exit.is_empty() {
+        attention.push(format!(
+            "DRIVER DID NOT EXIT: {} wrote all its rounds (the series is complete) and was stopped; the stack is at the end of its log. Fix the hooks' cleanup before the next harness on this package",
+            out.hung_at_exit.join(", ")
+        ));
+    }
     attention.extend(keep::attention(
         &out.pruned_captures,
         dla_core::capture_keep::megabytes_from_env(
@@ -4553,6 +5225,53 @@ fn run_loaded(
     ))
 }
 
+/// The probes of a series that read nothing for want of a tracked object: `(probe path, type)`,
+/// from the limitations `probe <path>: no tracked object of type <T>: ...`. A probe the series
+/// has a column for read something at some point (a driver that tracks late), so it is left out.
+pub fn unwired_probes(limitations: &[String], columns: &[String]) -> Vec<(String, String)> {
+    let mark = format!(": {}", dla_core::harness::GO_UNTRACKED_MARK);
+    limitations
+        .iter()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("probe ")?;
+            let (path, after) = rest.split_once(&mark)?;
+            let ty = after.split(':').next()?.trim();
+            let has_column = columns.iter().any(|c| {
+                c.strip_prefix("probe:").is_some_and(|rest| {
+                    rest == path
+                        || rest
+                            .strip_prefix(path)
+                            .is_some_and(|tail| tail.starts_with('.'))
+                })
+            });
+            (!ty.is_empty() && !has_column).then(|| (path.to_owned(), ty.to_owned()))
+        })
+        .collect()
+}
+
+/// The attention line for listed probes that had no tracked object, or `None`.
+fn unwired_probe_line(out: &RunOutput, harness: &str) -> Option<String> {
+    let probes = unwired_probes(&out.limitations, &out.probe_columns);
+    if probes.is_empty() {
+        return None;
+    }
+    let mut types: Vec<&str> = Vec::new();
+    for (_, t) in &probes {
+        if !types.contains(&t.as_str()) {
+            types.push(t);
+        }
+    }
+    Some(clip(
+        &format!(
+            "PROBE NOT WIRED: add dlaTrack(<your {}>) in dlaSetup, then dla harness run {harness} again ({} listed probe(s) have no tracked object: {})",
+            types[0],
+            probes.len(),
+            types.join(", ")
+        ),
+        160,
+    ))
+}
+
 /// What the first bytes of `dla harness run` say, at most 3 lines of under about 160 characters,
 /// each starting with what to do: a detector hit with its site, a series too short for the gate
 /// (or one the process did not finish) and a driver that lowered its step or found the unit too
@@ -4566,6 +5285,11 @@ pub fn attention_lines(
 ) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let first_series = out.series.first().map(String::as_str).unwrap_or("S<n>");
+    // First: a listed probe with no tracked object read nothing, so the trend would say
+    // `not_wired`. The fix is one line in the driver, so the run says it at once.
+    if let Some(l) = unwired_probe_line(out, &manifest.id) {
+        lines.push(l);
+    }
     if let Some(hit) = out
         .detectors
         .iter()
@@ -4728,6 +5452,101 @@ mod test_hooks {
 mod tests {
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn a_stopped_driver_feeds_the_pace_with_the_runners_clock_as_a_lower_bound() {
+        let res = super::ExecResult {
+            wall_ms: 60_000,
+            reached_ms: Some(2_500),
+            progress: Some((30.0, 1_200)),
+            ..Default::default()
+        };
+        // All rounds written: the planned size at the time of the last one, not the kill's wall.
+        assert_eq!(super::stop_pace_sample(true, 80.0, &res), Some((80.0, 2.5)));
+        // Cut: the size of the last checkpoint at the time it was seen.
+        assert_eq!(
+            super::stop_pace_sample(false, 80.0, &res),
+            Some((30.0, 1.2))
+        );
+        let none = super::ExecResult::default();
+        assert_eq!(super::stop_pace_sample(true, 80.0, &none), None);
+        assert_eq!(super::stop_pace_sample(false, 80.0, &none), None);
+    }
+
+    #[test]
+    fn listed_probes_with_no_tracked_object_make_the_first_attention_line() {
+        let limits = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let found = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+                "probe pkg.Cache.d: type sync.Map has no length",
+                "the unit is too slow",
+            ]),
+            &[],
+        );
+        assert_eq!(
+            found,
+            [
+                ("pkg.Cache.a".to_owned(), "Cache".to_owned()),
+                ("pkg.Cache.b".to_owned(), "Cache".to_owned()),
+                ("pkg.Pool.c".to_owned(), "Pool".to_owned()),
+            ]
+        );
+        assert!(super::unwired_probes(&limits(&["the unit is too slow"]), &[]).is_empty());
+        // A probe the series has a column for (it tracked late) is dropped; others stay.
+        let late = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+            ]),
+            &[
+                "probe:pkg.Cache.a".to_owned(),
+                "probe:pkg.Pool.cx".to_owned(),
+            ],
+        );
+        assert_eq!(late, [("pkg.Pool.c".to_owned(), "Pool".to_owned())]);
+        let sized = super::unwired_probes(
+            &limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            ]),
+            &["probe:pkg.Cache.a.size".to_owned()],
+        );
+        assert!(sized.is_empty(), "{sized:?}");
+        // The line comes first, names each type once, and survives the cut to three lines.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        let m = tests_support::manifest();
+        let out = RunOutput {
+            series: vec!["S1".into()],
+            points: 5,
+            modes: vec![KeyMode::Fresh],
+            detectors: vec![
+                json!({"lib": "node", "text": "x", "site": "src/a.js:9", "sites": [{"site": "src/a.js:9", "count": 11}]}),
+            ],
+            limitations: limits(&[
+                "probe pkg.Cache.a: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Cache.b: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+                "probe pkg.Pool.c: no tracked object of type Pool: call dlaTrack(<your Pool>) in setup",
+                "the driver lowered its step from 90 to 30 units per round after round 1: slow",
+            ]),
+            ..RunOutput::default()
+        };
+        let lines = attention_lines(&m, &out, 9, &ledger, &dir.path().join("none.json"));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("PROBE NOT WIRED: add dlaTrack(<your Cache>)")
+                && lines[0].contains("3 listed probe(s)")
+                && lines[0].contains("Cache, Pool"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("dla harness run") && lines[0].contains("dlaTrack(<your Cache>)"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.len() <= 160), "{lines:?}");
+    }
 
     #[test]
     fn the_allocation_stack_points_of_a_rust_driver_are_geometric() {
@@ -5327,6 +6146,8 @@ mod tests {
                         sample: false,
                         command: "sleep",
                         vgdb: None,
+                        finish: None,
+                        runtime: None,
                     },
                 )
             }));
@@ -5375,6 +6196,8 @@ mod tests {
                 sample: false,
                 command: "touch",
                 vgdb: None,
+                finish: None,
+                runtime: None,
             },
         )
         .unwrap();
@@ -5388,6 +6211,105 @@ mod tests {
             res.spawn_error
         );
         assert!(!marker.exists(), "the process ran");
+    }
+
+    fn sh_on_path() -> bool {
+        Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn plain_ctx(dir: &Path) -> ToolCtx {
+        let ctx = ToolCtx {
+            project: dir.to_path_buf(),
+            run_dir: dir.join(".dla/r1"),
+            run_id: "r1".into(),
+            source_commit: "abc".into(),
+            data_flag: None,
+            worker: None,
+        };
+        fs::create_dir_all(&ctx.run_dir).unwrap();
+        dla_core::state::RunState::init(dir.to_str().unwrap(), Some("s"), 3600, None, now_utc())
+            .unwrap()
+            .save(&ctx.run_dir)
+            .unwrap();
+        ctx
+    }
+
+    fn sh_spec<'a>(
+        dir: &Path,
+        script: &str,
+        secs: u64,
+        runtime: Option<dla_core::runtime::Runtime>,
+    ) -> ExecSpec<'a> {
+        ExecSpec {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: dir.to_path_buf(),
+            env: Vec::new(),
+            log: dir.join("out.log"),
+            stderr_log: None,
+            timeout: Duration::from_secs(secs),
+            sample: false,
+            command: "sh",
+            vgdb: None,
+            finish: None,
+            runtime,
+        }
+    }
+
+    /// On Windows a POSIX shell cannot write through an append-only handle; this runs there
+    /// too. On Linux the defect cannot show: an append handle is writable by a shell.
+    #[test]
+    fn a_shells_stdout_and_stderr_both_reach_the_process_log() {
+        if !sh_on_path() {
+            eprintln!("skipped: no sh on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spec = sh_spec(
+            dir.path(),
+            "echo dla-out; echo dla-err >&2; echo dla-end",
+            20,
+            None,
+        );
+        let res = exec(&plain_ctx(dir.path()), &spec).unwrap();
+        assert!(res.spawn_error.is_none(), "{:?}", res.spawn_error);
+        let log = fs::read_to_string(&spec.log).unwrap();
+        let at = |n: &str| log.find(n).unwrap_or_else(|| panic!("{n} in {log:?}"));
+        assert!(at("dla-out") < at("dla-err"), "{log:?}");
+        assert!(at("dla-err") < at("dla-end"), "{log:?}");
+    }
+
+    /// The child keeps writing until it is killed, so a marker written before the kill would
+    /// be followed by more of its lines.
+    #[test]
+    fn the_stop_lines_are_written_after_the_process_is_gone() {
+        if !sh_on_path() {
+            eprintln!("skipped: no sh on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Rust has no stack on signal: the Unsupported marker is written on every platform.
+        let spec = sh_spec(
+            dir.path(),
+            "while :; do echo tick; sleep 0.05; done",
+            1,
+            Some(dla_core::runtime::Runtime::Rust),
+        );
+        let res = exec(&plain_ctx(dir.path()), &spec).unwrap();
+        assert!(res.timed_out, "the child was to be stopped");
+        let log = fs::read_to_string(&spec.log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        let n = lines.len();
+        assert!(n >= 3, "{log:?}");
+        assert!(
+            lines[0].starts_with("tick") || lines[0].contains("tick"),
+            "{log:?}"
+        );
+        assert!(lines[n - 2].contains("no stack was asked"), "{log:?}");
+        assert_eq!(lines[n - 1], "dla: stopped the process group", "{log:?}");
+        assert!(lines[..n - 2].iter().all(|l| *l == "tick"), "{log:?}");
     }
 
     #[test]

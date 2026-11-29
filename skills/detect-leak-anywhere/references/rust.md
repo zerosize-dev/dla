@@ -95,3 +95,16 @@ read; a `dhat-rs` JSON file goes to `alloc-stack-diff` too. Commands, rows and w
 - Allocation profiling groups by allocation site, not by owner.
 - Entry points the loop exercised are not measured, and memory a linked C library allocates
   outside the Rust allocator shows only in the operating-system columns.
+
+## Coverage of a driver is kept between runs
+
+The coverage process of a Rust driver (the instrumented build run for one step) is kept as `cov/<label>.rust.json` with a
+key file and reused by later `dla harness run` and `dla alloc-test` while the driver, its step, the key
+mode, the build and the source files are unchanged. The run record says "was reused" (and repeats the
+earlier longer-run note as "from an earlier run"). A profile that does not list every writer line of the targets is not used. A longer coverage run is taken again only when every
+writer line of a target still counts 0 and none was taken at that many units; "still counted 0 in the
+cached coverage" means the line did not run even at the longest units taken, so it reads as not run.
+"was not used: the X changed" names what changed. To take the coverage again, for example after a
+toolchain change or a change of generated code, run `dla harness run <H> --no-cover-cache`. An
+alloc-test asks for more rounds than a harness run, so a target whose writer line is still 0 gets one
+longer run for each number of units asked.

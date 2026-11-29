@@ -1065,11 +1065,45 @@ pub fn focus_notes(
     missed: &std::collections::BTreeMap<FindingId, dla_core::queue::Miss>,
     asked: &[Asked],
 ) -> Vec<String> {
-    let mut out = vec![
+    let unwired = |m: &dla_core::queue::Miss| m.verdict == dla_core::trend::Verdict::NotWired;
+    let mut out = Vec::new();
+    // Targets whose probe read nothing come first: the fix depends on the cause.
+    let cause_of = |m: &dla_core::queue::Miss| m.wiring_cause();
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Untracked)
+    {
+        out.push(
+            "Not wired: the probe of these targets read nothing in an earlier harness because no object of its type was tracked, so nothing was measured (not measured, not \"not reached\"). In dlaSetup call dlaTrack(<the object your setup built>) for each type named below, and feed that object with the unit: a tracked but empty object reads flat and proves nothing.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) != dla_core::harness::WiringCause::Untracked)
+    {
+        out.push(
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+        );
+    }
+    if missed.values().any(|m| !unwired(m)) {
+        out.push(
         "Focus harness: these targets were declared in an earlier harness and their code did not run there. This harness exists for them alone. Call the writer function of each (named below) with a new key per unit. A target that no driver can reach here (it needs a container, a peer, another platform) is not left silently: after the run, dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\".".to_owned(),
-    ];
+        );
+    }
     for a in asked {
         if let Some(m) = missed.get(&a.id) {
+            if unwired(m) {
+                out.push(format!(
+                    "  {} was declared in {} and {}: {}",
+                    a.id,
+                    m.harness,
+                    cause_of(m)
+                        .not_measured()
+                        .trim_start_matches("not measured: "),
+                    m.detail
+                ));
+                continue;
+            }
             out.push(format!(
                 "  {} was declared in {} and read {}: {}",
                 a.id,
@@ -1247,6 +1281,99 @@ pub fn write_block_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_whose_probe_was_never_wired_gets_the_wiring_note_not_the_focus_note() {
+        let mut missed = std::collections::BTreeMap::new();
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe pkg.Cache.items was never wired: {}Cache",
+                    dla_core::harness::GO_UNTRACKED_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let asked = [Asked {
+            id: "F1".parse().unwrap(),
+            owner: "pkg.Cache".into(),
+            kind: "field".into(),
+            site: "pkg/c.go:3".into(),
+        }];
+        let notes = focus_notes(&missed, &asked);
+        assert!(notes[0].starts_with("Not wired:"), "{notes:?}");
+        assert!(
+            notes[0].contains("dlaTrack(") && notes[0].contains("reads flat"),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("F1 was declared in H1 and the probe was never wired")),
+            "{notes:?}"
+        );
+        // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: "probe pkg.Cache.items could not read the field (type M has no length)"
+                    .into(),
+                writers: Vec::new(),
+            },
+        );
+        let sized = focus_notes(&missed, &asked);
+        assert!(
+            !sized.iter().any(|n| n.starts_with("Not wired:")),
+            "{sized:?}"
+        );
+        assert!(
+            sized[0].contains("do not add dlaTrack") && sized[0].contains("count column"),
+            "{sized:?}"
+        );
+        assert!(
+            sized
+                .iter()
+                .any(|n| n.contains("the probe cannot read a size of that field kind")),
+            "{sized:?}"
+        );
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe pkg.Cache.items was never wired: {}Cache",
+                    dla_core::harness::GO_UNTRACKED_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        // No writer-call advice for a target nothing was measured for.
+        assert!(
+            !notes.iter().any(|n| n.starts_with("Focus harness")),
+            "{notes:?}"
+        );
+        // A real miss next to it keeps the focus advice.
+        missed.insert(
+            "F2".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotExecuted,
+                detail: "its code did not run".into(),
+                writers: Vec::new(),
+            },
+        );
+        let notes = focus_notes(&missed, &asked);
+        assert!(
+            notes.iter().any(|n| n.starts_with("Focus harness")),
+            "{notes:?}"
+        );
+    }
 
     fn target() -> Target {
         Target {

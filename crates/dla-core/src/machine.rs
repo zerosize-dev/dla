@@ -674,7 +674,7 @@ fn only_whole_process(e: &EvidenceRecord) -> bool {
 ///   member of the family;
 /// * a growth record whose `targets` list a verdict `constant`, `changed` or `executed`
 ///   of a member of the family from a harness that declared it a target (its code ran or
-///   its holder was read); `not_executed`, `not_loaded` and `unknown` are not.
+///   its holder was read); `not_executed`, `not_loaded`, `not_wired` and `unknown` are not.
 ///
 /// A workload record never counts (the harness ran, which says nothing about this
 /// finding), and neither does evidence that is only cited on the line being judged.

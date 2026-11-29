@@ -3333,3 +3333,642 @@ func TestASawToothIsNotContinuedAtTheSlopeOfOneTooth(t *testing.T) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// The cache of the coverage processes of a Go driver
+
+/// The Go driver fixture with a finding whose writer line (`target/target.go:10`, in a function
+/// the driver never calls) counts 0, so a longer coverage process is planned. The driver is also
+/// kept under `driver/` (its digest is the cache key) and copied into the scratch copy by the
+/// build step, which `cp -p` keeps from touching the files again. `go` is a wrapper that counts
+/// the coverage processes (the calls with `-coverprofile`) in `counter` and, with `behave` text,
+/// changes what they do: see [`cover_wrapper`].
+fn cover_cache_fixture() -> (Fx, HarnessManifest, PathBuf, PathBuf) {
+    let (fx, mut m, _) = go_driver_cover_fixture(false);
+    let driver_dir = fx.hdir.join("driver");
+    fs::create_dir_all(&driver_dir).unwrap();
+    let src = driver_dir.join("zz_dla_driver_test.go");
+    fs::copy(fx.work.join("drv/zz_dla_driver_test.go"), &src).unwrap();
+    m.build = Some(spec(&[
+        "sh",
+        "-c",
+        &format!(
+            "cp -p '{}' '{}'",
+            src.display(),
+            fx.work.join("drv/zz_dla_driver_test.go").display()
+        ),
+    ]));
+    let counter = fx.hdir.join("go-calls.txt");
+    let wrapper = fx.hdir.join("go-wrapper.sh");
+    m.run.argv[0] = wrapper.to_string_lossy().into_owned();
+    m.targets = vec![FindingId::new(1)];
+    write_manifest(&fx, &m);
+    let mut l = Ledger::load(&fx.ctx.run_dir).unwrap();
+    l.add_evidence(dla_core::NewEvidence {
+        source: dla_core::evidence::Source::Repo {
+            commit: "abc".into(),
+            path: None,
+        },
+        tool: dla_core::evidence::Tool {
+            name: "test".into(),
+            version: "0".into(),
+        },
+        authority: dla_core::Authority::Static,
+        kind: dla_core::EvidenceKind::StaticHit,
+        result: serde_json::json!({"n": 1}),
+        raw: None,
+        coverage: Default::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    l.add_finding(dla_core::NewFinding::new(
+        dla_core::Origin::parse("census").unwrap(),
+        vec![dla_core::ids::EvidenceId::new(1)],
+    ))
+    .unwrap();
+    l.annotate(
+        &FindingId::new(1),
+        vec!["target/target.go:10".into()],
+        vec![],
+        None,
+    )
+    .unwrap();
+    (fx, m, wrapper, counter)
+}
+
+/// Writes the `go` stand-in. Every call with `-coverprofile` adds a line to `counter`. `extra` is
+/// shell text run for those calls before the real `go`; it may `exit`. The real `go` does the
+/// rest, unless `extra` ended the call.
+fn cover_wrapper(wrapper: &Path, counter: &Path, extra: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Command::new("sh")
+        .args(["-c", "command -v go"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+    let text = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*-coverprofile*)\n  echo \"$*\" >> '{}'\n  prof=\"\"; prev=\"\"\n  for a in \"$@\"; do [ \"$prev\" = \"-coverprofile\" ] && prof=\"$a\"; prev=\"$a\"; done\n  real='{real}'\n  {extra}\n  ;;\nesac\nexec '{real}' \"$@\"\n",
+        counter.display()
+    );
+    fs::write(wrapper, text).unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn processes(counter: &Path) -> usize {
+    fs::read_to_string(counter).map_or(0, |t| t.lines().count())
+}
+
+fn has_note(out: &RunOutput, text: &str) -> bool {
+    out.limitations.iter().any(|l| l.contains(text))
+}
+
+fn sidecar(fx: &Fx) -> serde_json::Value {
+    let text = fs::read_to_string(fx.hdir.join("cov/p1-fresh-cover.key.json")).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn a_cover_process_starts_without_the_rows_of_an_earlier_dump() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    let seen = fx.hdir.join("stale-seen.txt");
+    let dump = fx.hdir.join("out/p1-fresh-cover/dump.jsonl");
+    fs::create_dir_all(dump.parent().unwrap()).unwrap();
+    fs::write(&dump, "{\"stale\":1}\n").unwrap();
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        &format!(
+            "[ -e '{}' ] && echo present >> '{}'",
+            dump.display(),
+            seen.display()
+        ),
+    );
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert!(processes(&counter) >= 1, "{:?}", out.limitations);
+    assert!(!seen.exists(), "a cover process saw the earlier dump");
+}
+
+#[test]
+fn a_second_run_of_the_same_go_driver_reuses_the_coverage_and_a_changed_driver_does_not() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    cover_wrapper(&wrapper, &counter, "");
+    let profile = fx.hdir.join("cov/p1-fresh-cover.out");
+    let opts = RunOptions::default();
+    // Run 1: the first process, then the longer one (the writer line did not run in a step).
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was taken again at"),
+        "{:?}",
+        out.limitations
+    );
+    let key = sidecar(&fx);
+    assert!(key["longer_asked"].as_u64().unwrap() > 0, "{key}");
+    let bytes = fs::read(&profile).unwrap();
+    // Run 2: same driver, nothing is taken again; the record says so and keeps the earlier note.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was reused from an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        has_note(
+            &out,
+            "from an earlier run: the coverage of p1-fresh-cover was taken again"
+        ),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        has_note(&out, "still counted 0 in the cached coverage"),
+        "{:?}",
+        out.limitations
+    );
+    assert_eq!(fs::read(&profile).unwrap(), bytes);
+    // Run 3: an edited driver is a new key.
+    let src = fx.hdir.join("driver/zz_dla_driver_test.go");
+    let mut text = fs::read_to_string(&src).unwrap();
+    text.push_str("\n// edited\n");
+    fs::write(&src, text).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
+    assert!(
+        has_note(
+            &out,
+            "the cached coverage of p1-fresh-cover was not used: the driver changed"
+        ),
+        "{:?}",
+        out.limitations
+    );
+    // Run 4: more rounds ask for more units than the longer run took: only that one is taken
+    // again, the first process is not.
+    let more = RunOptions {
+        iterations: Some(5),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &more).unwrap();
+    assert_eq!(processes(&counter), 5, "{:?}", out.limitations);
+    // Run 5: the flag takes both again.
+    let fresh = RunOptions {
+        no_cover_cache: true,
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &fresh).unwrap();
+    assert_eq!(processes(&counter), 7, "{:?}", out.limitations);
+    assert!(!has_note(&out, "was reused"), "{:?}", out.limitations);
+}
+
+#[test]
+fn a_run_with_the_flag_leaves_no_sidecar_for_a_later_run_to_trust() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    cover_wrapper(&wrapper, &counter, "");
+    let opts = RunOptions::default();
+    // Run 1 writes the sidecar.
+    run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2);
+    assert!(fx.hdir.join("cov/p1-fresh-cover.key.json").exists());
+    // Run 2 has the flag and every process fails: the profile on disk is not a clean one.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "\"$real\" \"$@\" >/dev/null 2>&1; exit 1",
+    );
+    let flag = RunOptions {
+        no_cover_cache: true,
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &flag).unwrap();
+    assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
+    assert!(
+        !fx.hdir.join("cov/p1-fresh-cover.key.json").exists(),
+        "{:?}",
+        out.limitations
+    );
+    // Run 3 is a normal run: it must take the coverage again, not reuse that profile.
+    cover_wrapper(&wrapper, &counter, "");
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(processes(&counter) > 4, "{:?}", out.limitations);
+    assert!(!has_note(&out, "was reused"), "{:?}", out.limitations);
+}
+
+#[test]
+fn a_first_run_that_exited_nonzero_or_a_longer_run_that_failed_is_not_cached_as_done() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    let opts = RunOptions::default();
+    // Every coverage process exits 1 after the real go ran: nothing is kept.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "\"$real\" \"$@\" >/dev/null 2>&1; exit 1",
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        !fx.hdir.join("cov/p1-fresh-cover.key.json").exists(),
+        "{:?}",
+        out.limitations
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 4, "{:?}", out.limitations);
+    // The first process is clean and the longer one fails: the first profile is kept, and the
+    // failed attempt is remembered, so it is not tried again.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "case \"$prof\" in *-long.out.tmp) exit 1;; esac",
+    );
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
+    assert_eq!(sidecar(&fx)["longer_asked"], 0, "{:?}", out.limitations);
+    assert_eq!(sidecar(&fx)["failed"].as_array().unwrap().len(), 1);
+    // The long call would fail again: it is not made.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "that run failed in an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    // Not even when it would work now.
+    cover_wrapper(&wrapper, &counter, "");
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 6, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "was reused from an earlier run of this driver"),
+        "{:?}",
+        out.limitations
+    );
+    assert_eq!(sidecar(&fx)["longer_asked"], 0);
+    // The flag takes both again.
+    let flag = RunOptions {
+        no_cover_cache: true,
+        ..RunOptions::default()
+    };
+    run_points(&fx.ctx, &m, &flag).unwrap();
+    assert_eq!(processes(&counter), 8);
+}
+
+#[test]
+fn a_driver_stopped_at_the_finish_line_is_not_credited_with_an_earlier_drivers_coverage() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, mut m, wrapper, counter) = cover_cache_fixture();
+    cover_wrapper(&wrapper, &counter, "");
+    let profile = fx.hdir.join("cov/p1-fresh-cover.out");
+    let opts = RunOptions::default();
+    m.run.env.push((s("DLA_EXIT_GRACE_SECS"), s("1")));
+    write_manifest(&fx, &m);
+    run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(profile.is_file());
+    assert!(fx.hdir.join("cov/p1-fresh-cover.key.json").exists());
+    // The same driver stopped at the finish line: its cached profile is a clean one, kept.
+    let hang = "#!/bin/sh\nfor i in 1 2 3 4; do printf '{\"dla_harness\":1,\"runtime\":\"go\",\"phase\":\"checkpoint\",\"pid\":%s,\"x\":%s,\"t_ms\":%s}\\n' $$ $((i*10)) $((i*5)) >> \"$DLA_HARNESS_OUT\"; done\nsleep 300\n";
+    fs::write(&wrapper, hang).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(
+        has_note(&out, "the coverage process was not run"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(profile.is_file(), "{:?}", out.limitations);
+    // An edited driver is another driver: the earlier profile is not its coverage.
+    let src = fx.hdir.join("driver/zz_dla_driver_test.go");
+    let mut text = fs::read_to_string(&src).unwrap();
+    text.push_str("\n// edited\n");
+    fs::write(&src, text).unwrap();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert!(
+        has_note(&out, "the coverage process was not run"),
+        "{:?}",
+        out.limitations
+    );
+    assert!(!profile.exists(), "{:?}", out.limitations);
+    assert!(!fx.hdir.join("cov/p1-fresh-cover.key.json").exists());
+}
+
+#[test]
+fn a_longer_run_the_driver_cut_short_is_taken_again_for_the_units_it_did_not_do() {
+    if !have(&["go", "sh"]) {
+        return;
+    }
+    let (fx, m, wrapper, counter) = cover_cache_fixture();
+    // The longer process does 12 units of the 30 asked (a driver lowers its step to fit the time
+    // limit) and exits 0 with a profile in which the writer line still counts 0.
+    cover_wrapper(
+        &wrapper,
+        &counter,
+        "case \"$prof\" in *-long.out.tmp)\n    printf 'mode: set\\nexample.com/a/target/target.go:10.2,10.10 1 0\\n' > \"$prof\"\n    printf '{\"dla_harness\":1,\"runtime\":\"go\",\"phase\":\"checkpoint\",\"x\":12}\\n' > \"$DLA_HARNESS_OUT\"\n    exit 0;;\nesac",
+    );
+    let opts = RunOptions::default();
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 2, "{:?}", out.limitations);
+    assert!(
+        has_note(&out, "the driver did 12 units"),
+        "{:?}",
+        out.limitations
+    );
+    assert_eq!(sidecar(&fx)["longer_asked"], 12);
+    // The same request asks for more than was done: the longer process runs again.
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    assert_eq!(processes(&counter), 3, "{:?}", out.limitations);
+    assert!(!has_note(&out, "not taken again"), "{:?}", out.limitations);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The finish line of a driver, and the stack asked before a stop
+
+/// Four planned checkpoint rows (one warm-up and three rounds) written by a shell script, then
+/// `tail` (what the process does next).
+fn hang_script(rows: u32, tail: &str) -> String {
+    format!(
+        "echo LINE-1\nfor i in $(seq 1 {rows}); do printf '{{\"dla_harness\":1,\"runtime\":\"RT\",\"phase\":\"checkpoint\",\"pid\":%s,\"x\":%s,\"t_ms\":%s}}\\n' $$ $((i*10)) $((i*5)) >> \"$DLA_HARNESS_OUT\"; done\necho LINE-2\n{tail}"
+    )
+}
+
+/// A driver-mode harness whose driver is `script` under `sh`; the exit grace is 1 s.
+fn hang_fixture(runtime: Runtime, script: &str, timeout: u64) -> (Fx, HarnessManifest) {
+    let fx = fixture("", &[], &[1]);
+    let body = script.replace("RT", runtime.as_str());
+    let mut m = manifest(
+        runtime,
+        &["sh", "-c", &body],
+        vec![(s("DLA_EXIT_GRACE_SECS"), s("1"))],
+        10,
+    );
+    m.mode = HarnessMode::Driver;
+    m.warmup = 1;
+    m.iterations = 3;
+    m.timeout_secs = timeout;
+    write_manifest(&fx, &m);
+    (fx, m)
+}
+
+fn said(out: &RunOutput) -> String {
+    out.limitations.join("\n")
+}
+
+fn log_text(fx: &Fx, out: &RunOutput) -> String {
+    let rel = out.logs.first().expect("a log");
+    fs::read_to_string(fx.ctx.run_dir.join(rel)).unwrap_or_default()
+}
+
+#[test]
+fn a_driver_that_wrote_all_rounds_but_never_exits_is_stopped_after_the_grace_and_the_series_is_complete()
+ {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Native, &hang_script(4, "sleep 300"), 40);
+    let t = std::time::Instant::now();
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert!(
+        t.elapsed().as_secs() < 20,
+        "stopped by the grace, not the timeout: {:?}",
+        t.elapsed()
+    );
+    let said = said(&out);
+    assert!(
+        said.contains("all 4 rounds were written; the process did not exit after 1 s"),
+        "{said}"
+    );
+    assert!(said.contains("the series is complete"), "{said}");
+    assert!(!said.contains("did not finish"), "{said}");
+    assert_eq!(out.hung_at_exit, ["p1-native"]);
+    assert_eq!(out.exits, [(s("p1-native"), None)]);
+    assert_eq!(load(&fx, &out, 0).points.len(), 4);
+}
+
+#[test]
+fn the_run_record_names_the_drivers_that_hung_at_exit() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Native, &hang_script(4, "sleep 300"), 40);
+    let _ = m;
+    let o = run(&fx.ctx, "H1", &RunOptions::default()).unwrap();
+    assert_eq!(
+        o.summary["hung_at_exit"],
+        serde_json::json!(["p1-native"]),
+        "{}",
+        o.summary
+    );
+    let raw = fs::read_to_string(fx.hdir.join("run-S1.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["hung_at_exit"], serde_json::json!(["p1-native"]), "{v}");
+    // A driver stopped at the finish line is not a failed process: the runtime still counts
+    // as run.
+    let ev = fx.ctx.ledger().unwrap().evidence().last().unwrap().clone();
+    assert_eq!(ev.result["failed_processes"], 0, "{}", ev.result);
+}
+
+#[test]
+fn a_stale_node_report_is_removed_before_the_run() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Node, &hang_script(4, ""), 40);
+    let stale = fx.hdir.join("logs/p1-native.node-report.json");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, "STALE-REPORT").unwrap();
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let _ = out;
+    assert!(!stale.exists(), "the old report was left in place");
+}
+
+#[test]
+fn a_driver_cut_before_its_last_checkpoint_keeps_the_did_not_finish_wording() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Native, &hang_script(2, "sleep 300"), 3);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let said = said(&out);
+    assert!(said.contains("did not finish in 3 s"), "{said}");
+    assert!(!said.contains("rounds were written"), "{said}");
+    assert!(said.contains("wrote 2 of 4 rounds"), "{said}");
+    assert!(out.hung_at_exit.is_empty());
+}
+
+#[test]
+fn the_grace_does_not_cut_a_capture_that_is_still_being_written() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let tail = "d=$(dirname \"$DLA_HARNESS_OUT\")/capture; mkdir -p \"$d\"\nfor i in 1 2 3 4 5 6 7 8 9 10; do echo more >> \"$d/heap.bin\"; sleep 0.3; done";
+    let (fx, m) = hang_fixture(Runtime::Native, &hang_script(4, tail), 40);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert_eq!(
+        out.exits,
+        [(s("p1-native"), Some(0))],
+        "{:?}",
+        out.limitations
+    );
+    assert!(!said(&out).contains("did not exit"), "{}", said(&out));
+    assert!(out.hung_at_exit.is_empty());
+}
+
+#[test]
+fn a_hung_driver_is_asked_for_a_stack_before_the_kill() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // The shell runs its trap when the group's SIGQUIT has ended the foreground sleep.
+    let tail = "trap 'echo STACK-MARK' QUIT\nwhile :; do sleep 1; done";
+    let (fx, m) = hang_fixture(Runtime::Go, &hang_script(4, tail), 40);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let said = said(&out);
+    assert!(said.contains("its stack is in"), "{said}");
+    assert!(
+        said.contains("the coverage process was not run"),
+        "a hung driver costs no second grace: {said}"
+    );
+    let log = log_text(&fx, &out);
+    // The workload's own lines and the runner's marker lines stay in order.
+    let at = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {log}"))
+    };
+    assert!(at("LINE-1") < at("LINE-2"), "{log}");
+    assert!(
+        at("LINE-2") < at("asking for a stack with SIGQUIT"),
+        "{log}"
+    );
+    assert!(
+        at("asking for a stack with SIGQUIT") < at("STACK-MARK"),
+        "{log}"
+    );
+    assert!(
+        at("STACK-MARK") < at("dla: stopped the process group"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_native_runtime_is_not_signalled_and_the_limitation_says_why() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let tail = "trap 'echo STACK-MARK' QUIT\nwhile :; do sleep 1; done";
+    let (fx, m) = hang_fixture(Runtime::Native, &hang_script(4, tail), 40);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert!(
+        said(&out).contains("no stack was asked: this runtime has no stack on signal"),
+        "{}",
+        said(&out)
+    );
+    assert!(!log_text(&fx, &out).contains("STACK-MARK"));
+}
+
+#[test]
+fn a_process_that_exits_by_itself_after_the_signal_does_not_report_an_exit_code() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let tail = "trap 'exit 2' QUIT\nwhile :; do sleep 1; done";
+    let (fx, m) = hang_fixture(Runtime::Go, &hang_script(4, tail), 40);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert_eq!(out.exits, [(s("p1-native"), None)], "{:?}", out.limitations);
+    assert!(!said(&out).contains("exited with code 2"), "{}", said(&out));
+}
+
+#[test]
+fn a_point_that_times_out_says_whether_a_stack_was_asked() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let fx = fixture("", &[], &[1]);
+    let mut m = manifest(Runtime::Native, &["sh", "-c", "sleep 30"], vec![], 50);
+    m.iterations = 2;
+    m.timeout_secs = 2;
+    write_manifest(&fx, &m);
+    let said = match run_points(&fx.ctx, &m, &RunOptions::default()) {
+        Ok(out) => out.limitations.join("\n"),
+        Err(e) => format!("{} {} {}", e.message, e.missing, e.fix),
+    };
+    assert!(
+        said.contains("no stack was asked: this runtime has no stack on signal"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_python_agent_dumps_its_threads_on_sigquit_and_keeps_running() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let fx = fixture("", &["python"], &[1]);
+    let err = fx.hdir.join("stderr.txt");
+    let mut child = Command::new("python3")
+        .args(["-c", "import time\nwhile True: time.sleep(0.2)"])
+        .env("PYTHONPATH", &fx.agent)
+        .env("DLA_HARNESS_OUT", fx.hdir.join("dump.jsonl"))
+        .env("DLA_PROJECT", &fx.work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let _ = Command::new("kill")
+        .args(["-s", "QUIT", &child.id().to_string()])
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = fs::read_to_string(&err).unwrap_or_default();
+    assert!(alive, "the process went on after the dump: {text}");
+    assert!(
+        text.contains("Current thread") || text.contains("Thread 0x"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_node_agent_writes_a_report_on_sigusr2_when_asked_for_a_file() {
+    if !have(&["node"]) {
+        return;
+    }
+    let fx = fixture("", &["node"], &[1]);
+    let report = fx.hdir.join("report.json");
+    let preload = fx.agent.join("dla-preload.cjs");
+    let mut child = Command::new("node")
+        .args(["-e", "setInterval(() => {}, 100)"])
+        .env("NODE_OPTIONS", format!("--require {}", preload.display()))
+        .env("DLA_HARNESS_OUT", fx.hdir.join("dump.jsonl"))
+        .env("DLA_PROJECT", &fx.work)
+        .env("DLA_STACK_FILE", &report)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let _ = Command::new("kill")
+        .args(["-s", "USR2", &child.id().to_string()])
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = fs::read_to_string(&report).unwrap_or_default();
+    assert!(
+        text.contains("javascriptStack") || text.contains("libuv"),
+        "{text}"
+    );
+}

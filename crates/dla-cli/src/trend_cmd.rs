@@ -821,8 +821,50 @@ fn missed_targets_entry(
         .filter(|v| v.declared && dla_core::queue::is_miss(v.verdict))
         .map(|v| v.finding.to_string())
         .collect();
+    // A probe that read nothing measured nothing: that comes first, with the fix of its cause
+    // (only the untracked cause is a dlaTrack fix).
+    let mut unwired_note = String::new();
+    for cause in [
+        dla_core::harness::WiringCause::Untracked,
+        dla_core::harness::WiringCause::NoSize,
+        dla_core::harness::WiringCause::Unrecorded,
+    ] {
+        let unwired: Vec<String> = verdicts
+            .iter()
+            .filter(|v| {
+                v.declared
+                    && v.verdict == dla_core::trend::Verdict::NotWired
+                    && dla_core::harness::WiringCause::of_detail(&v.detail) == cause
+            })
+            .map(|v| v.finding.to_string())
+            .collect();
+        if unwired.is_empty() {
+            continue;
+        }
+        unwired_note.push_str(&format!(
+            "{} for {}{}: {}{}. ",
+            cause.not_measured(),
+            unwired
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if unwired.len() > 8 {
+                format!(" and {} more", unwired.len() - 8)
+            } else {
+                String::new()
+            },
+            cause.advice(),
+            if cause == dla_core::harness::WiringCause::Untracked {
+                format!(", run {h} again")
+            } else {
+                String::new()
+            }
+        ));
+    }
     if missed.is_empty() {
-        return None;
+        return (!unwired_note.is_empty()).then(|| unwired_note.trim_end().to_owned());
     }
     let shown: Vec<&str> = missed.iter().take(8).map(String::as_str).collect();
     let more = if missed.len() > 8 {
@@ -852,7 +894,7 @@ fn missed_targets_entry(
         format!("{}. ", held.join(". "))
     };
     Some(format!(
-        "{held}{h} missed {} target(s): {}{more}; give them a harness of their own (3 at most): dla harness gen --lang {} --driver --next",
+        "{unwired_note}{held}{h} missed {} target(s): {}{more}; give them a harness of their own (3 at most): dla harness gen --lang {} --driver --next",
         missed.len(),
         shown.join(", "),
         m.runtime.as_str()

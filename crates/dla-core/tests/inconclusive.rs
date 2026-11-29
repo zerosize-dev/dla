@@ -528,6 +528,7 @@ fn a_declared_target_verdict_that_read_the_finding_makes_it_measured() {
         ("executed", true),
         ("not_executed", false),
         ("not_loaded", false),
+        ("not_wired", false),
         ("unknown", false),
     ] {
         let (mut l, f) = base();

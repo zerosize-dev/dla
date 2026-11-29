@@ -2,7 +2,7 @@
 //!
 //! The targets are the findings the series' harness declared (`--probe`, `--next`) and every
 //! finding an automatic probe of the harness stands for. Per finding, the first that applies:
-//! `grew`, `changed`, `constant`, `not_loaded`, then (no probe) `executed` or `not_executed`
+//! `grew`, `changed`, `constant`, `not_loaded` (or `not_wired`: a Go field probe nothing was tracked for), then (no probe) `executed` or `not_executed`
 //! from the run's coverage, else `unknown`.
 
 use std::{collections::BTreeMap, fs, path::Path};
@@ -543,30 +543,34 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 type_name,
                 field,
             } => {
-                // A Go field probe is read from tracked objects: the series says why it
-                // could not be (nothing tracked, or a field with no length).
+                // Only Go has a probe that is read from objects the driver must register; the
+                // other runtimes read what the process holds, so "no column" there means the
+                // code never loaded. Here it means the probe was never wired.
                 let path = format!("{package_dir}.{type_name}.{field}");
+                // The untracked cause only when its mark was seen; with no limitation the
+                // reason is unknown and no dlaTrack advice is given.
                 let why = inp
                     .series
                     .limitations
                     .iter()
-                    .find_map(|l| l.strip_prefix(&format!("probe {path}: ")))
-                    .map_or_else(
-                        || {
-                            format!(
-                                "no tracked object of type {type_name}: call dlaTrack(<your {type_name}>) in setup"
-                            )
-                        },
-                        str::to_owned,
-                    );
-                return make(
-                    Verdict::NotLoaded,
-                    None,
-                    format!(
-                        "probe {} ({path}) has no column: its size was never read ({why}), so this target is not measured, only possibly executed",
+                    .find_map(|l| l.strip_prefix(&format!("probe {path}: ")));
+                let detail = match why {
+                    Some(w) if w.starts_with(dla_core::harness::GO_UNTRACKED_MARK) => format!(
+                        "probe {} ({path}) was never wired: {w}; its size was not read, so this target is not measured (the code may have run)",
                         p.id
                     ),
-                );
+                    Some(w) => format!(
+                        "probe {} ({path}) {} ({w}); its size was not read, so this target is not measured (the code may have run)",
+                        p.id,
+                        dla_core::harness::WIRING_NO_SIZE_MARK
+                    ),
+                    None => format!(
+                        "probe {} ({path}) {}; its size was not read, so this target is not measured (the code may have run)",
+                        p.id,
+                        dla_core::harness::WIRING_UNRECORDED_MARK
+                    ),
+                };
+                return make(Verdict::NotWired, None, detail);
             }
         };
         return make(
@@ -1815,6 +1819,76 @@ mod tests {
             "{}",
             v[0].detail
         );
+    }
+
+    #[test]
+    fn a_go_field_probe_that_read_nothing_is_not_wired_and_python_stays_not_loaded() {
+        let (s, _) = jvm_scene(json!([]));
+        let m = manifest(
+            json!([{"id": "P1", "finding": "F1", "site": "cache.go:3",
+                    "target": {"kind": "go-field", "package_dir": "pkg", "type_name": "Cache", "field": "items"}}]),
+            &["F1"],
+        );
+        let cols = || vec![Col::gauge("os.rss", &[5.0; 9])];
+        use dla_core::harness::WiringCause;
+        // Nothing tracked: the limitation says so.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(),
+            |_| {},
+            None,
+            &[
+                "probe pkg.Cache.items: no tracked object of type Cache: call dlaTrack(<your Cache>) in setup",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(v[0].verdict.as_str(), "not_wired");
+        assert!(v[0].detail.contains("was never wired"), "{}", v[0].detail);
+        assert!(v[0].detail.contains("not measured"), "{}", v[0].detail);
+        assert!(
+            v[0].detail.contains("dlaTrack(<your Cache>)"),
+            "{}",
+            v[0].detail
+        );
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::Untracked);
+        // A tracked field with no length: its own cause, and no dlaTrack advice.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(),
+            |_| {},
+            None,
+            &["probe pkg.Cache.items: type sync.Map has no length"],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("could not read the field"),
+            "{}",
+            v[0].detail
+        );
+        assert!(!v[0].detail.contains("dlaTrack"), "{}", v[0].detail);
+        assert!(!v[0].detail.contains("never wired"), "{}", v[0].detail);
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::NoSize);
+        // No limitation at all: the reason is unknown, not "never wired", and no dlaTrack advice.
+        let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &[]);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("no reason was recorded"),
+            "{}",
+            v[0].detail
+        );
+        assert!(!v[0].detail.contains("dlaTrack"), "{}", v[0].detail);
+        assert!(!v[0].detail.contains("never wired"), "{}", v[0].detail);
+        assert_eq!(
+            WiringCause::of_detail(&v[0].detail),
+            WiringCause::Unrecorded
+        );
+        // A Python probe with no column still means the module never loaded.
+        let s = scene();
+        let m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        let v = verdicts(&s, &m, vec![Col::gauge("os.rss", &[5.0; 9])], |_| {});
+        assert_eq!(v[0].verdict, Verdict::NotLoaded, "{v:?}");
     }
 
     #[test]

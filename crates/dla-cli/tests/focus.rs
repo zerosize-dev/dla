@@ -348,3 +348,134 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
         "{md}"
     );
 }
+
+/// A target whose probe read nothing (`not_wired`) is not a miss: the refusal, the list entry
+/// and the next batch say "not measured: the probe was never wired" and name the fix, and the
+/// target is never counted as "not reached".
+#[test]
+fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
+    let r = Run::new();
+    let ids: Vec<String> = (1..=6)
+        .map(|i| r.id_at(&format!("shop/m{i}.py:1")))
+        .collect();
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    r.fill("H1", 2, "first");
+    let ran = r.ok(&["harness", "run", "H1", "--mode", "both"]);
+    let s1 = ran["summary"]["series"][0].as_str().unwrap().to_owned();
+    let trend = r.ok(&["trend", &s1]);
+    let v = verdicts(&r, &trend);
+    let wired_off = v
+        .iter()
+        .find(|(_, x)| x == "constant" || x == "not_loaded")
+        .map(|(f, _)| f.clone())
+        .unwrap();
+    // The stored report says what a Go field probe with no tracked object says.
+    let path = r
+        .run_dir
+        .join(format!("trend/{}.json", trend["trend"].as_str().unwrap()));
+    let mut stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    for t in stored["targets"].as_array_mut().unwrap() {
+        if t["finding"] == wired_off.as_str() {
+            t["verdict"] = "not_wired".into();
+            t["detail"] = "probe P1 (shop.m.C.f) was never wired: no tracked object of type C: call dlaTrack(<your C>) in setup".into();
+        }
+    }
+    fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
+
+    let row = r
+        .list()
+        .into_iter()
+        .find(|l| l["id"] == wired_off.as_str())
+        .unwrap();
+    assert_eq!(row["queue"], "pending", "{row}");
+    assert!(row.get("missed_in").is_none(), "{row}");
+    let wiring = row["wiring"].as_str().unwrap();
+    assert!(
+        wiring.contains("not measured") && wiring.contains("dlaTrack"),
+        "{row}"
+    );
+    // The same reading from a tracked field with no size is not a dlaTrack fix.
+    let set_detail = |d: &str| {
+        let mut stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for t in stored["targets"].as_array_mut().unwrap() {
+            if t["finding"] == wired_off.as_str() {
+                t["detail"] = d.into();
+            }
+        }
+        fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
+    };
+    let untracked = "probe P1 (shop.m.C.f) was never wired: no tracked object of type C: call dlaTrack(<your C>) in setup";
+    set_detail("probe P1 (shop.m.C.f) could not read the field (type M has no length)");
+    let row = r
+        .list()
+        .into_iter()
+        .find(|l| l["id"] == wired_off.as_str())
+        .unwrap();
+    let wiring = row["wiring"].as_str().unwrap();
+    assert!(
+        wiring.contains("cannot read a size") && !wiring.contains("dlaTrack"),
+        "{row}"
+    );
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        !o.text.contains("dlaTrack") && !o.text.contains("never wired"),
+        "{}",
+        o.text
+    );
+    assert!(
+        o.text.contains("count column") && !o.text.contains("--mode both"),
+        "{}",
+        o.text
+    );
+    set_detail(untracked);
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_ne!(o.code, 0, "{}", o.text);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    let msg = o.json["error"]["message"].as_str().unwrap();
+    let fix = o.json["error"]["fix"].as_str().unwrap();
+    assert!(
+        msg.contains("not measured: the probe was never wired")
+            && !msg.contains("did not reach it"),
+        "{msg}"
+    );
+    assert!(
+        fix.contains("dlaTrack") || o.text.contains("dlaTrack"),
+        "{}",
+        o.text
+    );
+    assert!(
+        !o.text
+            .contains("fill the hooks so each unit calls the writer"),
+        "{}",
+        o.text
+    );
+    // The close-rest list says the same for the pending target.
+    let out = r.ok(&["ledger", "close-rest"]);
+    let left = out["left"].to_string();
+    assert!(
+        left.contains("not measured: the probe was never wired") && left.contains("dlaTrack"),
+        "{left}"
+    );
+    let _ = ids;
+}

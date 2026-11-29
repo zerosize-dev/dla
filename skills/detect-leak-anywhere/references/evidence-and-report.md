@@ -419,3 +419,9 @@ resolved), disclose it and run `dla run reseal --reason "<what changed and why>"
 Integrity. A run created before ledger schema 6 has no `integrity/` directory and is reported as unsealed,
 not as tampered. If `report.md` is edited after it was rendered, the next `dla report` replaces it and
 says so.
+
+## Reading `not_wired`
+
+A target read `not_wired` was not measured: the probe was never wired to an object (fix the
+`dlaTrack` call and run again). Report it as "not measured: probe never wired", never as "not
+reached" or as clean.

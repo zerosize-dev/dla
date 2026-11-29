@@ -208,6 +208,15 @@ pub struct RunArgs {
     /// of measuring a series.
     #[arg(long, value_name = "TOOL", value_parser = str::parse::<NativeTool>, conflicts_with = "capture")]
     tool: Option<NativeTool>,
+    /// Go and Rust drivers: take the coverage processes again instead of reusing the cached
+    /// profile of the same driver, step and key mode. The cache sees an edit of the driver, of
+    /// the toolchain version line, and of the Go, Rust, C, C++ and assembly sources and the
+    /// module, lock and toolchain files of the scratch copy (`vendor/` too, 32 levels deep,
+    /// a `target` directory only where it holds Cargo output). It does not see other files
+    /// (embedded data, generated sources), a different build flag in the environment, or
+    /// a toolchain edit that keeps its version line: use this flag after one.
+    #[arg(long)]
+    no_cover_cache: bool,
 }
 
 /// Thins the harnesses of the run (see [`scratch::thin_run`]) unless `DLA_KEEP_WORK` is set.
@@ -381,6 +390,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: HarnessCmd) -> 
                 capture: r.capture.unwrap_or_default(),
                 capture_dumps: r.dumps,
                 tool: r.tool,
+                no_cover_cache: r.no_cover_cache,
                 ..RunOptions::default()
             };
             let signal = if r.tool.is_some() {

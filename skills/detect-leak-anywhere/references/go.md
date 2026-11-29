@@ -44,9 +44,15 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   the field by reflection (map, slice, array, chan, string; a pointer or interface field is followed
   one level; no `unsafe`). The engine holds what you track, so track long-lived objects only. Verdicts
   of `dla trend`: `grew` or `constant` (the size column through the growth gate) when read;
-  `not_loaded` when it never was, with the reason: "no tracked object of type T: call
+  `not_wired` when it never was, with the reason: "no tracked object of type T: call
   dlaTrack(<your T>) in setup" (nothing tracked, so the target is not measured, not `executed`), or
   "type sync.Map has no length ... size unknown" (a `sync.Map` or a struct has no size to read).
+  `not_wired` is not a miss and not "not reached": it means NOT MEASURED, the probe was never wired.
+  `dla harness run` puts `PROBE NOT WIRED` first in its attention lines when a listed probe has no
+  tracked object: add `dlaTrack(<your T>)` in `dlaSetup` of the SAME driver, run the same harness
+  again, then `dla trend`. Feed the tracked object in the unit: a tracked but empty object reads
+  flat and proves nothing. Two runs of different drivers that both read it `not_wired` settle it as
+  unresolved "not measured: the probe was never wired" (one retry), never as not reached.
   `dla alloc-test --finding F` decides by the size probe of F when it has one: a size that keeps
   rising through the extra rounds is a leak, a flat one non-leak; the output names the column
   (`decided_by`), and a probe that was never read keeps the result from favouring non-leak (a
@@ -165,3 +171,16 @@ There is no jcmd-style attach for Go. Prefer the harness.
   not necessarily a leak.
 - Memory held by cgo or by the runtime outside the Go heap is not in a heap profile.
 - No linter covers the commonest goroutine leaks; only running the code finds them.
+
+## Coverage of a driver is kept between runs
+
+The coverage process of a Go driver (`go test -coverprofile`) is kept under `harness/<H>/cov` with a
+key file and reused by later `dla harness run` and `dla alloc-test` while the driver, its step, the key
+mode, the build and the source files are unchanged. The run record says "was reused" (and repeats the
+earlier longer-run note as "from an earlier run"). A longer coverage run is taken again only when every
+writer line of a target still counts 0 and none was taken at that many units; "still counted 0 in the
+cached coverage" means the line did not run even at the longest units taken, so it reads as not run.
+"was not used: the X changed" names what changed. To take the coverage again, for example after a
+toolchain change or a change of generated code, run `dla harness run <H> --no-cover-cache`. An
+alloc-test asks for more rounds than a harness run, so a target whose writer line is still 0 gets one
+longer run for each number of units asked.

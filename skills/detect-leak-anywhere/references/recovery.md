@@ -248,3 +248,25 @@ Moves that feel like progress and are not. Where a gate also refuses the move, i
 | A finding explains why memory is high, but nothing grows. | Record it as the `N-*` sibling, or an UNCLASSIFIED note; never confirm it as a leak. |
 | No closing reason fits. | Take the nearest real one (what was not reached, or what blocked it) with a remedy; never `time_budget` while more than the floor is left. |
 | Print the class path with Gradle, Maven or `java -cp` to run a JVM harness. | `dla harness run` resolves it; on a build failure follow references/jvm.md. |
+
+## A target that read `not_wired`
+
+`not_wired` is not a miss: its probe never read the holder (nothing was tracked, or the field has
+no size). A close is refused with the fix "not measured: call dlaTrack(<your T>) in setup of the
+driver, run the harness again". It is not a reason to close by itself.
+
+## A driver that does not exit
+
+The limitation "all N rounds were written; the process did not exit after S s" means the series is
+complete and usable: the driver wrote every planned checkpoint and something kept the process
+alive. The run record lists the label as `hung_at_exit`.
+
+- Read the end of the log. Before the stop the runner asked the runtime for a stack: goroutines for
+  Go, a thread dump for the JVM, tracebacks for Python, a report file for Node. Rust, native
+  programs and Windows are not asked, and the limitation says so.
+- The usual cause is the hooks' own cleanup: a server, a pool, a timer or a wait group left running.
+  Fix the teardown in the hook. Do not write the next harness for the same package with the same
+  hook shape.
+- If the stack shows a thread, timer or goroutine of the workload and not the hooks' cleanup, it may
+  itself be a leak: say so in the finding.
+- Set `DLA_EXIT_GRACE_SECS` only to wait longer for a slow exit; it never moves the timeout.

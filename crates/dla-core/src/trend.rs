@@ -171,6 +171,10 @@ pub enum Verdict {
     Constant,
     /// The harness has a probe for the finding and the series has no column for it.
     NotLoaded,
+    /// The harness has a probe for the finding and the probe read nothing because it was never
+    /// wired to an object to read (a Go field probe with no tracked object, or a tracked field
+    /// with no readable size). The code may or may not have run: not measured. It is not a miss.
+    NotWired,
     /// No probe: the function enclosing the site or a writer ran.
     Executed,
     /// No probe: none of those functions ran.
@@ -191,6 +195,7 @@ impl Verdict {
             Self::GrewUntied => "grew_untied",
             Self::Constant => "constant",
             Self::NotLoaded => "not_loaded",
+            Self::NotWired => "not_wired",
             Self::Executed => "executed",
             Self::NotExecuted => "not_executed",
             Self::WriterNotExecuted => "writer_not_executed",
@@ -542,6 +547,19 @@ impl GrowthSummary {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_not_wired_verdict_is_its_own_name_in_json_and_the_schema() {
+        assert_eq!(
+            serde_json::to_string(&Verdict::NotWired).unwrap(),
+            "\"not_wired\""
+        );
+        assert_eq!(Verdict::NotWired.as_str(), "not_wired");
+        let back: Verdict = serde_json::from_str("\"not_wired\"").unwrap();
+        assert_eq!(back, Verdict::NotWired);
+        let schema = serde_json::to_string(&schemars::schema_for!(TrendReport)).unwrap();
+        assert!(schema.contains("not_wired"), "{schema}");
+    }
 
     #[test]
     fn a_probe_column_ties_to_the_owner_of_a_finding() {

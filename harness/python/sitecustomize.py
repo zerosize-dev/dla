@@ -1274,6 +1274,19 @@ def _split_freeze(current):
     return shares
 
 
+def _install_stack_on_signal():
+    """Print every thread's stack to stderr (the run's log) when the runner sends SIGQUIT before
+    it stops a process that did not exit. The process goes on afterwards; the runner's kill follows."""
+    try:
+        import faulthandler
+        import signal
+
+        if hasattr(faulthandler, "register") and hasattr(signal, "SIGQUIT"):
+            faulthandler.register(signal.SIGQUIT, file=sys.stderr, all_threads=True, chain=False)
+    except BaseException:
+        pass
+
+
 def _install_gc_freeze():
     """Wraps gc.freeze and gc.unfreeze to attribute the frozen objects to the calling project
     frame. The bookkeeping never raises; the real call's own result and errors are the target's."""
@@ -2725,6 +2738,7 @@ def _init():
     _start_coverage()
     _start_lines()
     _install_gc_freeze()
+    _install_stack_on_signal()
     atexit.register(_exit_dump)
     tick = _env("DLA_TICK_MS")
     if tick and tick.isdigit() and int(tick) > 0:
