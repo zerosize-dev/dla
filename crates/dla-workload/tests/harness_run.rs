@@ -2180,6 +2180,34 @@ fn a_mix_of_failed_and_successful_points_keeps_the_successful_ones() {
     );
 }
 
+/// The points of a Python series start with address-space randomization off, so the resident
+/// file-backed pages of one point do not differ from another's by library placement alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_python_point_starts_with_address_randomization_off() {
+    if !have(&["sh", "cat"]) {
+        return;
+    }
+    let fx = fixture("", &[], &[1]);
+    let mut m = manifest(
+        Runtime::Python,
+        &["sh", "-c", "cat /proc/self/personality; echo {n}"],
+        vec![],
+        10,
+    );
+    m.iterations = 1;
+    write_manifest(&fx, &m);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert!(
+        out.exits.iter().all(|(_, c)| *c == Some(0)),
+        "{:?}",
+        out.exits
+    );
+    let log = fs::read_to_string(fx.hdir.join("logs/p1-native.log")).unwrap();
+    let persona = u32::from_str_radix(log.lines().next().unwrap().trim(), 16).unwrap();
+    assert_eq!(persona & 0x0004_0000, 0x0004_0000, "{log}");
+}
+
 #[test]
 fn inline_pythonpath_in_the_command_survives_the_agent_injection() {
     if !have(&["python3"]) {

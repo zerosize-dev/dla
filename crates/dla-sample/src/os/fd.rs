@@ -174,6 +174,7 @@ mod tests {
             [Err(io::ErrorKind::PermissionDenied.into()), ok("pipe:[3]")],
         );
         assert_eq!(out.values["fd.pipe"], 1.0);
+        assert_eq!(out.values["os.fds"], 2.0);
         assert!(
             out.limitations[0].contains("1 of 2"),
             "{:?}",
@@ -182,14 +183,14 @@ mod tests {
 
         let mut out = OsSample::default();
         record(&mut out, 7, [Err(io::ErrorKind::PermissionDenied.into())]);
-        assert!(out.values.is_empty());
+        assert!(out.values.keys().all(|k| !k.starts_with("fd.")));
+        assert_eq!(out.values["os.fds"], 1.0);
         assert!(out.limitations[0].contains("unreadable"));
-
-        assert_eq!(out.values["os.fds"], 2.0);
 
         // A process with no descriptors still reports zeros.
         let mut out = OsSample::default();
         record(&mut out, 7, []);
         assert_eq!(out.values["fd.socket"], 0.0);
+        assert_eq!(out.values["os.fds"], 0.0);
     }
 }
