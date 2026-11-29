@@ -244,12 +244,14 @@ class ProbeStepNearTheKill(unittest.TestCase):
     pass that cannot be stopped) is skipped when no time is left, and an instance read stops before the
     kill instead of running to its own deadline."""
 
+    TARGET = {"kind": "py-instance", "module": "synth_kill", "qualname": "Box", "attr": "items"}
+
     def setUp(self):
         self.agent = load_agent()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         path = os.path.join(self.tmp.name, "probes.json")
-        spec = {"id": "P1", "target": {"kind": "py-instance", "module": "synth_kill", "qualname": "Box", "attr": "items"}}
+        spec = {"id": "P1", "target": self.TARGET}
         with open(path, "w", encoding="utf-8") as fh:
             json.dump([spec], fh)
         os.environ["DLA_HARNESS_PROBES"] = path
@@ -310,6 +312,23 @@ class ProbeStepNearTheKill(unittest.TestCase):
         self.assertTrue(rec["error"].startswith("partial read: instance read stopped"), rec["error"])
         self.assertLess(int(rec["error"].split(": ")[2].split(" of ")[0]), 40, rec["error"])
         del boxes
+
+
+class FallbackProbeStepNearTheKill(ProbeStepNearTheKill):
+    """The same guards when the only instance probe is a dotted py-attr path (`Box.items`) that is read
+    from the live instances because the class holds no value for it: it needs the instance index too."""
+
+    TARGET = {"kind": "py-attr", "module": "synth_kill", "qualname": "Box.items"}
+
+    def test_the_spec_is_a_fallback_one(self):
+        self.assertEqual(self.agent._instance_specs(), [])
+        self.assertEqual(len(self.agent._probed_fallbacks()), 1)
+
+    def test_the_forecast_of_the_last_checkpoint_holds_the_instance_step(self):
+        agent = self.agent
+        os.environ["DLA_INSTANCE_SECS"] = "10"
+        self.addCleanup(os.environ.pop, "DLA_INSTANCE_SECS", None)
+        self.assertAlmostEqual(agent._probe_need(), 20.0 * agent._DEADLINE_MARGIN)
 
 
 class AtomicWrite(unittest.TestCase):

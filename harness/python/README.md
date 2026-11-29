@@ -143,7 +143,7 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     (default 10 s: no sum is written, because a partial sum is the oldest instances and would read flat), or
     objects frozen by `gc.freeze` after instances were first read (some may be hidden for good). When frozen
     objects may hide instances of the class (see "Frozen objects" below), or when some instances hold a value
-    that is not a built-in container (a `None` is an empty slot, not such a value), the sum is still written but
+    that is not a built-in container or hold the field through a property or descriptor (a `None` is an empty slot, not such a value), the sum is still written but
     the limitation `probe <path>: partial read: ...` says it left instances out: growth of that sum counts, a
     flat one is `not_wired`. The walks of the
     values of all instance probes share one more `DLA_INSTANCE_SECS` after the reads; a walk that runs out
@@ -159,7 +159,10 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     decorator moved the field to the instances) is read from the live instances, as a `PyInstance`. The agent
     decides at each checkpoint, by a plain look at the class dictionaries of the MRO (no `getattr`): the name is
     in none of them, or the first entry is a slot, or the first entry is `None` and a class of the MRO annotates
-    the name (a dataclass `x: dict | None = None`: the class keeps the default and the instance the value). The
+    the name (a dataclass `x: dict | None = None`: the class keeps the default and the instance the value). On
+    Python 3.14, where annotations are lazy, a class dictionary that holds `__annotate_func__` (or `__annotate__`)
+    counts as annotated, without running it. A name that the metaclass holds (other than `type` or `object`) is
+    never read from instances: the class reads it from the metaclass. The
     column name and the status prefix do not change (`probe:<module>.<Class>.<field>`; one column per path). A
     class that holds the value (`shared = {}`) is read through the class as before, with an `ok` status and no
     `.instances` column; a path whose parent class cannot be found, or whose middle part fails, keeps
@@ -182,6 +185,12 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     normally. When nothing is frozen any more everything is scanned again and the notes are cleared. Left
     open: a rise and a partial fall of the freeze count between two checkpoints is not seen, and an instance
     made on another thread in the few milliseconds of a freeze call is caught only by the thread rule.
+    Freeze floor: some interpreter builds report a fixed freeze count (immortal objects of their own) from the
+    start and put those objects back at the next collection after `gc.unfreeze()`. The agent takes the count at
+    its start as the floor when no probed module is loaded yet, and a count at or under the floor hides nothing
+    and clears the taint; the limitation says `the interpreter keeps N objects of its own in the permanent
+    generation` instead of a freeze call. The same rules apply to a fallback (dotted `PyAttr`) path read from
+    instances.
   - Time: the instance step of the LAST checkpoint is forecast at most at twice `DLA_INSTANCE_SECS` (the reads, then the
     shared walk time), and once an instance read was timed, at four times the dearest one so far (at least 1 s),
     so one cheap probe does not keep back the whole ceiling; an ordinary checkpoint keeps the measured probe time, so `reserve_secs` does not grow
@@ -310,7 +319,8 @@ line that freed the object:
 traceback had as many frames as the limit and none of them is a project frame) or `no project frame in the last <N>
 frames`; that line holds no path and line. ` (alive at exit)` is added while the interpreter shuts down: something
 kept the object until then, which is not a collected handle. The stock warning line is not printed. The pass
-prints at most 20 lines for one (kind, site, exit) key and 50 keys, so a `count` the runner reads from these lines
+prints at most 20 lines for one (kind, site, exit) key and 50 keys of each kind (collected, alive at exit: a cap of
+one kind never hides the other, and one `dla agent:` line says when a kind reached it), so a `count` the runner reads from these lines
 is a floor (the nonheap capture counts all). The filter `always` for `ResourceWarning` goes in front of the
 `PYTHONWARNINGS=error::ResourceWarning` the pass sets, so the warning is passed to the hook and not raised in the
 finalizer. Limits: at shutdown the hook is reached only for objects held by the `__main__` module; an object held
@@ -380,10 +390,13 @@ A capture run that starts tracing late (`DLA_TRACE_AFTER=1`, see "Late start") r
 every file, then chooses the files once, and never changes them: `_pick_files` takes the cheapest file of each
 directory first, then the cheapest of the rest, while three traced rounds of them, `DLA_TRACE_SLOWDOWN` times slower
 and with a 30 percent margin, fit what is left of the time (always at least one file). The files that were left out
-are in `pytest-files.json` as `dropped`, a note and the capture's `scope` say `traced M of K test files` (growth in
-the files left out is not seen), the estimate of a unit restarts from the chosen files, and `fit` after the first
-traced run lowers the step and cuts the rounds (not below the warm-up and three traced rounds; two when the first
-traced run shows that three do not fit, and a note says `only N traced rounds fit: the capture rule needs 3`) but
+are in `pytest-files.json` as `dropped`; the note says `traced M of K test files` and the capture's `scope` says
+`ran M of K test files`, where K counts the files still active when tracing starts. The scope adds `growth in the files it
+left out is not seen` only when M is less than K, and `N more test file(s) were dropped before tracing` when the warm-up
+or the collection already dropped some (each has its own note). The estimate of a unit restarts from the chosen files, and `fit` after the first
+traced run lowers the step and cuts the rounds (not below the warm-up and three traced rounds; two once the first
+traced checkpoint was timed, that is from round `PRE_ROUNDS + 2` on, when three do not fit; before that the forecast
+of a traced checkpoint is only the agent's first guess. A note says `only N traced rounds fit: the capture rule needs 3`) but
 never drops a file. A run without the late start keeps the rules above.
 
 It records the files it runs in `pytest-files.json` next to the dump (the bundle of a finding lists them) and ends
@@ -414,7 +427,7 @@ so a unit that calls the registration methods directly never makes it. Build the
 project's own tests do, keep it open to the last checkpoint (an instance probe needs the live object), and send
 one request per unit. Async code: one thread with `daemon=True` that owns an event loop (`loop.run_forever`), one
 coroutine that enters the helper's `async with`, sets a ready event and waits on a stop event (enter and exit in one
-task), and units that call `asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)` and catch `TimeoutError`.
+task), and units that call `asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)` and catch `concurrent.futures.TimeoutError` (the builtin `TimeoutError` only from Python 3.11).
 `asyncio.run` per unit closes the pair in every unit and the holder shows no growth; a thread that is not a daemon
 keeps the process alive after the run. Do not call `gc.freeze` after the pair is built. `test_agent_pair.py` runs
 this shape on a synthetic `Session`: the sum of its pending table grows with the units while the one instance stays

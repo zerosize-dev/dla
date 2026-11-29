@@ -107,6 +107,36 @@ class Holder(unittest.TestCase):
         self.assertIn("None", rec["error"])
         del c
 
+    def test_instances_that_hold_the_field_through_a_property_make_the_sum_partial(self):
+        # A subclass keeps the field behind a property: the probe never runs it, so those instances are
+        # left out. The sum of the plain ones may show growth, but it must say it is partial.
+        exec(
+            "class Wrapped(Cache):\n"
+            "    def __init__(self):\n"
+            "        self._hidden = {}\n"
+            "    @property\n"
+            "    def items(self):\n"
+            "        return self._hidden\n",
+            self.mod.__dict__,
+        )
+        gc.unfreeze()
+        plain, wrapped = self.mod.Cache(), self.mod.Wrapped()
+        plain.items[1] = 1
+        wrapped._hidden.update({k: k for k in range(50)})
+        rec, lims = self.read()
+        self.assertEqual(rec["size"], 1.0, "the property instance is not read")
+        found = self.partial(lims)
+        self.assertEqual(len(found), 1, lims)
+        self.assertIn("property or descriptor", found[0])
+        # Every instance behind a property: nothing is written, with its own error and no partial note.
+        del plain
+        gc.collect()
+        rec, lims = self.read()
+        self.assertIsNone(rec["size"])
+        self.assertIn("property or descriptor", rec["error"])
+        self.assertEqual(self.partial(lims), [])
+        del wrapped
+
     def test_the_walk_of_the_values_stops_at_its_clock(self):
         agent = self.agent
         big = [[i] for i in range(5000)]
@@ -433,6 +463,15 @@ class LongStr(str):
 
 class Outer:
     pass
+
+
+class Lazy:
+    # Plain class, annotated, with a None default: on 3.14 the annotations are made on demand, so the
+    # class dictionary holds only a function for them until something reads `__annotations__`.
+    rows: dict | None = None
+
+    def __init__(self):
+        self.rows = {}
 """
 
 
@@ -538,6 +577,24 @@ class Fallback(unittest.TestCase):
         self.assertEqual(recs["Hdr.headers"]["size"], 4.0, "the growth is read")
         del a, b
 
+    def test_a_plain_annotated_none_default_is_read_from_the_instances_with_lazy_annotations_too(self):
+        self.specs(("py-attr", "Lazy.rows", None))
+        a, b = self.mod.Lazy(), self.mod.Lazy()
+        a.rows.update({1: 1, 2: 2})
+        b.rows[3] = 3
+        recs, lims = self.read()
+        self.assertEqual(recs["Lazy.rows"]["size"], 3.0, recs)
+        self.assertEqual(recs["Lazy.rows"]["instances"], 2.0)
+        # The class dictionary of 3.14 holds only a function that makes the annotations (stubbed here, so
+        # every interpreter runs the case): its presence counts, and the function is not run.
+        ran = []
+        stub = type("Stub", (), {"rows": None, "__annotate_func__": lambda *args: ran.append(1) or {}})
+        self.assertTrue(self.agent._declares_on_instances(stub, "rows"))
+        self.assertEqual(ran, [])
+        plain = type("PlainNone", (), {"rows": None})
+        self.assertFalse(self.agent._declares_on_instances(plain, "rows"), "no annotation: the class value")
+        del a, b
+
     def test_the_source_of_a_reading_that_changes_between_checkpoints_is_a_partial_read(self):
         self.specs(("py-attr", "Item.rows", None))
         item = self.mod.Item()
@@ -601,6 +658,37 @@ class Fallback(unittest.TestCase):
         exec("class Box:\n    def __init__(self):\n        self.items = {}\n", self.mod.__dict__)
         self.specs(("py-instance", "Box", "items"))
         return "synth_pkg.Box.items"
+
+    def test_a_freeze_notes_the_instances_of_a_fallback_path_too(self):
+        # A dotted py-attr path read from instances (no py-instance spec at all) is hidden by a freeze
+        # like a py-instance one: the wrapper counts its class, and the read says so.
+        self.specs(("py-attr", "Item.rows", None))
+        path = "synth_pkg.Item.rows"
+        self.assertEqual(self.agent._instance_specs(), [], "only a fallback spec")
+        freeze, _c = self.wrapped()
+        gc.unfreeze()
+        gc.collect()
+        none_alive = self.mod.Item()
+        del none_alive
+        gc.collect()
+        freeze()  # no instance alive: nothing is hidden
+        self.assertEqual(self.agent._freeze["hid"], {})
+        first = self.mod.Item()
+        freeze()  # `first` is frozen now
+        self.assertEqual(self.agent._freeze["hid"], {path: 1})
+        recs, lims = self.read()
+        self.assertTrue(recs["Item.rows"].get("partial"), recs)
+        self.assertIn("partial read", recs["Item.rows"]["error"])
+        self.assertEqual(len(self.said(lims, path)), 1, lims)
+        self.assertIn("partial read: objects are frozen (gc.freeze)", self.said(lims, path)[0])
+        # An unfrozen instance alongside: the sum is written, never flat without the note.
+        second = self.mod.Item()
+        second.rows[1] = 1
+        recs, lims = self.read()
+        self.assertEqual(recs["Item.rows"]["size"], 1.0, recs)
+        self.assertEqual(len(self.said(lims, path)), 1, lims)
+        self.assertIn("partial read", self.said(lims, path)[0])
+        del first, second
 
     def test_a_freeze_before_any_instance_existed_hides_nothing(self):
         path = self.cache_specs()

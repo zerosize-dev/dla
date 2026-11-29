@@ -157,6 +157,24 @@ class Detect(unittest.TestCase):
         self.assertEqual(len(hits), 50, err)
         self.assertEqual(len(set(hits)), 50, "each of the fifty keys prints once")
 
+    def test_collected_sites_past_the_cap_do_not_hide_an_object_held_until_the_exit(self):
+        # The held object is the only hit that stays a lead: the 50 keys of the collected hits must not
+        # use up its key. Each kind says once when it reached its cap.
+        many = (
+            "import gc\nimport libmod\n\n\ndef make():\n"
+            + "".join("    f = libmod.open_stream()\n    del f\n" for _ in range(60))
+            + "    gc.collect()\n"
+        )
+        main = "from pkg import many\nmany.make()\nimport libmod\nKEEP = libmod.open_stream()  # HELD\n"
+        hits, err, done = run_case({"pkg/many.py": many}, main)
+        held = [h for h in hits if h.endswith("(alive at exit)")]
+        self.assertEqual(held, [f"ResourceWarning: unclosed file made at main.py:{line_of(main, '# HELD')} (alive at exit)"], err)
+        self.assertEqual(len(hits) - len(held), 50, "the collected hits are capped on their own")
+        said = [line for line in err.splitlines() if line.startswith("dla agent: detector lines")]
+        self.assertEqual(len(said), 1, err)
+        self.assertIn("collected", said[0])
+        self.assertNotIn("ResourceWarning", said[0], "the runner reads every line with that word as a hit")
+
     def test_an_object_held_until_the_exit_says_so_and_one_that_was_collected_does_not(self):
         held = "import libmod\nKEEP = libmod.open_stream()  # HELD\n"
         hits, err, done = run_case({}, held)

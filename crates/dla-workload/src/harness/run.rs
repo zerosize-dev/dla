@@ -6660,14 +6660,14 @@ mod tests {
         // No project frame: no site (the line holds no `path:line`), still a collected object.
         assert!(hits[2]["site"].is_null(), "{}", hits[2]);
         assert_eq!(hits[2]["kind"], "resource-warning");
+        // A line of another library has no kind.
+        assert_eq!(hits[3]["lib"], "netty");
+        assert!(hits[3].get("kind").is_none(), "{}", hits[3]);
         // A stock line, one printed at shutdown or a library line: no collected kind.
         let stock = "<sys>:0: ResourceWarning: unclosed file <_io.TextIOWrapper name='a'>\n/site-packages/x/io.py:55: ResourceWarning: unclosed file <x>\n";
         let hits = scan_log("detect", stock, &re);
         assert_eq!(hits[0]["kind"], "resource-warning-exit", "{}", hits[0]);
         assert!(hits[1].get("kind").is_none(), "{}", hits[1]);
-        // A line of another library has no kind.
-        assert_eq!(hits[3]["lib"], "netty");
-        assert!(hits[3].get("kind").is_none(), "{}", hits[3]);
     }
 
     #[test]
