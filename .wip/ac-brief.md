@@ -41,7 +41,14 @@ and `critique.problems`; the critique wins. Re-check every line number: round AB
    the attribute path failed (with the exception text), no container. The verdict reads it: no column is
    `not_loaded` only when the module was not imported; a failed path or a loaded module with no readable holder is
    round AB's `not_wired` (a tool fault or a holder kind the probe cannot read), then falls back to the coverage
-   verdict as the JVM does; never a miss, never "not reached". Fix the AB design sentence "Python probes have no
+   verdict as the JVM does; never a miss, never "not reached". Round AB made the cause an enum:
+   `WiringCause` in crates/dla-core/src/harness.rs (`Untracked`, `NoSize`, `Unrecorded`, read by
+   `WiringCause::of_detail` from a mark text, with `not_measured()` and `advice()`). Extend that enum with a
+   Python cause (module loaded, attribute path failed; its own mark const, its `not_measured` and `advice` texts:
+   the advice says the tool could not resolve the holder's path and names the failed part, it is no driver fix).
+   Do not add a second enum or string checks in readers; every reader already goes through `of_detail`. Check each
+   `match` on the enum (view.rs, queue.rs, verdicts.rs and others) and the queue's settle rule: the new cause is
+   not measured, unresolved, and never settled as "never wired". Fix the AB design sentence "Python probes have no
    never-wired path" wherever it reached docs or comments. Check Node's no-column rule for the same hole and say
    what you found; fix it alike if it has it.
 2. PYFIELD (design-pyfield.json): the automatic `py-instance` probe for instance attributes.

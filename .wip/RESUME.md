@@ -4277,3 +4277,11 @@ unattended run at a time and no builder beside it.
   queue/focus/go_batch/go_field_probe/writer_lines/skill_text/reduced_record/intervene, harness_run 69, schema ok.
 - Snapshot 0f68855 (CI on). Waiter bfsmyldw9 -> u188/ci. commit-message-53.txt drafted. If green: commit tree to main,
   push main + dev branch, version preview.20, release, rig refresh, then AC.
+- Second snapshot 4b1964e (same code; notes changed) cancelled CI on 0f68855 (cancel-in-progress). Waiter now
+  b4mzcxc1o on 4b1964e. LESSON: while CI runs, stop-hook snapshots must carry [skip ci].
+
+## 2026-11-29 CI on 4b1964e
+- Run 46200333156: 14/15 green; Windows clippy-and-test red only in the Gradle tests (harness_driver_build kotlin,
+  harness_junit gradle): Gradle could not resolve its plugin and junit artifacts (offline then online). AB touches no
+  JVM code; main preview.19 Windows passed the same tests. Re-ran the failed job (rerun_failed_jobs); waiter
+  bnyb7u4ya -> u188/ci2. ac-brief change 1 now says: extend AB's WiringCause enum with a Python path-failed cause.
