@@ -4391,3 +4391,6 @@ unattended run at a time and no builder beside it.
   else ship as a measurement tool with the measured find rate. WAITING for owner: (1) may I grade set B now?
   (2) accept finish line? NO new round, NO blind rerun until the owner answers. Landing AD on main after CI is fine.
 - Final checks running: u190/checks2.sh -> u190/checks2/summary.txt (task bvle77w3n). Then snapshot WITH CI -> main.
+- CI 09225ae: 13/15. ubuntu-latest is now ubuntu-26.04 (python3 = 3.14): harness_run python_attr_probe_reads_a_field_a_base_class_moved_to_the_instances
+  failed because the TEST's base class read cls.__dict__["__annotations__"] (lazy on 3.14) -> fixed to cls.__annotations__;
+  passes on 3.12/3.13/3.14. macOS alloc_test_jvm = known JVM RSS flake (task 99). New CI snapshot pushed.
