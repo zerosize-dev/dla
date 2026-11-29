@@ -68,8 +68,16 @@ fn command(project: &Path) -> Command {
 impl Run {
     /// Project, `run init` with `init_args`, consent, sweep, census and workload discovery.
     fn new(init_args: &[&str]) -> Self {
+        Self::with_files(init_args, &[])
+    }
+
+    /// [`Run::new`] on the project with `extra` files added.
+    fn with_files(init_args: &[&str], extra: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path());
+        for (rel, text) in extra {
+            write(dir.path(), rel, text);
+        }
         let mut args = vec!["run", "init", "--session-id", "t"];
         args.extend_from_slice(init_args);
         let o = command(dir.path())
@@ -1118,4 +1126,155 @@ fn a_jvm_census_discovers_the_tests_so_the_queue_starts_with_the_test_loop() {
     // A result that is there is left alone.
     let again: Value = serde_json::from_str(&run(&["census", "--lang", "jvm"])).unwrap();
     assert!(again.get("workloads").is_none(), "{again}");
+}
+
+/// Census holders that the census alone leaves out of the queue (tier 5): code for another
+/// operating system, a holder every write of which replaces its whole value, and a context
+/// variable that is set and reset in one scope. The registry beside them stays ranked.
+#[test]
+fn holders_that_cannot_run_here_or_cannot_accumulate_are_not_ranked_and_close_rest_says_why() {
+    // A module that exists on one kind of system only, so the file is foreign on any host.
+    let foreign = if cfg!(windows) { "fcntl" } else { "msvcrt" };
+    let host = std::env::consts::OS;
+    let console = format!(
+        "import {foreign}\n\n\nclass Console:\n    def __init__(self):\n        self.buffers = {{}}\n\n    def put(self, key, value):\n        self.buffers[key] = value\n\n\nconsole = Console()\n"
+    );
+    let files = [
+        ("shop/win32/__init__.py", ""),
+        ("shop/win32/console.py", console.as_str()),
+        (
+            "shop/session.py",
+            "class Session:\n    def __init__(self):\n        self.tokens = {}\n\n    def refresh(self):\n        fresh = {1: 2}\n        self.tokens = fresh\n\n\nsession = Session()\n",
+        ),
+        (
+            "shop/ctx.py",
+            "from contextvars import ContextVar\n\ncurrent = ContextVar('current')\n\n\ndef handle(req):\n    tok = current.set(req)\n    try:\n        return req\n    finally:\n        current.reset(tok)\n",
+        ),
+    ];
+    let r = Run::with_files(&["--budget", "3h"], &files);
+    let (_, lines) = r.list();
+    let by = |owner: &str| -> &Value {
+        lines
+            .iter()
+            .find(|l| l["owner"].as_str().is_some_and(|o| o.ends_with(owner)))
+            .unwrap_or_else(|| panic!("no {owner}: {lines:?}"))
+    };
+    for (owner, text) in [
+        ("Console.buffers", "runs only on "),
+        ("Session.tokens", "every write replaces the whole value"),
+        ("ctx.current", "is set and reset on every path"),
+    ] {
+        let l = by(owner);
+        assert_eq!(l["tier"], 5, "{owner}: {l}");
+        assert_eq!(l["queue"], "not-eligible", "{owner}: {l}");
+        assert!(l["rank"].is_null(), "{owner}: {l}");
+        let why = l["not_ranked"].as_str().unwrap_or_default();
+        assert!(why.contains(text), "{owner}: {l}");
+    }
+    let os = by("Console.buffers")["not_ranked"].as_str().unwrap();
+    assert!(
+        os.contains(foreign) && os.contains(&format!("this run is on {host}")),
+        "{os}"
+    );
+    // The registry that adds entries keeps its tier (a rule hit) and its rank.
+    let reg = by("Registry._by_key");
+    assert_eq!(reg["tier"], 1, "{reg}");
+    assert!(reg["not_ranked"].is_null(), "{reg}");
+    assert!(reg["rank"].is_number(), "{reg}");
+
+    // `harness gen --next` takes ranked candidates only: none of the three.
+    let gen_out = r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    let targets = gen_out["summary"]["targets"].to_string();
+    for owner in ["Console", "Session", "current"] {
+        assert!(!targets.contains(owner), "{owner}: {gen_out}");
+    }
+
+    // close-rest, in a run no harness was generated in: the foreign holders (the field and the
+    // module-level object of the same file) are `env_unavailable` with the remedy; the others
+    // are `not_exercised` with theirs.
+    let r = Run::with_files(&["--budget", "3h"], &files);
+    // The queue holds nothing back: a blocker answer for the workload closes it.
+    r.ok(&[
+        "ledger",
+        "resolve",
+        "intake.workload",
+        "--status",
+        "unresolved",
+        "--reason",
+        "build_fails",
+        "--remedy",
+        "no harness here",
+    ]);
+    let c = r.ok(&["ledger", "close-rest"]);
+    assert_eq!(c["reason"]["env_unavailable"], 2, "{c}");
+    let (_, lines) = r.list();
+    let log = fs::read_to_string(r.run_dir.join("ledger.jsonl")).unwrap();
+    assert!(log.contains("\"env_unavailable\":2"), "{log}");
+    for (owner, state, text) in [
+        (
+            "Console.buffers",
+            "suspected_static_only(env_unavailable)",
+            "run the project's tests or a driver on",
+        ),
+        (
+            "Session.tokens",
+            "suspected_static_only(not_exercised)",
+            "so it cannot accumulate",
+        ),
+        (
+            "ctx.current",
+            "suspected_static_only(not_exercised)",
+            "is set and reset on every path",
+        ),
+    ] {
+        let l = lines
+            .iter()
+            .find(|l| l["owner"].as_str().is_some_and(|o| o.ends_with(owner)))
+            .unwrap();
+        assert_eq!(l["state"], state, "{owner}: {l}");
+        assert!(log.contains(text), "{owner}: {text}");
+    }
+}
+
+/// Code for another operating system is not a ranked candidate, so the rule that a finding is
+/// closed `env_unavailable` only after a failed run of a harness that declared it does not
+/// reach it: with a harness generated for the ranked holders, `close-rest` still closes the
+/// foreign holder with the OS remedy (the closing goes through the same refusals as any other).
+#[test]
+fn close_rest_closes_code_for_another_system_although_a_harness_exists_and_no_run_failed() {
+    let foreign = if cfg!(windows) { "fcntl" } else { "msvcrt" };
+    let console = format!(
+        "import {foreign}\n\n\nclass Console:\n    def __init__(self):\n        self.buffers = {{}}\n\n    def put(self, key, value):\n        self.buffers[key] = value\n\n\nconsole = Console()\n"
+    );
+    let files = [
+        ("shop/win32/__init__.py", ""),
+        ("shop/win32/console.py", console.as_str()),
+    ];
+    let r = Run::with_files(&["--budget", "3h"], &files);
+    // A harness for the ranked candidates exists and was never run: a ranked candidate could
+    // not be closed `env_unavailable` now.
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    assert!(r.run_dir.join("harness/H1/harness.json").is_file());
+    let c = r.ok(&["ledger", "close-rest"]);
+    assert_eq!(c["reason"]["env_unavailable"], 2, "{c}");
+    let (_, lines) = r.list();
+    let l = lines
+        .iter()
+        .find(|l| {
+            l["owner"]
+                .as_str()
+                .is_some_and(|o| o.ends_with("Console.buffers"))
+        })
+        .unwrap();
+    assert_eq!(l["state"], "suspected_static_only(env_unavailable)", "{l}");
+    // The ranked registry was not closed by the same pass.
+    let reg = lines
+        .iter()
+        .find(|l| {
+            l["owner"]
+                .as_str()
+                .is_some_and(|o| o.ends_with("Registry._by_key"))
+        })
+        .unwrap();
+    assert_eq!(reg["state"], "candidate", "{reg}");
 }

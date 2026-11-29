@@ -670,11 +670,37 @@ fn holders_hint(ctx: &Ctx, series: &dla_core::SeriesFile, next: &[String]) -> Op
     ))
 }
 
+/// A Python `ResourceWarning` hit of an object the collector freed before exit: a missing
+/// close, not retained memory.
+fn is_collected_python_hit(d: &serde_json::Value) -> bool {
+    d["lib"] == "python" && d["kind"] == "resource-warning"
+}
+
+/// The one `next` line of a Python hit alive at exit: something held the object until
+/// shutdown. There are no listeners and no column to follow. `None` for any other hit.
+fn python_exit_entry(hit: &serde_json::Value) -> Option<String> {
+    if hit["lib"] != "python" {
+        return None;
+    }
+    let site = hit["site"].as_str().filter(|s| !s.is_empty())?;
+    Some(format!(
+        "DETECTOR HIT (unclosed object alive at exit, made at {site}): check what holds it"
+    ))
+}
+
 /// The registration site of the first detector hit with one, in the run that wrote `series`.
 fn detector_site(ctx: &Ctx, series: &dla_core::SeriesFile) -> Option<String> {
     let h = series.source.run_harness()?;
     let rec = dla_core::harness::run_record_of(&ctx.run_dir, h, &series.id)?;
-    rec.detectors.iter().find_map(|d| {
+    first_hit_site(&rec.detectors)
+}
+
+/// The site of the first detector hit that has one and is not a collected unclosed object.
+fn first_hit_site(detectors: &[serde_json::Value]) -> Option<String> {
+    detectors.iter().find_map(|d| {
+        if is_collected_python_hit(d) {
+            return None;
+        }
         d["site"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -695,11 +721,13 @@ fn detector_entry(
 ) -> Option<String> {
     let h = series.source.run_harness()?;
     let rec = dla_core::harness::run_record_of(&ctx.run_dir, h, &series.id)?;
-    let hit = rec
-        .detectors
-        .iter()
-        .find(|d| d["site"].as_str().is_some_and(|s| !s.is_empty()))?;
+    let hit = rec.detectors.iter().find(|d| {
+        !is_collected_python_hit(d) && d["site"].as_str().is_some_and(|s| !s.is_empty())
+    })?;
     let site = hit["site"].as_str()?;
+    if let Some(line) = python_exit_entry(hit) {
+        return Some(line);
+    }
     let held = hit["sites"]
         .as_array()
         .and_then(|a| a.first())
@@ -1325,6 +1353,35 @@ fn suggestions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_collected_python_hit_names_no_column_and_no_entry_but_node_and_exit_hits_do() {
+        let collected =
+            json!({"lib": "python", "kind": "resource-warning", "site": "app/io.py:12"});
+        let exit =
+            json!({"lib": "python", "kind": "resource-warning-exit", "site": "app/io.py:30"});
+        let node = json!({"lib": "node", "site": "src/a.js:9"});
+        assert_eq!(first_hit_site(std::slice::from_ref(&collected)), None);
+        assert_eq!(
+            first_hit_site(&[collected.clone(), node.clone()]).as_deref(),
+            Some("src/a.js:9")
+        );
+        assert_eq!(
+            first_hit_site(&[collected.clone(), exit.clone()]).as_deref(),
+            Some("app/io.py:30")
+        );
+        assert_eq!(
+            python_exit_entry(&exit).as_deref(),
+            Some(
+                "DETECTOR HIT (unclosed object alive at exit, made at app/io.py:30): check what holds it"
+            )
+        );
+        // Node keeps its own text, which the exit line must not replace.
+        assert_eq!(python_exit_entry(&node), None);
+        assert!(is_collected_python_hit(&collected));
+        assert!(!is_collected_python_hit(&exit) && !is_collected_python_hit(&node));
+    }
 
     fn verdict(detail: &str) -> dla_core::trend::TargetVerdict {
         dla_core::trend::TargetVerdict {

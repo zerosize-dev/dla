@@ -274,7 +274,11 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
             && fix.contains("--runtime python (that closes the queue of python only)"),
         "{fix}"
     );
-    // A reason that says what it needs is still accepted (the refusal does not change).
+    // CHANGED ON PURPOSE (round AD): `env_unavailable` on a finding used to be accepted with
+    // nothing behind it. It is now accepted only after a run of a harness that declared the
+    // finding failed (see `env_unavailable_needs_a_failed_run`). H1 ran and read the target
+    // constant, so the close is refused and says so; the target stays pending. The promise this
+    // step pins is still that a missed target is given up only by a rule, not by a word.
     let o = r.run(&[
         "ledger",
         "resolve",
@@ -286,9 +290,18 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
         "--remedy",
         "needs a container",
     ]);
-    assert_eq!(o.code, 0, "{}", o.text);
+    assert_ne!(o.code, 0, "{}", o.text);
+    assert_eq!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+    assert!(
+        o.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("H1 ran and recorded no failure"),
+        "{}",
+        o.text
+    );
 
-    // --next gives a focus harness: three targets of the three missed ones left, no fresh.
+    // --next gives a focus harness: three targets of the four missed ones left, no fresh.
     let gen2 = r.ok(&[
         "harness", "gen", "--lang", "python", "--driver", "--next", "8",
     ]);
@@ -314,11 +327,15 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
         "# Focus harness: these targets were declared in an earlier harness and their code did not run there. This harness exists for them alone.",
         "Call the writer function of each (named below) with a new key per unit.",
         "dla ledger resolve <F> --as unresolved --reason env_unavailable",
+        "env_unavailable on a finding is accepted only after a run of a harness that declared it failed",
+        "Build both ends of a connection in the driver the way the project's own tests do.",
         &format!("#   {} was declared in H1 and read", t2[0]),
     ] {
         assert!(block.contains(needle), "{needle}\n{block}");
     }
     assert!(!block.contains("A target whose code does not run in this harness comes back"));
+    // Round AD: the old sentence that sent a target "that needs a peer" to env_unavailable is gone.
+    assert!(!block.contains("a peer"), "{block}");
     let _ = &ids;
 
     // The focus harness misses again with another driver: one focused harness and two
@@ -337,8 +354,10 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
         assert_eq!(row["queue"], "settled", "{row}");
         assert_eq!(row["settled_by"], "not_reached", "{row}");
     }
+    // The fourth missed target was not closed (env_unavailable was refused above): it is the one
+    // still pending.
     let st = r.ok(&["run", "status"]);
-    assert_eq!(st["queue"]["python"]["pending"], 0, "{st}");
+    assert_eq!(st["queue"]["python"]["pending"], 1, "{st}");
     let out = r.ok(&["ledger", "close-rest"]);
     assert!(out["closed"].as_u64().unwrap() >= 3, "{out}");
     let md =
@@ -568,4 +587,183 @@ fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
         "{left}"
     );
     let _ = ids;
+}
+
+/// `env_unavailable` on a finding says the environment cannot run it. It is accepted only after
+/// a run of a harness that declared the finding failed: with no harness, or one never run, or
+/// one that ran clean, it is refused (`env-not-shown`) and the fix names the harness to run.
+/// A blocker recorded on `intake.workload` and a run with no harness directory stay as they were.
+#[test]
+fn env_unavailable_needs_a_failed_run() {
+    let close = |r: &Run, id: &str| {
+        r.run(&[
+            "ledger",
+            "resolve",
+            id,
+            "--as",
+            "unresolved",
+            "--reason",
+            "env_unavailable",
+            "--remedy",
+            "needs a container",
+        ])
+    };
+    let r = Run::new();
+    let id = r.id_at("shop/m3.py:1");
+
+    // (v) A run with no harness directory (an attach run has none): accepted as before.
+    let r5 = Run::new();
+    let id5 = r5.id_at("shop/m3.py:1");
+    let o = close(&r5, &id5);
+    assert_eq!(o.code, 0, "{}", o.text);
+
+    // (iv) A blocker recorded on intake.workload closes the queue of the runtime: accepted.
+    let r4 = Run::new();
+    let id4 = r4.id_at("shop/m3.py:1");
+    r4.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    r4.ok(&[
+        "ledger",
+        "resolve",
+        "intake.workload",
+        "--status",
+        "unresolved",
+        "--reason",
+        "env_unavailable",
+        "--remedy",
+        "needs a database",
+        "--runtime",
+        "python",
+    ]);
+    let o = close(&r4, &id4);
+    assert_eq!(o.code, 0, "{}", o.text);
+
+    // H1 declares the six targets and misses four of them; H2 is the focus harness of three.
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    // The harness exists and was never run: refused, and it is the harness the fix names.
+    let o = close(&r, &id);
+    assert_eq!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+    assert!(
+        o.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("H1 declared it and was never run"),
+        "{}",
+        o.text
+    );
+    r.fill("H1", 2, "first");
+    let ran = r.ok(&["harness", "run", "H1", "--mode", "both"]);
+    let s1 = ran["summary"]["series"][0].as_str().unwrap().to_owned();
+    let trend = r.ok(&["trend", &s1]);
+    let missed: Vec<String> = verdicts(&r, &trend)
+        .into_iter()
+        .filter(|(_, x)| x == "constant" || x == "not_loaded")
+        .map(|(f, _)| f)
+        .collect();
+    assert!(missed.len() >= 3, "{trend}");
+    let target = missed[0].clone();
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    // (i) H2 declares the target and its hooks are not filled in: refused, never run.
+    let o = close(&r, &target);
+    assert_eq!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+    assert!(
+        o.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("H2 declared it and was never run"),
+        "{}",
+        o.text
+    );
+    // (vi) The fix names the harness to run and what a failed run does.
+    let fix = o.json["error"]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("dla harness run H2 --mode both") && fix.contains("is accepted"),
+        "{fix}"
+    );
+
+    // (ii) H2 ran and every exit was 0: nothing failed, still refused.
+    r.fill("H2", 0, "second");
+    r.ok(&["harness", "run", "H2", "--mode", "both"]);
+    let o = close(&r, &target);
+    assert_eq!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+    assert!(
+        o.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("H2 ran and recorded no failure"),
+        "{}",
+        o.text
+    );
+
+    // (iii) The latest run record of H2 has only exits with a code other than 0: a run of a
+    // harness that declared the target failed, so it is accepted.
+    let rec = fs::read_dir(r.run_dir.join("harness/H2"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("run-") && n.ends_with(".json"))
+        })
+        .expect("a run record of H2");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&rec).unwrap()).unwrap();
+    let exits = doc["exits"].as_array_mut().expect("exits");
+    assert!(!exits.is_empty(), "{doc}");
+    for e in exits.iter_mut() {
+        e["code"] = 1.into();
+    }
+    fs::write(&rec, serde_json::to_string(&doc).unwrap()).unwrap();
+    let o = close(&r, &target);
+    assert_eq!(o.code, 0, "{}", o.text);
+    // A close with another blocker reason (and a missed candidate that no failed run backs) is
+    // not touched by this rule: build_fails stays accepted, never refused as env-not-shown.
+    let other = missed
+        .iter()
+        .find(|f| **f != target)
+        .expect("a second missed target");
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        other,
+        "--as",
+        "unresolved",
+        "--reason",
+        "build_fails",
+        "--remedy",
+        "the project does not build",
+    ]);
+    assert_ne!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+}
+
+/// The other reasons that name a blocker are not touched by the `env_unavailable` rule: with a
+/// harness that declared the finding and was never run, `env_unavailable` is refused and
+/// `build_fails`, `tool_missing` and `privilege_declined` are accepted.
+#[test]
+fn the_other_blocker_reasons_are_still_accepted() {
+    let r = Run::new();
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    let close = |site: &str, reason: &str| {
+        let id = r.id_at(site);
+        r.run(&[
+            "ledger",
+            "resolve",
+            &id,
+            "--as",
+            "unresolved",
+            "--reason",
+            reason,
+            "--remedy",
+            "the project needs it",
+        ])
+    };
+    let o = close("shop/m1.py:1", "env_unavailable");
+    assert_eq!(o.json["error"]["code"], "env-not-shown", "{}", o.text);
+    for (site, reason) in [
+        ("shop/m2.py:1", "build_fails"),
+        ("shop/m3.py:1", "tool_missing"),
+        ("shop/m4.py:1", "privilege_declined"),
+    ] {
+        let o = close(site, reason);
+        assert_eq!(o.code, 0, "{reason}: {}", o.text);
+    }
 }

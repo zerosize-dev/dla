@@ -4333,3 +4333,52 @@ unattended run at a time and no builder beside it.
 - CI re-run 2 waiter bytcibsgs.
 - Re-run 2 of 46250957622 failed os_fd again (same 6 vs 5): pre-exec CLOEXEC pipe on a loaded runner; flake fix B covers it. Flake fixes checked by me (fmt, clippy ws, sample lib 101, os_fd x3, workload lib 304, harness_run 83, alloc_test 6).
 - Snapshot WITH CI 09cf249 = AC + flake fixes (msg 55 at wip-notes/commit-message-55.txt). When green: on main, commit-snapshot-tree.sh ae3f252... msg54 (AC), then commit-snapshot-tree.sh 09cf249... msg55 (flakes); push main + dev; then Version preview.21.
+
+## 2026-11-29: round AC on main
+- CI 09cf249 (run 46260872557) 15/15 green. main: f3382f9 (round AC, msg 54), f3a62ef (flakes, msg 55), edb1848 Version 0.9.0-preview.21. Pushed main + dev.
+- release.yml triggered (publish true). Waiter: u183/rel-wait.sh (tag preview.21). After it: bash $sp/u180/rig.sh v0.9.0-preview.21 edb1848, then start-run.sh mcp b2-mcp-2 (BLIND, alone, keep files).
+- Task 110: two flakes fixed (os_fd sum race; Python ASLR off for rss_file scatter). Task 140 done.
+- preview.21 released (11 assets, edb1848). Rig refreshed (dla 0.9.0-preview.21).
+- 13:13 UTC b2-mcp-2 (set B, Python src layout, BLIND: key section 2 NOT read) STARTED pid 13761 on preview.21, alone. Waiter bfcscx8s7 (wait-run-low.sh b2-mcp-2 7100 500; re-arm on timeout; run limit 12600 s). No builder beside it; read-only work only. Keep files after (redact transcript).
+- Compare with b2-mcp (preview.19): 254 findings, 2 confirmed-disputed, queue 23/23: grew 1, executed 8, not reached 13 (11 were probe read failures). Watch: not_reached count, py-instance columns, parked items, SERIES STOPPED EARLY, retention records written.
+- 13:55 peek b2-mcp-2 (read-only): H1-H3, 6 series, 5 trends. T1: not_wired 116 (104 PathFailed, 12 Partial), unknown 80, not_loaded 31, constant 16. ROUND AD CAUSE (general): annotated fields of model/dataclass classes (`class P(Model): x: str = Field(...)`) are listed by the census as class attributes (py-attr), but the framework keeps them on instances only -> `attribute path failed: AttributeError`. Fix idea: agent falls back to an instance read when the class lacks the attribute but declares it (__annotations__, dataclass fields, model fields); census emits py-instance for annotation-only fields; scalar-annotated fields (str/int/bool) are no holders. Also 12 Partial: "no instance found + 375 frozen objects" (someone calls gc.freeze early): refine with the freeze time vs setup.
+- Disk: go clean -cache (1.1 GB) and u180/rel tarball freed; 2.3 GB free at 13:58.
+- AD design (read-only, wf_2fd300d7-250) done: merged design in u188/ad-design.md (agent fallback: a dotted py-attr whose class lacks the value, or holds None with an annotation, is read from live instances, same column; census drops scalar-annotated fields and gives declared fields instance lifetime; freeze bookkeeping: a freeze hides a probe only when an instance existed at the freeze call; per-path frozen marker). Build AD only after b2-mcp-2 ends; fold in what the run shows.
+
+## 15:30 UTC b2-mcp-2 interim (read-only, blind: answer-key sec 2 NOT read)
+- Run still going (waiter blw28zws4, limit 16:43). Interim: 266 findings, confirmed-disputed 2 (F56 session tool-schema cache, F140 tool registry; verifier N-INTENT), grew 7 (all registries the driver filled with new names), queue 23/23.
+- Causes seen (general): AD part one (104 PathFailed declared fields; freeze partial) PLUS
+  N1 capture of slow unit = 1 point: test loop (73 files) grows 3.9 MB/round, 20.7k objs/round, RSS 26 MB/round, unattributed to the end; capture pass 256 s vs 27 s plain, checkpoint 1 at 262 s, alloc snapshot +50 s, retain +40 s, instance scan of 143k objs at 408 s, kill at 410 s.
+  N2 session-scoped holders never driven; focus harnesses H5/H9/H10/H13 generated, hooks never filled, closed env_unavailable by hand ("needs a live client/server session").
+  N3 platform-only (win32) code took 2 queue slots.  N4 reassign-only / startup-only / ContextVar set+reset ranked.
+  N5 ResourceWarning detector hit sited at library __del__ (driver runs keep 1 frame).
+- Design workflow wf_f120e21a-d7d (task w0u3guy9o) read-only, brief u189/ae-design-brief.md.
+
+## 15:56 b2-mcp-2 ENDED (preview.21): COMPLETE, 2h39m, 39 harness runs, 288 findings; confirmed-disputed 4 (F56 session tool-schema cache N-INTENT, F140 tool registry N-INTENT, F263 prompt schema line N-INTENT, F264 session-group sessions N-SCALE); grew 7 (all driver-filled registries); test-loop 3.9 MB/round O1 resolved inconclusive. Kept: /root/dla-real/b2-mcp-2-keep (tgz of .dla without work/tmp, run.json, redacted transcript); run dir deleted (disk 3.0 GB). Set B NOT graded (blind until round ends).
+- AE design merged: u189/ae-design.md (+ parts u189/ae-parts.md). Build brief u189/ad-build-brief.md. Build = AD part one + N1, N2, N3 (slice A), N4-1, N5; N4-2 deferred. Task 141.
+- 15:58 build workflow wf_a526a355-213 (task wad2qkapb): P || R1 || R2b, then R2a, then docs. Afterwards: my check, review workflow, refix, e2e, CI.
+
+## 2026-11-29 ~18:00 round AD build done (wf_a526a355-213)
+- All 5 builders done; results in tasks/wad2qkapb.output (payload under "result").
+- test_loop_time failed (2 alloc profiles): the loop re-fit after the first traced unit on the agent's priors and cut 4->3.
+  Fixed in dla_pytest_loop.py fit(): the PRE+2 floor only once round_no >= PRE_ROUNDS+2 (first traced ckpt timed). Test passes (65 s).
+- Full checks running: u190/checks.sh -> u190/checks/summary.txt (task bi48dakmu).
+- Review workflow wf_6db6631f-19f (task wqld5hgub): 5 Sonnet reviewers + 2 skeptics per finding.
+- Next: my own read of key hunks, refix kept findings, e2e synthetic, snapshot, CI, main, preview.22, b2-mcp-3.
+- ~18:40 my own fixes (all tested on py 3.11/3.12/3.13 distro + 3.13 local, mutations seen failing):
+  * FREEZE FLOOR: distro Python 3.12.3 reports gc.get_freeze_count()=375 at start (immortal objects; back after unfreeze+collect;
+    fixed count). That is the "375 frozen" of the real run (plan said "a library froze early": WRONG, record in VERIFY AD row).
+    Agent: _freeze["base"], _freeze_baseline() in _init (count at start when no probed module loaded), comparisons use
+    max(covered, base), tainted clears at <= floor, limitation text "the interpreter keeps N objects of its own ...".
+    Tests: FreezeFloor class (3 tests, M1-M3 caught); agent_start() helper in Holder/Fallback setUp.
+  * METACLASS: _declares_on_instances returns False when the metaclass MRO (not type/object) holds the name. Test + mutation.
+  * test_agent_heap site test assumed no free-list reuse (7-15 of 50 have no traceback on every build): now set-minus-None + >=25.
+  * CI: new Linux step runs harness/python test_agent_*.py and test_pytest_loop_*.py (they never ran in CI before).
+- Review wf_6db6631f-19f done: 26 kept / 10 refuted (tasks/wqld5hgub.output). Refix workflow wf_26d6b180-56c (task w82s0gobu):
+  builders agent/run/census/verdicts in parallel, then docs. Inputs u190/refix-brief.md + u190/refix-<b>.md.
+- Lead also added platform.rs path_and_guard (win32/darwin/macos/linux path segment + top-level `if` on that system that
+  imports): real module mcp/os/win32/utilities.py was NOT marked by slice A. 4 mutations caught.
+- Static real compare (u190/static-real.sh, u190/real/{old,new}): census 247->174, eligible 23->20, Scoped unranked
+  auth_context_var + request_ctx; win32 entries still ranked before path_and_guard (re-run after refix).
+- Stopped the full checks run (cli at 32/84 targets, 0 failed); rerun the full suite after the refix.
+- Known limit to record: class-level container default shadowed per instance is read through the class.

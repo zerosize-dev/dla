@@ -934,6 +934,214 @@ fn a_capture_loop_with_a_kill_time_stops_at_the_checkpoint_that_took_the_record(
     assert!(err.contains("cut its rounds from 9 to 3"), "{err}");
 }
 
+/// The loop run by hand as a capture run that starts tracing after its warm-up (`DLA_TRACE_AFTER=1`, which
+/// the runner sets for a capture of allocations): returns the records, the loop's stderr, and the
+/// directory of the dump (where `pytest-files.json` is) and of the capture.
+fn run_late_trace_loop(
+    fx: &Fx,
+    env: &[(&str, &str)],
+) -> (Vec<Value>, String, std::path::PathBuf, std::path::PathBuf) {
+    let driver = fx.ctx.run_dir.join("harness/H1/driver");
+    let dump = fx.ctx.run_dir.join("late-trace");
+    fs::create_dir_all(&dump).unwrap();
+    let out = dump.join("out.jsonl");
+    let cap = dump.join("cap");
+    let mut cmd = Command::new("python3");
+    cmd.arg(driver.join("dla_pytest_loop.py"))
+        .current_dir(&fx.ctx.project)
+        .env(
+            "PYTHONPATH",
+            format!(
+                "{}:{}",
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../harness/python")
+                    .display(),
+                fx.ctx.project.display()
+            ),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("DLA_HARNESS_OUT", &out)
+        .env("DLA_PROJECT", &fx.ctx.project)
+        .env("DLA_CAPTURE_DIR", &cap)
+        .env("DLA_TRACE_AFTER", "1")
+        .env("DLA_PY_MEMRAY", "0");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{err}");
+    let text = fs::read_to_string(&out).unwrap();
+    let rows = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["phase"] == "checkpoint")
+        .collect();
+    (rows, err, dump, cap)
+}
+
+/// A test file that sleeps `secs` and writes its own name to the file `$TRACE_LOG` names.
+fn sleeping_test(name: &str, secs: &str) -> String {
+    format!(
+        "\
+import os
+import time
+
+
+def test_{name}():
+    time.sleep({secs})
+    with open(os.environ[\"TRACE_LOG\"], \"a\") as fh:
+        fh.write(\"{name}\\n\")
+"
+    )
+}
+
+#[test]
+fn a_capture_loop_picks_its_files_after_the_warmup_and_never_changes_them() {
+    let _g = lock();
+    if !have_pytest() {
+        return;
+    }
+    // Six test files in three directories, each 0.2 s. The assumed slowdown of 11 and a 45 s limit
+    // leave room for three of them for three traced rounds.
+    let mut files = vec![
+        (
+            "pyproject.toml".to_owned(),
+            "[project]\nname = \"pkg\"\nversion = \"1\"\n".to_owned(),
+        ),
+        ("pkg/__init__.py".to_owned(), String::new()),
+    ];
+    for name in ["a1", "a2", "b1", "b2", "c1", "c2"] {
+        files.push((
+            format!("tests/{}/test_{name}.py", &name[..1]),
+            sleeping_test(name, "0.2"),
+        ));
+    }
+    let fx = project_owned(&files);
+    gen_ok(&fx, &opts());
+    let log = fx.ctx.run_dir.join("trace.log");
+    let (rows, err, dump, _cap) = run_late_trace_loop(
+        &fx,
+        &[
+            ("DLA_CAPTURE", "alloc"),
+            ("DLA_TIME_LIMIT_SECS", "45"),
+            ("DLA_TRACE_SLOWDOWN", "11"),
+            ("TRACE_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let names: Vec<String> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // The warm-up unit ran all six files; every later unit ran the same three.
+    let (warm, traced) = names.split_at(6);
+    let mut warm = warm.to_vec();
+    warm.sort();
+    assert_eq!(warm, ["a1", "a2", "b1", "b2", "c1", "c2"], "{err}");
+    let set: std::collections::BTreeSet<&String> = traced.iter().collect();
+    assert_eq!(set.len(), 3, "{traced:?}\n{err}");
+    assert_eq!(traced.len() % 3, 0, "{traced:?}");
+    for name in &set {
+        assert_eq!(
+            traced.iter().filter(|n| n == name).count(),
+            traced.len() / 3,
+            "every traced unit ran the same files: {traced:?}"
+        );
+    }
+    // One file of each directory comes first.
+    let dirs: std::collections::BTreeSet<char> =
+        set.iter().map(|n| n.chars().next().unwrap()).collect();
+    assert_eq!(dirs.len(), 3, "one per directory: {set:?}");
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(dump.join("pytest-files.json")).unwrap()).unwrap();
+    assert_eq!(record["files"].as_array().unwrap().len(), 3, "{record}");
+    assert_eq!(record["dropped"].as_array().unwrap().len(), 3, "{record}");
+    // The notes of every later record say how many files ran, and none says a file was dropped after it.
+    let last = rows.last().unwrap()["limitations"].as_array().unwrap();
+    let said = |needle: &str| {
+        last.iter()
+            .any(|l| l.as_str().is_some_and(|l| l.contains(needle)))
+    };
+    assert!(said("traced 3 of 6 test files"), "{last:?}");
+    assert!(
+        !last.iter().any(|l| l
+            .as_str()
+            .is_some_and(|l| l.starts_with("dropped test file") && l.contains("would not fit"))),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn a_capture_loop_has_three_traced_profiles_and_an_untraced_warmup() {
+    let _g = lock();
+    if !have_pytest() {
+        return;
+    }
+    let fx = project_with(&leak_project(&[]), true);
+    gen_ok(&fx, &opts());
+    let (rows, err, _dump, cap) = run_late_trace_loop(
+        &fx,
+        &[("DLA_CAPTURE", "alloc,heap"), ("DLA_CAPTURE_DUMPS", "3")],
+    );
+    assert_eq!(rows.len(), 9, "{err}");
+    let has = |row: &Value, key: &str| row["values"].get(key).is_some();
+    let says = |row: &Value, text: &str| {
+        row["limitations"].as_array().is_some_and(|l| {
+            l.iter()
+                .any(|x| x.as_str().is_some_and(|x| x.contains(text)))
+        })
+    };
+    // The warm-up record is untraced: no traced figure, and it says so.
+    assert!(!has(&rows[0], "py.traced"), "{}", rows[0]);
+    assert!(says(&rows[0], "tracemalloc not tracing"), "{}", rows[0]);
+    assert!(
+        rows[0]
+            .get("captures")
+            .is_none_or(|c| c.as_array().unwrap().is_empty()),
+        "{}",
+        rows[0]
+    );
+    // Every later record is traced and says what the capture covers.
+    for row in &rows[1..] {
+        assert!(has(row, "py.traced"), "{row}");
+    }
+    assert!(
+        says(&rows[8], "tracemalloc started after the warm-up"),
+        "{}",
+        rows[8]
+    );
+    assert!(
+        says(&rows[8], "then traced 2 of 2 test files"),
+        "{}",
+        rows[8]
+    );
+    // Three allocation profiles, and a retention file with a first count to compare with.
+    let pid_dir = fs::read_dir(&cap).unwrap().flatten().next().unwrap().path();
+    let mut names: Vec<String> = fs::read_dir(&pid_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let allocs: Vec<&String> = names
+        .iter()
+        .filter(|n| n.ends_with(".alloc.json"))
+        .collect();
+    assert_eq!(allocs.len(), 3, "{names:?}");
+    let retain = names
+        .iter()
+        .find(|n| n.ends_with(".retain.json"))
+        .expect("a retention file");
+    let doc: Value =
+        serde_json::from_str(&fs::read_to_string(pid_dir.join(retain)).unwrap()).unwrap();
+    let sites = doc["sites"].as_array().unwrap();
+    assert!(
+        sites.iter().any(|s| !s["blocks_first"].is_null()),
+        "the base is the first traced round: {sites:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // A run that pytest ends early is not a unit
 // ---------------------------------------------------------------------------------------

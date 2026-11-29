@@ -251,6 +251,10 @@ pub const PY_PROBE_OK_MARK: &str = "ok";
 /// it, and the run warns on it.
 pub const PY_NO_INSTANCE_MARK: &str = "no live instance of ";
 
+/// The start of the text a Python instance probe carries when the agent did not build its index
+/// of live instances at a checkpoint (no time was left before the limit): nothing was measured.
+pub const PY_INSTANCE_UNBUILT_MARK: &str = "instance index not built";
+
 /// The text a `not_wired` detail carries when a Python probe read only part of its holder: the
 /// instances it could not scan (Python: objects frozen with `gc.freeze`), a value with no
 /// readable length, a read the time limit stopped, or a walk the object cap cut (Python and
@@ -339,7 +343,7 @@ impl WiringCause {
                 "keep one instance of the class alive until the last checkpoint (build it in setup or keep it in the state the units share)"
             }
             Self::Partial => {
-                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; when the object cap cut the walk, the holder is larger than the cap and no driver reads it all (the size of the holder is the reading); in Python, objects frozen with gc.freeze are read only by a driver that does not freeze them before the instances exist, and a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
+                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; when the object cap cut the walk, the holder is larger than the cap and no driver reads it all (the size of the holder is the reading); in Python, objects that were frozen with gc.freeze while an instance of the class was alive are read only by a driver that does not freeze after it builds instances (a freeze before any instance existed hides nothing), and a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
             }
         }
     }
@@ -435,7 +439,9 @@ pub enum ProbeTarget {
         /// Attribute name.
         attr: String,
     },
-    /// A Python attribute path such as `ReportBuilder.category_totals`.
+    /// A Python attribute path such as `ReportBuilder.category_totals`. When the class does not
+    /// hold the last name as a value (a field its base class or decorator moved to the
+    /// instances), the probe reads the field from the live instances of the class instead.
     PyAttr {
         /// Module name.
         module: String,
@@ -472,6 +478,27 @@ pub enum ProbeTarget {
         /// Field name.
         field: String,
     },
+}
+
+impl ProbeTarget {
+    /// The `(module, class, attr)` of a probe the Python agent can read from the live
+    /// instances of a class: a `py-instance` target, and a `py-attr` target with a dotted
+    /// qualname (whose class may not hold the name as a value). `None` for any other target.
+    /// The path the agent names in its lines is `module.class.attr` for both.
+    pub fn instance_shape(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::PyInstance {
+                module,
+                qualname,
+                attr,
+            } => Some((module, qualname, attr)),
+            Self::PyAttr { module, qualname } => {
+                let (class, attr) = qualname.rsplit_once('.')?;
+                Some((module, class, attr))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One holder probe.
@@ -2044,6 +2071,19 @@ mod tests {
             "{}",
             partial.advice()
         );
+        // The freeze rule is exact: a freeze while an instance was alive hides it, one before any
+        // instance existed hides nothing; the advice is no blanket ban on freezing.
+        assert!(
+            partial
+                .advice()
+                .contains("while an instance of the class was alive")
+                && partial
+                    .advice()
+                    .contains("a freeze before any instance existed hides nothing")
+                && !partial.advice().contains("before the instances exist"),
+            "{}",
+            partial.advice()
+        );
         let cause = WiringCause::of_detail(
             "probe P1 found no live instance of pkg.m.Cache at any checkpoint",
         );
@@ -2059,6 +2099,39 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(back, py);
+    }
+
+    // A `py-attr` with a dotted name is read from the instances when its class does not hold the
+    // value, so it has the shape of an instance probe: the same path, its parent as the class.
+    #[test]
+    fn an_instance_shape_is_a_py_instance_or_a_dotted_py_attr_and_nothing_else() {
+        let inst = ProbeTarget::PyInstance {
+            module: "pkg.m".into(),
+            qualname: "Outer.Cache".into(),
+            attr: "items".into(),
+        };
+        assert_eq!(
+            inst.instance_shape(),
+            Some(("pkg.m", "Outer.Cache", "items"))
+        );
+        let dotted = ProbeTarget::PyAttr {
+            module: "pkg.m".into(),
+            qualname: "Outer.Cache.items".into(),
+        };
+        assert_eq!(
+            dotted.instance_shape(),
+            Some(("pkg.m", "Outer.Cache", "items"))
+        );
+        let bare = ProbeTarget::PyAttr {
+            module: "pkg.m".into(),
+            qualname: "ITEMS".into(),
+        };
+        assert_eq!(bare.instance_shape(), None);
+        let global = ProbeTarget::PyGlobal {
+            module: "pkg.m".into(),
+            name: "ITEMS".into(),
+        };
+        assert_eq!(global.instance_shape(), None);
     }
 
     /// The set-up body of every runtime's driver template is what the model writes after the

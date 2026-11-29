@@ -127,6 +127,17 @@ impl SiteKind {
     }
 }
 
+/// Code that runs only on another operating system than the census ran on.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct OtherOs {
+    /// The systems the code can run on (`windows`, `linux`, `macos`).
+    pub only_on: Vec<String>,
+    /// The system the census ran on: the mark is read against it.
+    pub host: String,
+    /// The line that shows it, for example `imports msvcrt at its top level in src/pkg/con.py`.
+    pub signal: String,
+}
+
 /// One writer or remover site with what the syntax tree says of it.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct SiteFact {
@@ -226,6 +237,24 @@ pub struct HolderFacts {
     /// `thread-local` in the census: state of a class that keeps things per thread.
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_class: bool,
+    /// The code runs only on another operating system than the one the census ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_os: Option<OtherOs>,
+    /// Something outside the writer sites holds the holder's value under another name: it is
+    /// read as a bare right-hand side, passed as a call argument or returned. A whole-value
+    /// replacement can then still grow the object the other name points to.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub aliased: bool,
+    /// The writer sites (`file:line`, a subset of `writers`) that replace the whole value of
+    /// the holder without reading the old one: a fresh empty value, or a value built apart
+    /// from the holder and bound to it once, in a function that names the holder nowhere else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacing_sites: Vec<String>,
+    /// The writer sites (`file:line`, a subset of `writers`) that set a scoped value (a context
+    /// variable set with a token that a `finally` resets, a thread-local set that a `finally`
+    /// removes), so that the value is gone when the scope ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_sites: Vec<String>,
     /// The writer sites, one per entry of `writers`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writer_sites: Vec<SiteFact>,
@@ -283,6 +312,20 @@ impl HolderFacts {
         self.key_bounded |= other.key_bounded;
         self.unit |= other.unit;
         self.thread_class |= other.thread_class;
+        self.aliased |= other.aliased;
+        if other.other_os.is_some() {
+            self.other_os.clone_from(&other.other_os);
+        }
+        for (mine, theirs) in [
+            (&mut self.replacing_sites, &other.replacing_sites),
+            (&mut self.scoped_sites, &other.scoped_sites),
+        ] {
+            for s in theirs {
+                if !mine.contains(s) {
+                    mine.push(s.clone());
+                }
+            }
+        }
         for (mine, theirs) in [
             (&mut self.writer_sites, &other.writer_sites),
             (&mut self.remover_sites, &other.remover_sites),
@@ -363,5 +406,33 @@ mod tests {
             ..HolderFacts::default()
         });
         assert!(a.thread_class);
+    }
+
+    #[test]
+    fn merge_keeps_other_os() {
+        let mut a = HolderFacts::default();
+        let os = OtherOs {
+            only_on: vec!["windows".into()],
+            host: "linux".into(),
+            signal: "imports msvcrt at its top level in pkg/c.py".into(),
+        };
+        a.merge(&HolderFacts {
+            other_os: Some(os.clone()),
+            aliased: true,
+            replacing_sites: vec!["pkg/c.py:3".into()],
+            scoped_sites: vec!["pkg/c.py:9".into()],
+            ..HolderFacts::default()
+        });
+        assert_eq!(a.other_os, Some(os));
+        assert!(a.aliased);
+        assert_eq!(a.replacing_sites, ["pkg/c.py:3"]);
+        assert_eq!(a.scoped_sites, ["pkg/c.py:9"]);
+        // A merge adds, never drops, and does not list a site twice.
+        a.merge(&HolderFacts {
+            replacing_sites: vec!["pkg/c.py:3".into(), "pkg/c.py:5".into()],
+            ..HolderFacts::default()
+        });
+        assert_eq!(a.replacing_sites, ["pkg/c.py:3", "pkg/c.py:5"]);
+        assert!(a.other_os.is_some() && a.aliased);
     }
 }

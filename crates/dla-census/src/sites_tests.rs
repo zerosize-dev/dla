@@ -540,3 +540,160 @@ fn go_an_exported_method_of_an_unexported_type_counts_as_exported() {
     assert!(upper.exported, "{upper:?}");
     assert!(!lower.exported, "{lower:?}");
 }
+
+const REPLACE_PY: &str = "class Session:\n    def __init__(self):\n        self.tokens = {}\n        self.a = {}\n        self.b = {}\n        self.c = {}\n\n    def refresh(self, t):\n        new = {t: 1}\n        self.tokens = new\n\n    def mixed(self, t):\n        self.a = self._fresh()\n\n    def cow(self, t):\n        size = len(self.b)\n        self.b = {1: size}\n\n    def adopt(self, v):\n        self.c = v\n\nsession = Session()\n";
+
+/// The writer sites of a holder (all of them) and the ones that replace its whole value.
+fn replacing(es: &[CensusEntry], owner_end: &str) -> (Vec<String>, Vec<String>) {
+    let f = &entry(es, owner_end).facts;
+    (
+        f.writer_sites.iter().map(|s| s.site.clone()).collect(),
+        f.replacing_sites.clone(),
+    )
+}
+
+#[test]
+fn a_write_replaces_the_whole_value_only_when_nothing_else_in_the_function_names_the_holder() {
+    let es = entries(&[("pkg/s.py", REPLACE_PY)], Runtime::Python);
+    // `self.tokens = new`: a value built apart and bound once.
+    assert_eq!(
+        replacing(&es, "Session.tokens"),
+        (vec!["pkg/s.py:10".into()], vec!["pkg/s.py:10".into()])
+    );
+    // The right-hand side names `self`: it may read the old value.
+    assert_eq!(
+        replacing(&es, "Session.a"),
+        (vec!["pkg/s.py:13".into()], vec![])
+    );
+    // The function reads the holder elsewhere (`len(self.b)`): it does not build the value apart.
+    assert_eq!(
+        replacing(&es, "Session.b"),
+        (vec!["pkg/s.py:17".into()], vec![])
+    );
+    // A parameter: the caller keeps the object it passed.
+    assert_eq!(
+        replacing(&es, "Session.c"),
+        (vec!["pkg/s.py:20".into()], vec![])
+    );
+}
+
+#[test]
+fn a_holder_is_aliased_when_another_name_can_reach_its_value() {
+    let plain = "class Session:\n    def __init__(self):\n        self.tokens = {}\n\n    def refresh(self):\n        new = {1: 2}\n        self.tokens = new\n\n    def size(self):\n        return len(self.tokens)\n\nsession = Session()\n";
+    let es = entries(&[("pkg/s.py", plain)], Runtime::Python);
+    assert!(!entry(&es, "Session.tokens").facts.aliased);
+    for (what, extra) in [
+        (
+            "a bare right-hand side",
+            "    def grab(self):\n        t = self.tokens\n        t[1] = 2\n",
+        ),
+        (
+            "a call argument",
+            "    def hand(self):\n        fill(self.tokens)\n",
+        ),
+        (
+            "a return value",
+            "    def view(self):\n        return self.tokens\n",
+        ),
+    ] {
+        let src = plain.replace(
+            "\nsession = Session()\n",
+            &format!("\n{extra}\nsession = Session()\n"),
+        );
+        let es = entries(&[("pkg/s.py", &src)], Runtime::Python);
+        assert!(entry(&es, "Session.tokens").facts.aliased, "{what}");
+    }
+    // Another file counts too.
+    let other = "from pkg.s import session\nt = session.tokens\n";
+    let es = entries(&[("pkg/s.py", plain), ("pkg/u.py", other)], Runtime::Python);
+    assert!(entry(&es, "Session.tokens").facts.aliased);
+}
+
+fn scoped_sites(src: &str, rt: Runtime, file: &str, owner_end: &str) -> Vec<String> {
+    let es = entries(&[(file, src)], rt);
+    entry(&es, owner_end).facts.scoped_sites.clone()
+}
+
+#[test]
+fn a_context_variable_set_with_a_token_that_a_finally_resets_is_scoped() {
+    let head = "from contextvars import ContextVar\ncurrent = ContextVar('current')\n";
+    let case = |body: &str| {
+        scoped_sites(
+            &format!("{head}{body}"),
+            Runtime::Python,
+            "pkg/c.py",
+            "current",
+        )
+    };
+    // The set before the try, and inside it.
+    assert_eq!(
+        case(
+            "def handle(req):\n    tok = current.set(req)\n    try:\n        work()\n    finally:\n        current.reset(tok)\n"
+        ),
+        ["pkg/c.py:4"]
+    );
+    assert_eq!(
+        case(
+            "def handle(req):\n    try:\n        tok = current.set(req)\n        work()\n    finally:\n        current.reset(tok)\n"
+        ),
+        ["pkg/c.py:5"]
+    );
+    // A reset after the call, not in a finally: an error leaves the value set.
+    let no: [&str; 5] = [
+        "def handle(req):\n    tok = current.set(req)\n    work()\n    current.reset(tok)\n",
+        // A `return` between the set and the try.
+        "def handle(req):\n    tok = current.set(req)\n    if not req:\n        return\n    try:\n        work()\n    finally:\n        current.reset(tok)\n",
+        // No token bound.
+        "def handle(req):\n    current.set(req)\n    try:\n        work()\n    finally:\n        current.reset(tok)\n",
+        // The finally resets with another token.
+        "def handle(req):\n    tok = current.set(req)\n    try:\n        work()\n    finally:\n        current.reset(other)\n",
+        // The value is grown through `get()`, not set.
+        "def handle(req):\n    current.get().append(req)\n",
+    ];
+    for body in no {
+        assert!(case(body).is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn a_thread_local_set_that_a_finally_removes_is_scoped() {
+    let head = "package pkg;\npublic class Ctx {\n    static final ThreadLocal<Object> CTX = new ThreadLocal<>();\n";
+    let case = |body: &str| {
+        scoped_sites(
+            &format!("{head}{body}}}\n"),
+            Runtime::Jvm,
+            "pkg/Ctx.java",
+            "CTX",
+        )
+    };
+    assert_eq!(
+        case(
+            "    void run(Object c) {\n        CTX.set(c);\n        try {\n            work();\n        } finally {\n            CTX.remove();\n        }\n    }\n"
+        ),
+        ["pkg/Ctx.java:5"]
+    );
+    for body in [
+        "    void run(Object c) {\n        CTX.set(c);\n        work();\n        CTX.remove();\n    }\n",
+        "    void run(Object c) {\n        CTX.set(c);\n        if (c == null) {\n            return;\n        }\n        try {\n            work();\n        } finally {\n            CTX.remove();\n        }\n    }\n",
+    ] {
+        assert!(case(body).is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn a_right_hand_side_that_names_the_owner_object_is_not_a_replacement() {
+    // `this` is no parameter: only the name tells that `this.fresh()` may read the holder.
+    let src = "package pkg;\nimport java.util.*;\npublic class Registry {\n    private List<String> items = new ArrayList<>();\n    private List<String> other = new ArrayList<>();\n    void reload() {\n        this.items = this.fresh();\n    }\n    void swap() {\n        List<String> v = build();\n        this.other = v;\n    }\n}\n";
+    let es = entries(&[("pkg/Registry.java", src)], Runtime::Jvm);
+    assert_eq!(
+        replacing(&es, "Registry.items"),
+        (vec!["pkg/Registry.java:7".into()], vec![])
+    );
+    assert_eq!(
+        replacing(&es, "Registry.other"),
+        (
+            vec!["pkg/Registry.java:11".into()],
+            vec!["pkg/Registry.java:11".into()]
+        )
+    );
+}

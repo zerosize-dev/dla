@@ -8,7 +8,9 @@
 //!    {registration table, container field, static/global};
 //! 3. any other `detector:*` origin;
 //! 4. a census entry with writers (removers present, or another holder kind);
-//! 5. everything else.
+//! 5. everything else, and a census holder that [`unranked`] gives a reason for (code for
+//!    another operating system, a holder whose every write replaces its whole value, a value
+//!    set and taken away in one scope).
 //!
 //! A finding whose site is test, example, benchmark or documentation code is tier 6
 //! whatever else holds. Tiers 1 to 4 are eligible for the queue; 5 and 6 never are.
@@ -260,6 +262,63 @@ fn registration_is_own_writer(f: &Finding, a: &Annotation) -> bool {
             .any(|o| o.as_str() == "census")
 }
 
+/// Why a census holder is left out of the queue (tier 5): what the census read says that
+/// measuring it would find nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unranked {
+    /// The code runs only on another operating system than the census ran on.
+    OtherOs,
+    /// Every write replaces the whole value, reads nothing of the old one, and nothing else
+    /// holds the old value: the holder cannot accumulate.
+    Replaced,
+    /// Every write sets a scoped value that a `finally` takes away again.
+    Scoped,
+}
+
+/// The reason a finding is not ranked, when the census alone gives one. Only a finding whose
+/// every origin is the census can be unranked: a rule hit, a known leak pattern or a measured
+/// series keeps its tier. A holder with a site the census did not classify (a writer added by
+/// hand, a language without site facts) is never unranked by `Replaced` or `Scoped`.
+pub fn unranked(f: &Finding, annotation: Option<&Annotation>) -> Option<Unranked> {
+    let a = annotation?;
+    let census_only = std::iter::once(&f.origin)
+        .chain(&f.also_origins)
+        .all(|o| o.as_str() == "census");
+    if !census_only {
+        return None;
+    }
+    if a.facts.other_os.is_some() {
+        return Some(Unranked::OtherOs);
+    }
+    if a.facts.unit || a.facts.bound == Some(Bound::UnboundedCache) {
+        return None;
+    }
+    let sites = sites_of(
+        &a.facts.writer_sites,
+        &a.writers,
+        SiteKind::Insert,
+        a.facts.unit,
+    );
+    if sites.is_empty() {
+        return None;
+    }
+    let replaced = |s: &SiteFact| {
+        !a.facts.aliased
+            && matches!(s.kind, SiteKind::Reassign | SiteKind::Reset)
+            && a.facts.replacing_sites.contains(&s.site)
+    };
+    let scoped =
+        |s: &SiteFact| s.kind == SiteKind::Insert && a.facts.scoped_sites.contains(&s.site);
+    if !sites.iter().all(|s| replaced(s) || scoped(s)) {
+        return None;
+    }
+    Some(if sites.iter().any(scoped) {
+        Unranked::Scoped
+    } else {
+        Unranked::Replaced
+    })
+}
+
 /// The tier of a finding, 1 (strongest) to 6 (demoted), from the finding and its
 /// annotation only.
 pub fn tier(f: &Finding, annotation: Option<&Annotation>) -> u8 {
@@ -273,6 +332,9 @@ pub fn tier(f: &Finding, annotation: Option<&Annotation>) -> u8 {
     };
     if origins().any(|o| o.starts_with("known-leak:") || o.starts_with("detector:dla/")) {
         return 1;
+    }
+    if unranked(f, annotation).is_some() {
+        return 5;
     }
     let census = origins().any(|o| o == "census");
     let (writers, removers) = annotation.map_or((0, 0), |a| {
@@ -312,7 +374,7 @@ pub fn multi_origin_key(f: &Finding) -> u8 {
 }
 
 /// The text the report prints above the ranked findings.
-pub const TIER_NOTE: &str = "Suspected, static-only findings are ordered by a score: a sum of named weights for a DLA rule hit (stronger when the holder lives for the whole process or the rule is about a timer, task, listener or cache), a known leak pattern, a real container that is written by code that can run many times with a key from its caller and has no remover at the depth of the writer, plus a little when three or more functions add to the holder at run time (`w_many`, `w_many_lots`) and when every removal is a whole-container reset (`r_reset_only`), minus weights for holders that are not containers, are bounded or weak, or are only filled at start-up, and for a Go file in a directory of test helpers such as `spantest` (`go_support_dir`); `dla ledger list` prints each row's score and its three largest contributions. Ties keep the tier (1: a DLA rule or known leak pattern, 2: a census holder with writers and no removers, 3: another detector hit, 4: a census holder with writers that also has removers), then a finding raised by more than one origin first, then the ledger's order; a finding in test, example, mock, sample, demo or benchmark code is demoted below all of them.";
+pub const TIER_NOTE: &str = "Suspected, static-only findings are ordered by a score: a sum of named weights for a DLA rule hit (stronger when the holder lives for the whole process or the rule is about a timer, task, listener or cache), a known leak pattern, a real container that is written by code that can run many times with a key from its caller and has no remover at the depth of the writer, plus a little when three or more functions add to the holder at run time (`w_many`, `w_many_lots`) and when every removal is a whole-container reset (`r_reset_only`), minus weights for holders that are not containers, are bounded or weak, or are only filled at start-up, and for a Go file in a directory of test helpers such as `spantest` (`go_support_dir`); `dla ledger list` prints each row's score and its three largest contributions. Ties keep the tier (1: a DLA rule or known leak pattern, 2: a census holder with writers and no removers, 3: another detector hit, 4: a census holder with writers that also has removers, 5: not ranked: a census holder that the census reads as code for another operating system, as replaced whole by every write, or as set and reset in one scope, which `dla ledger list` names in `not_ranked`), then a finding raised by more than one origin first, then the ledger's order; a finding in test, example, mock, sample, demo or benchmark code is demoted below all of them.";
 
 /// Rule names (after `detector:dla/`) that are about a unit created per call or per object:
 /// a timer, task, goroutine, thread, handle, listener registration, cache decorator or the
@@ -902,6 +964,169 @@ mod tests {
 
     fn census_holder(holder: Holder) -> Finding {
         finding("census", &[], Some(holder), "pkg/a.py:1")
+    }
+
+    /// A holder whose every writer is a whole-value replacement at `sites`.
+    fn replaced_ann(sites: &[&str]) -> Annotation {
+        facts_ann(|h| {
+            h.container = Some(ContainerClass::Container);
+            h.writer_sites = sites
+                .iter()
+                .map(|s| site(s, SiteKind::Reassign, 0, "refresh"))
+                .collect();
+            h.replacing_sites = sites.iter().map(|s| (*s).to_owned()).collect();
+        })
+    }
+
+    #[test]
+    fn other_os_census_holder_is_tier_5() {
+        let f = census_holder(Holder::StaticGlobal);
+        let mut a = ann(2, 0);
+        assert_eq!(tier(&f, Some(&a)), 2);
+        a.facts.other_os = Some(crate::census::OtherOs {
+            only_on: vec!["windows".into()],
+            host: "linux".into(),
+            signal: "imports msvcrt at its top level in pkg/a.py".into(),
+        });
+        assert_eq!(tier(&f, Some(&a)), 5);
+        assert_eq!(unranked(&f, Some(&a)), Some(Unranked::OtherOs));
+        assert!(!eligible_tier(tier(&f, Some(&a))));
+    }
+
+    #[test]
+    fn other_os_with_a_detector_origin_keeps_its_tier() {
+        let mut a = ann(2, 0);
+        a.facts.other_os = Some(crate::census::OtherOs {
+            only_on: vec!["windows".into()],
+            host: "linux".into(),
+            signal: "x".into(),
+        });
+        // A rule hit or a known leak pattern is not the census alone.
+        let f = finding(
+            "detector:dla/py-unbounded-cache",
+            &["census"],
+            Some(Holder::StaticGlobal),
+            "pkg/a.py:1",
+        );
+        assert_eq!(tier(&f, Some(&a)), 1);
+        let f = finding(
+            "detector:semgrep/leaky",
+            &["census"],
+            Some(Holder::StaticGlobal),
+            "pkg/a.py:1",
+        );
+        // Census holder with writers and no removers: tier 2 as before.
+        assert_eq!(tier(&f, Some(&a)), 2);
+        let f = finding(
+            "known-leak:x",
+            &["census"],
+            Some(Holder::StaticGlobal),
+            "pkg/a.py:1",
+        );
+        assert_eq!(tier(&f, Some(&a)), 1);
+    }
+
+    #[test]
+    fn unranked_when_every_writer_replaces() {
+        let f = census_holder(Holder::ContainerField);
+        let a = replaced_ann(&["pkg/a.py:10", "pkg/a.py:20"]);
+        assert_eq!(unranked(&f, Some(&a)), Some(Unranked::Replaced));
+        assert_eq!(tier(&f, Some(&a)), 5);
+    }
+
+    #[test]
+    fn ranked_when_one_writer_does_not_replace() {
+        let f = census_holder(Holder::ContainerField);
+        let mut a = replaced_ann(&["pkg/a.py:10", "pkg/a.py:20"]);
+        a.facts.replacing_sites.pop();
+        assert_eq!(unranked(&f, Some(&a)), None);
+        assert_eq!(tier(&f, Some(&a)), 2);
+        // An insert among them: it adds to the holder.
+        let mut a = replaced_ann(&["pkg/a.py:10"]);
+        a.facts
+            .writer_sites
+            .push(site("pkg/a.py:30", SiteKind::Insert, 0, "add"));
+        a.writers.push("pkg/a.py:30".into());
+        a.facts.replacing_sites.push("pkg/a.py:30".into());
+        assert_eq!(unranked(&f, Some(&a)), None);
+    }
+
+    #[test]
+    fn an_aliased_or_unit_or_unbounded_holder_stays_ranked() {
+        let f = census_holder(Holder::ContainerField);
+        let mut a = replaced_ann(&["pkg/a.py:10"]);
+        a.facts.aliased = true;
+        assert_eq!(tier(&f, Some(&a)), 2);
+        let mut a = replaced_ann(&["pkg/a.py:10"]);
+        a.facts.unit = true;
+        assert_eq!(unranked(&f, Some(&a)), None);
+        let mut a = replaced_ann(&["pkg/a.py:10"]);
+        a.facts.bound = Some(Bound::UnboundedCache);
+        assert_eq!(unranked(&f, Some(&a)), None);
+        // No writers at all: nothing says it cannot accumulate.
+        let a = replaced_ann(&[]);
+        assert_eq!(unranked(&f, Some(&a)), None);
+        assert_eq!(unranked(&f, None), None);
+    }
+
+    #[test]
+    fn a_hand_added_writer_keeps_the_holder_ranked() {
+        let f = census_holder(Holder::ContainerField);
+        let mut a = replaced_ann(&["pkg/a.py:10"]);
+        // `dla ledger annotate --writer`: a plain site the census never classified.
+        a.writers.push("pkg/other.py:7".into());
+        assert_eq!(unranked(&f, Some(&a)), None);
+        assert_eq!(tier(&f, Some(&a)), 2);
+    }
+
+    #[test]
+    fn unranked_scoped() {
+        let f = census_holder(Holder::ThreadLocal);
+        let a = facts_ann(|h| {
+            h.writer_sites = vec![site("pkg/a.py:10", SiteKind::Insert, 0, "handle")];
+            h.scoped_sites = vec!["pkg/a.py:10".into()];
+        });
+        assert_eq!(unranked(&f, Some(&a)), Some(Unranked::Scoped));
+        assert_eq!(tier(&f, Some(&a)), 5);
+        // One site that is not scoped keeps it ranked.
+        let a = facts_ann(|h| {
+            h.writer_sites = vec![
+                site("pkg/a.py:10", SiteKind::Insert, 0, "handle"),
+                site("pkg/a.py:20", SiteKind::Insert, 1, "other"),
+            ];
+            h.scoped_sites = vec!["pkg/a.py:10".into()];
+        });
+        assert_eq!(unranked(&f, Some(&a)), None);
+    }
+
+    #[test]
+    fn a_detector_origin_keeps_the_tier() {
+        let a = replaced_ann(&["pkg/a.py:10"]);
+        let f = finding(
+            "detector:semgrep/leaky",
+            &["census"],
+            Some(Holder::ContainerField),
+            "pkg/a.py:1",
+        );
+        assert_eq!(tier(&f, Some(&a)), 2);
+        let f = finding(
+            "detector:dla/py-unbounded-cache",
+            &["census"],
+            Some(Holder::ContainerField),
+            "pkg/a.py:1",
+        );
+        assert_eq!(tier(&f, Some(&a)), 1);
+        // A detector hit with no census holder is tier 3 and stays there.
+        let f = finding("detector:semgrep/leaky", &[], None, "pkg/a.py:1");
+        assert_eq!(tier(&f, Some(&a)), 3);
+        // A measured series is not the census alone either.
+        let f = finding(
+            "growth-series",
+            &["census"],
+            Some(Holder::ContainerField),
+            "pkg/a.py:1",
+        );
+        assert_eq!(unranked(&f, Some(&a)), None);
     }
 
     fn names(f: &Finding, a: &Annotation) -> Vec<&'static str> {

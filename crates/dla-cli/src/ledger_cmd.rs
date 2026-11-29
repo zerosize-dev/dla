@@ -845,6 +845,7 @@ pub(crate) fn resolve_finding(
     refuse_leak_favored(ctx, &id, a.reason, loaded)?;
     if let Some(reason) = a.reason {
         refuse_target_pending(ctx, &id, reason, loaded)?;
+        refuse_env_unshown(ctx, &id, reason, loaded)?;
         refuse_unrun_harness(ctx, &id, reason, loaded)?;
         refuse_no_harness(ctx, &id, reason, loaded)?;
         if reason == UnresolvedReason::TimeBudget {
@@ -954,29 +955,29 @@ fn refuse_target_pending(
             ),
             if untracked {
                 format!(
-                    "the driver of {} with {}, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                    "the driver of {} with {}, then run again; or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined)",
                     m.harness,
                     cause.driver_needs()
                 )
             } else {
                 if cause == dla_core::harness::WiringCause::PathFailed {
                     format!(
-                        "a changed driver of {} that calls the code of the holder's writers, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        "a changed driver of {} that calls the code of the holder's writers, then run again; or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined)",
                         m.harness
                     )
                 } else if cause == dla_core::harness::WiringCause::Partial {
                     format!(
-                        "a cheaper driver of {} that lets the probe read all of the holder, then run again, or growth as the only reading of the target; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        "a cheaper driver of {} that lets the probe read all of the holder, then run again, or growth as the only reading of the target; or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined)",
                         m.harness
                     )
                 } else if cause == dla_core::harness::WiringCause::Unrecorded {
                     format!(
-                        "{} (the driver of {} is not the fix); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        "{} (the driver of {} is not the fix); or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined)",
                         cause.advice(),
                         m.harness
                     )
                 } else {
-                    "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+                    "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined)".to_owned()
                 }
             },
             if untracked {
@@ -989,9 +990,10 @@ fn refuse_target_pending(
                 )
             } else {
                 format!(
-                    "{}: {}; or dla ledger resolve {id} --as unresolved --reason env_unavailable --remedy \"<what it needs>\"",
+                    "{}: {}; or, after a run of {} failed, dla ledger resolve {id} --as unresolved --reason env_unavailable --remedy \"<what it needs>\"",
                     cause.not_measured(),
-                    cause.advice()
+                    cause.advice(),
+                    m.harness
                 )
             },
         ));
@@ -1006,11 +1008,13 @@ fn refuse_target_pending(
                 m.detail
             ),
             format!(
-                "a focus harness for {id} (dla harness gen --next gives the best-ranked missed candidates a harness of their own), or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)"
+                "a focus harness for {id} (dla harness gen --next gives the best-ranked missed candidates a harness of their own), or an unresolved reason that says what it needs (tool_missing, build_fails, privilege_declined; env_unavailable only after a run of {} failed)",
+                m.harness
             ),
             format!(
-                "{} (the focus batch: the best-ranked pending candidate was missed), fill the hooks so each unit calls the writer function of each target with a new key, dla harness run <H> --mode both, dla trend S<n>; or dla ledger resolve {id} --as unresolved --reason env_unavailable --remedy \"<what it needs>\"; or, when no driver can reach the {runtime} candidates at all, dla ledger resolve intake.workload --status unresolved --reason <env_unavailable|tool_missing|build_fails|privilege_declined> --remedy \"<text>\" --runtime {runtime} (that closes the queue of {runtime} only){}",
+                "{} (the focus batch: the best-ranked pending candidate was missed), fill the hooks so each unit calls the writer function of each target with a new key, dla harness run <H> --mode both, dla trend S<n>; or, after a run of {} failed, dla ledger resolve {id} --as unresolved --reason env_unavailable --remedy \"<what it needs>\"; or, when no driver can reach the {runtime} candidates at all, dla ledger resolve intake.workload --status unresolved --reason <env_unavailable|tool_missing|build_fails|privilege_declined> --remedy \"<text>\" --runtime {runtime} (that closes the queue of {runtime} only){}",
                 q.missed_command(id),
+                m.harness,
                 if m.verdict == dla_core::trend::Verdict::Unknown {
                     format!(". {id} read `unknown`: {}", dla_core::queue::NO_COVERAGE)
                 } else {
@@ -1028,6 +1032,79 @@ fn refuse_target_pending(
             "a workload whose units reach {id} (a harness that targets it, then dla trend), or the blocker of the {runtime} workload recorded"
         ),
         dla_core::queue::steps(q, &view.state.run_id),
+    ))
+}
+
+/// Refuses to close a ranked candidate with `env_unavailable` unless a run of a harness that
+/// declared it failed ([`gate::env_shown`]). The words are "a run of H failed": a broken driver
+/// fails a run too, and that passes. Not applicable (accepted): a run with no harness directory
+/// (an attach run), a closed queue (including a blocker recorded on `intake.workload`), and a
+/// finding that is not an eligible candidate of an open queue (an unranked finding, such as
+/// code for another system, is outside it).
+fn refuse_env_unshown(
+    ctx: &Ctx,
+    id: &FindingId,
+    reason: UnresolvedReason,
+    loaded: Option<&Loaded<'_>>,
+) -> Res<()> {
+    if reason != UnresolvedReason::EnvUnavailable || !has_harness_dir(&ctx.run_dir) {
+        return Ok(());
+    }
+    let own;
+    let view = match loaded {
+        Some(l) => l.view,
+        None => {
+            own = RunView::load_for(&ctx.run_dir, ctx.worker.as_deref())?;
+            &own
+        }
+    };
+    if !view.state.queue {
+        return Ok(());
+    }
+    let own_ranked;
+    let ranked: &[dla_core::queue::Ranked] = match loaded {
+        Some(l) => l.ranked,
+        None => {
+            own_ranked = dla_core::queue::ranked(view);
+            &own_ranked
+        }
+    };
+    let Some(r) = ranked
+        .iter()
+        .find(|r| &r.id == id && r.state == FindingState::Candidate && r.eligible())
+    else {
+        return Ok(());
+    };
+    let Some(runtime) = r.runtime.clone() else {
+        return Ok(());
+    };
+    let open = match loaded {
+        Some(l) => l.queues.iter().any(|q| q.runtime == runtime && q.open()),
+        None => dla_core::queue::open_queue(view, &runtime, ctx.worker.as_deref()).is_some(),
+    };
+    if !open {
+        return Ok(());
+    }
+    let Err(not) = gate::env_shown(view, id) else {
+        return Ok(());
+    };
+    let python = runtime == "python";
+    let run = not.harness().map_or("<H>".to_owned(), ToOwned::to_owned);
+    Err(Failure::refuse(
+        core_codes::ENV_NOT_SHOWN,
+        format!(
+            "{id} cannot be closed with {reason}: no run of a harness for it failed. {}.",
+            not.why()
+        ),
+        "a failed run of a harness that declared it, or a driver that reaches it",
+        format!(
+            "fill and run {run} (dla harness run {run} --mode both); if setup or every unit fails, the run records it and env_unavailable is accepted; if the unit ran and the code did not, a focus harness settles it as not reached{}",
+            if python {
+                "; for a per-connection object build the pair in setup (references/python.md, Connected pairs)"
+            } else {
+                ""
+            }
+        ),
     ))
 }
 
@@ -1149,8 +1226,9 @@ fn refuse_unrun_harness(
 /// Refuses to close `id` without exercising it (`no_harness`, `not_exercised`,
 /// `time_budget`) when its runtime has discovered entry points and no harness was ever
 /// generated, while the budget has room to make one. The blocker reasons
-/// (`env_unavailable`, `build_fails`, `tool_missing`, `privilege_declined`) and a blocker
-/// recorded on `intake.workload` are never refused. The same rule feeds the final gate
+/// (`build_fails`, `tool_missing`, `privilege_declined`) and a blocker recorded on
+/// `intake.workload` are never refused here (`env_unavailable` on a finding has its own check,
+/// [`refuse_env_unshown`]). The same rule feeds the final gate
 /// (`budget_left_unrevisited`).
 fn refuse_no_harness(
     ctx: &Ctx,

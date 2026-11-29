@@ -2918,9 +2918,11 @@ impl UnrunHarness {
 }
 
 /// True for the reasons that close a finding without exercising it: the ones the rule
-/// covers. `env_unavailable`, `build_fails`, `tool_missing` and `privilege_declined` name a
-/// blocker and are never refused. `inconclusive` is not here either: the ledger accepts it
-/// only when a measurement is tied to the finding's family, so something ran.
+/// covers. `build_fails`, `tool_missing` and `privilege_declined` name a blocker and are never
+/// refused here. `env_unavailable` on a finding is not covered by this rule either, but it has
+/// its own: it is accepted only after a run of a harness that declared the finding failed
+/// ([`env_shown`]). `inconclusive` is not here either: the ledger accepts it only when a
+/// measurement is tied to the finding's family, so something ran.
 pub fn closes_without_exercise(reason: UnresolvedReason) -> bool {
     match reason {
         UnresolvedReason::NoHarness
@@ -2932,6 +2934,101 @@ pub fn closes_without_exercise(reason: UnresolvedReason) -> bool {
         | UnresolvedReason::ToolMissing
         | UnresolvedReason::Inconclusive => false,
     }
+}
+
+/// Why a finding cannot be closed with `env_unavailable`: no run of a harness that declared it
+/// failed. The words say "a run failed", never "the environment is missing": a driver that is
+/// broken fails a run too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvNotShown {
+    /// No harness of the run declared the finding.
+    NoHarnessDeclared,
+    /// The harness declared it and was never run.
+    NeverRun(HarnessId),
+    /// The harness ran and recorded no failure; `read` is what its trend read for the finding.
+    RanWithoutFailure {
+        /// The harness.
+        harness: HarnessId,
+        /// The verdict its latest trend gave the finding (empty when no trend was read).
+        read: String,
+    },
+}
+
+impl EnvNotShown {
+    /// The harness the fix names, when one declared the finding.
+    pub fn harness(&self) -> Option<&str> {
+        match self {
+            Self::NoHarnessDeclared => None,
+            Self::NeverRun(h) | Self::RanWithoutFailure { harness: h, .. } => Some(h),
+        }
+    }
+
+    /// Why, in a few words.
+    pub fn why(&self) -> String {
+        match self {
+            Self::NoHarnessDeclared => "no harness declared it".to_owned(),
+            Self::NeverRun(h) => format!("{h} declared it and was never run"),
+            Self::RanWithoutFailure { harness, read } if read.is_empty() => {
+                format!("{harness} ran and recorded no failure")
+            }
+            Self::RanWithoutFailure { harness, read } => {
+                format!("{harness} ran and recorded no failure (it read {read})")
+            }
+        }
+    }
+}
+
+/// The failure a run recorded for a harness that declared `id`: `Ok` with what it recorded
+/// when one of them failed (its latest attempt failed, or every exit of its latest run was a
+/// bad one), else why none did. Pure: it reads the run directory and the view's trends.
+/// A harness that is a clone of another is skipped, as in the queue.
+pub fn env_shown(view: &RunView, id: &FindingId) -> Result<String, EnvNotShown> {
+    let Some(run_dir) = view.run_dir.as_deref() else {
+        return Err(EnvNotShown::NoHarnessDeclared);
+    };
+    let mut declaring: Vec<HarnessId> = Vec::new();
+    for (_, h) in harness_ids(run_dir) {
+        let Ok(m) = crate::harness::HarnessManifest::load(run_dir, &h) else {
+            continue;
+        };
+        if crate::harness::HarnessManifest::dir_in(run_dir, &h)
+            .join(crate::harness::CLONE_MARKER)
+            .is_file()
+        {
+            continue;
+        }
+        if m.targets.contains(id) {
+            declaring.push(h);
+        }
+    }
+    for h in &declaring {
+        if let Some(why) = crate::abort_rule::harness_failure(run_dir, h) {
+            return Ok(why);
+        }
+    }
+    let Some(last) = declaring.last() else {
+        return Err(EnvNotShown::NoHarnessDeclared);
+    };
+    let ran = |h: &HarnessId| view.series_harness.values().any(|x| x == h);
+    if let Some(never) = declaring.iter().find(|h| !ran(h)) {
+        return Err(EnvNotShown::NeverRun(never.clone()));
+    }
+    let read = view
+        .trends
+        .iter()
+        .rev()
+        .filter(|t| {
+            view.series_harness
+                .get(&t.series)
+                .is_some_and(|h| h == last)
+        })
+        .find_map(|t| t.targets.iter().find(|x| &x.finding == id))
+        .map(|x| x.verdict.as_str().to_owned())
+        .unwrap_or_default();
+    Err(EnvNotShown::RanWithoutFailure {
+        harness: last.clone(),
+        read,
+    })
 }
 
 /// The reasons that record a blocker on `intake.workload`. `inconclusive` is not one: it
@@ -3357,7 +3454,7 @@ impl NoHarness {
             format!("dla harness gen --lang {rt}, then dla harness run <H>")
         };
         format!(
-            "{make}. If no harness can be made, close the finding with the reason that names the blocker (build_fails, env_unavailable, tool_missing, privilege_declined), or record it once: dla ledger resolve intake.workload --status unresolved --reason <env_unavailable|tool_missing|build_fails|privilege_declined> --remedy \"<what blocks the harness>\" --runtime {rt} (that closes the queue of {rt} only). If only the user can unblock it (services, credentials, data), ask the user before closing the run."
+            "{make}. If no harness can be made, close the finding with the reason that names the blocker (build_fails, tool_missing, privilege_declined; env_unavailable only after a run of a harness that declared it failed), or record it once: dla ledger resolve intake.workload --status unresolved --reason <env_unavailable|tool_missing|build_fails|privilege_declined> --remedy \"<what blocks the harness>\" --runtime {rt} (that closes the queue of {rt} only). If only the user can unblock it (services, credentials, data), ask the user before closing the run."
         )
     }
 }
@@ -4111,6 +4208,31 @@ mod in_run_column_tests {
         // Everything after the step is the same text.
         let tail = |t: &str| t.split_once(". If no harness").unwrap().1.to_owned();
         assert_eq!(tail(&plain), tail(&with));
+    }
+
+    // The finding may be closed with a blocker reason when no harness can be made, but
+    // `env_unavailable` on a finding is accepted only after a failed run of its harness: the
+    // text must not list it with the reasons that are never refused. The workload route stays.
+    #[test]
+    fn the_no_harness_text_offers_env_unavailable_on_a_finding_only_after_a_failed_run() {
+        let n = NoHarness {
+            runtime: "python".into(),
+            entry_points: 3,
+            minutes_left: 50,
+            minutes_total: 60,
+            needs_driver: true,
+        };
+        let text = n.fix();
+        assert!(
+            text.contains("(build_fails, tool_missing, privilege_declined; env_unavailable only after a run of a harness that declared it failed)")
+                && !text.contains("(build_fails, env_unavailable,"),
+            "{text}"
+        );
+        assert!(
+            text.contains("--reason <env_unavailable|tool_missing|build_fails|privilege_declined>")
+                && text.contains("--runtime python (that closes the queue of python only)"),
+            "{text}"
+        );
     }
 }
 
@@ -5306,5 +5428,86 @@ mod stopped_series_tests {
         assert!(too_short_for_the_gate(&series(4, vec![])));
         assert!(!too_short_for_the_gate(&series(20, vec![])));
         assert!(too_short_for_the_gate(&series(20, vec![stopped])));
+    }
+}
+
+#[cfg(test)]
+mod env_shown_tests {
+    use super::*;
+    use crate::{
+        Ledger,
+        harness::{AttemptOutcome, HarnessAttempt, HarnessManifest},
+    };
+
+    fn manifest(id: &str, targets: &[u32]) -> HarnessManifest {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "runtime": "python", "mode": "driver",
+            "scratch": "x", "run": {"argv": ["x"], "cwd": "."},
+            "warmup": 1, "iterations": 8, "step": 1, "key_modes": ["fresh"],
+            "targets": targets.iter().map(|n| format!("F{n}")).collect::<Vec<_>>(),
+            "agent": "driver-python", "timeout_secs": 60,
+        }))
+        .unwrap()
+    }
+
+    fn view(dir: &std::path::Path) -> RunView {
+        let run =
+            crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc()).unwrap();
+        let mut v = RunView::new(run, Ledger::create(dir).unwrap(), None);
+        v.run_dir = Some(dir.to_path_buf());
+        v
+    }
+
+    fn attempt(dir: &std::path::Path, h: &str, outcome: AttemptOutcome) {
+        HarnessAttempt {
+            harness: h.into(),
+            started_at: HarnessAttempt::now(),
+            finished_at: HarnessAttempt::now(),
+            outcome,
+            reason: matches!(outcome, AttemptOutcome::Failed).then(|| "build_fails".to_owned()),
+            message: None,
+        }
+        .save(dir)
+        .unwrap();
+    }
+
+    // The gate for `env_unavailable` on a finding reads a failure a run recorded: with none, the
+    // answer says why (nothing declared it, or it never ran, or it ran and did not fail).
+    #[test]
+    fn a_failed_run_of_a_declaring_harness_shows_it_and_a_declaration_alone_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = FindingId::new(1);
+        // No harness at all.
+        let mut v = view(dir.path());
+        assert_eq!(env_shown(&v, &f1), Err(EnvNotShown::NoHarnessDeclared));
+        // H1 declares F2 only: F1 is declared by none.
+        manifest("H1", &[2]).save(dir.path()).unwrap();
+        assert_eq!(env_shown(&v, &f1), Err(EnvNotShown::NoHarnessDeclared));
+        // H2 declares F1 and was never run.
+        manifest("H2", &[1]).save(dir.path()).unwrap();
+        assert_eq!(
+            env_shown(&v, &f1),
+            Err(EnvNotShown::NeverRun("H2".to_owned()))
+        );
+        // H2 has a series and its attempt ran: no failure.
+        v.series_harness.insert("S1".into(), "H2".into());
+        attempt(dir.path(), "H2", AttemptOutcome::Ran);
+        let err = env_shown(&v, &f1).unwrap_err();
+        assert!(
+            matches!(&err, EnvNotShown::RanWithoutFailure { harness, .. } if harness == "H2"),
+            "{err:?}"
+        );
+        assert!(
+            err.why().contains("H2 ran and recorded no failure"),
+            "{err:?}"
+        );
+        // The latest attempt of H2 failed: shown.
+        attempt(dir.path(), "H2", AttemptOutcome::Failed);
+        let why = env_shown(&v, &f1).unwrap();
+        assert!(why.contains("H2") && why.contains("failed"), "{why}");
+        // A failure of a harness that did not declare F1 shows nothing for it.
+        attempt(dir.path(), "H2", AttemptOutcome::Ran);
+        attempt(dir.path(), "H1", AttemptOutcome::Failed);
+        assert!(env_shown(&v, &f1).is_err());
     }
 }

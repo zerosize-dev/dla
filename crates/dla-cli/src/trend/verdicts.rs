@@ -548,6 +548,18 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 ),
             );
         }
+        // A `py-attr` the agent read from the live instances (its class does not hold the value)
+        // says so when there was no instance to read: the same cause and remedy as an instance
+        // probe, never a failed path.
+        if let dla_core::harness::ProbeTarget::PyAttr { module, .. } = &p.target
+            && let Some((_, class, attr)) = p.target.instance_shape()
+            && let path = format!("{module}.{class}.{attr}")
+            && instance_read_said(inp, &path)
+            && let Some(v) =
+                instance_status_verdict(inp, f, &p.id, &m.id, &path, &format!("{module}.{class}"))
+        {
+            return v;
+        }
         // Python and Node: the agent says what each probe saw (`probe <path>: <status>`), outside the
         // column cap, so a failed read is told from a module that never loaded.
         if let Some(path) = status_path(&p.target)
@@ -803,14 +815,9 @@ fn partial_instance_verdict(
     mark: &str,
 ) -> Option<TargetVerdict> {
     m.probes.iter().find_map(|p| {
-        let dla_core::harness::ProbeTarget::PyInstance {
-            module,
-            qualname,
-            attr,
-        } = &p.target
-        else {
-            return None;
-        };
+        // A `py-attr` whose class does not hold the value is read from the instances too: the
+        // path is the same, and it has instance columns or an instance status line only then.
+        let (module, qualname, attr) = p.target.instance_shape()?;
         let path = format!("{module}.{qualname}.{attr}");
         let said = format!("probe {path}: {mark}");
         let has_col = probe_cols
@@ -855,12 +862,7 @@ fn instance_status_verdict(
     }
     // The class name the remedy uses is the last part of the qualified name.
     let short = class.rsplit('.').next().unwrap_or(class);
-    let frozen = if inp
-        .series
-        .limitations
-        .iter()
-        .any(|l| l.contains(PY_FROZEN_MARK))
-    {
+    let frozen = if said.iter().any(|w| w.contains(PY_FROZEN_MARK)) {
         "; objects frozen by gc.freeze are not scanned, so an instance among them is not read"
     } else {
         ""
@@ -897,6 +899,20 @@ fn instance_status_verdict(
     Some(unread_verdict(inp, f, own))
 }
 
+/// True when the agent said, for `path`, that it read from the live instances and found none
+/// (`no live instance of ...`) or never built the instance index at that point.
+fn instance_read_said(inp: &Inputs<'_>, path: &str) -> bool {
+    let prefix = format!("probe {path}: ");
+    inp.series
+        .limitations
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .any(|w| {
+            w.starts_with(dla_core::harness::PY_NO_INSTANCE_MARK)
+                || w.starts_with(dla_core::harness::PY_INSTANCE_UNBUILT_MARK)
+        })
+}
+
 /// The marker of the agent's limitation about objects hidden from the instance scan.
 const PY_FROZEN_MARK: &str = "objects are frozen (gc.freeze)";
 
@@ -904,15 +920,10 @@ const PY_FROZEN_MARK: &str = "objects are frozen (gc.freeze)";
 fn instance_probe_of(m: &HarnessManifest, path: &str) -> (String, String) {
     m.probes
         .iter()
-        .find_map(|p| match &p.target {
-            dla_core::harness::ProbeTarget::PyInstance {
-                module,
-                qualname,
-                attr,
-            } if format!("{module}.{qualname}.{attr}") == path => {
-                Some((p.id.clone(), format!("{module}.{qualname}")))
-            }
-            _ => None,
+        .find_map(|p| {
+            let (module, qualname, attr) = p.target.instance_shape()?;
+            (format!("{module}.{qualname}.{attr}") == path)
+                .then(|| (p.id.clone(), format!("{module}.{qualname}")))
         })
         .unwrap_or_default()
 }
@@ -921,20 +932,14 @@ fn instance_probe_of(m: &HarnessManifest, path: &str) -> (String, String) {
 /// `None` for any other column.
 fn instance_probe_path(m: &HarnessManifest, column: &str) -> Option<String> {
     let name = column.strip_prefix("probe:")?;
-    m.probes.iter().find_map(|p| match &p.target {
-        dla_core::harness::ProbeTarget::PyInstance {
-            module,
-            qualname,
-            attr,
-        } => {
-            let path = format!("{module}.{qualname}.{attr}");
-            (name == path
-                || [".instances", ".max", ".reachable", ".bytes"]
-                    .iter()
-                    .any(|s| name.strip_suffix(s) == Some(path.as_str())))
-            .then_some(path)
-        }
-        _ => None,
+    m.probes.iter().find_map(|p| {
+        let (module, qualname, attr) = p.target.instance_shape()?;
+        let path = format!("{module}.{qualname}.{attr}");
+        (name == path
+            || [".instances", ".max", ".reachable", ".bytes"]
+                .iter()
+                .any(|s| name.strip_suffix(s) == Some(path.as_str())))
+        .then_some(path)
     })
 }
 
@@ -954,11 +959,13 @@ fn instance_reading(inp: &Inputs<'_>, path: &str, growing: bool) -> Option<Strin
     let inst = values(inp.series, &format!("{base}.instances"));
     let lo = inst.iter().copied().fold(f64::MAX, f64::min);
     let hi = inst.iter().copied().fold(f64::MIN, f64::max);
+    // The mark is per path: another probe's frozen note says nothing about this one.
+    let own_prefix = format!("probe {path}: ");
     let frozen = inp
         .series
         .limitations
         .iter()
-        .any(|l| l.contains(PY_FROZEN_MARK));
+        .any(|l| l.starts_with(&own_prefix) && l.contains(PY_FROZEN_MARK));
     let mut text = if growing {
         // The number of instances moved by at least half of the sum's own factor: the growth
         // follows the instances, not one field.
@@ -2507,15 +2514,215 @@ mod tests {
         ]);
         assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
         assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::NoSize);
-        // Frozen objects are said in the detail of a read that found nothing.
+        // Frozen objects are said in the detail of a read that found nothing. CHANGED ON PURPOSE
+        // (round AD): the agent no longer writes one series-wide frozen line; the mark sits on the
+        // probe's own line, and only that probe's verdict says it (see
+        // `the_frozen_mark_is_read_per_path_not_from_any_line_of_the_series`).
         let v = run(&[
             "probe a.Reg._items: no live instance of a.Reg at this checkpoint: nothing measured",
-            "instance probes: 4 objects are frozen (gc.freeze) and are not scanned",
+            "probe a.Reg._items: objects are frozen (gc.freeze) and are not scanned",
         ]);
         assert!(
             v[0].detail.contains("frozen by gc.freeze"),
             "{}",
             v[0].detail
+        );
+    }
+
+    fn attr_probe() -> serde_json::Value {
+        json!([{"id": "P1", "finding": "F1", "site": "a.py:1",
+                "target": {"kind": "py-attr", "module": "a", "qualname": "Model.rows"}}])
+    }
+
+    // A `py-attr` whose class does not hold the value is read from the live instances: its
+    // columns are the instance probe's (sum, `.instances`, `.max`), and they read as one.
+    #[test]
+    fn a_py_attr_read_from_the_instances_reads_like_an_instance_probe() {
+        let s = scene();
+        let m = manifest(attr_probe(), &["F1"]);
+        let ramp =
+            |a: f64, step: f64| -> Vec<f64> { (0..9).map(|i| a + step * f64::from(i)).collect() };
+        // A flat sum over live instances that went from 1 to 3 is not `changed` by its side column.
+        let flat_over_three = || {
+            vec![
+                Col::gauge("probe:a.Model.rows", &[5.0; 9]),
+                Col::gauge(
+                    "probe:a.Model.rows.instances",
+                    &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+                ),
+                Col::gauge("probe:a.Model.rows.max", &[5.0; 9]),
+            ]
+        };
+        let v = verdicts(&s, &m, flat_over_three(), |c| tie(c, 1));
+        assert_eq!(v[0].verdict, Verdict::Constant, "{v:?}");
+        assert_eq!(v[0].column.as_deref(), Some("probe:a.Model.rows"));
+        assert!(
+            v[0].detail.contains("read over 1..3 live instances"),
+            "{}",
+            v[0].detail
+        );
+        // A partial read of the same path: not measured, with the instance text.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            flat_over_three(),
+            |c| tie(c, 1),
+            None,
+            &[
+                "probe a.Model.rows: partial read: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("a sum of part of the holder"),
+            "{}",
+            v[0].detail
+        );
+        // A growing sum still counts, and says what grew.
+        let v = verdicts(
+            &s,
+            &m,
+            vec![
+                Col::counter("probe:a.Model.rows", &ramp(10.0, 10.0)),
+                Col::counter("probe:a.Model.rows.instances", &[1.0; 9]),
+                Col::counter("probe:a.Model.rows.max", &ramp(10.0, 10.0)),
+            ],
+            |c| tie(c, 1),
+        );
+        assert_eq!(v[0].verdict, Verdict::Grew, "{v:?}");
+        assert!(
+            v[0].detail.contains("the field grew in one instance"),
+            "{}",
+            v[0].detail
+        );
+    }
+
+    // A `py-attr` that was read from the instances and found none says so with the instance
+    // remedy: not measured, never a failed path and never `not_loaded`.
+    #[test]
+    fn a_py_attr_with_no_live_instance_is_not_wired_with_the_keep_one_alive_remedy() {
+        use dla_core::harness::WiringCause;
+        let s = scene();
+        let m = manifest(attr_probe(), &["F1"]);
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("os.rss", &[5.0; 9])],
+            |_| {},
+            None,
+            &[
+                "probe a.Model.rows: no live instance of a.Model at this checkpoint: nothing measured",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(
+            WiringCause::of_detail(&v[0].detail),
+            WiringCause::NoInstance
+        );
+        assert!(
+            v[0].detail
+                .contains("keep an instance of Model alive until the last checkpoint")
+                && !v[0].detail.contains("attribute path failed")
+                && !v[0].detail.contains("dlaTrack"),
+            "{}",
+            v[0].detail
+        );
+        // The agent did not build its index at that point: not measured, never a miss.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("os.rss", &[5.0; 9])],
+            |_| {},
+            None,
+            &["probe a.Model.rows: instance index not built at this point: nothing measured"],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        // A class-read `py-attr` with a failed path keeps its own reading: the coverage speaks.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("os.rss", &[5.0; 9])],
+            |_| {},
+            None,
+            &[
+                "probe a.Model.rows: attribute path failed at 'Model': the class cannot be found at module level",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(
+            WiringCause::of_detail(&v[0].detail),
+            WiringCause::PathFailed
+        );
+    }
+
+    // The mark of frozen objects is read from the probe's own line: another probe's note says
+    // nothing about this one.
+    #[test]
+    fn the_frozen_mark_is_read_per_path_not_from_any_line_of_the_series() {
+        let s = scene();
+        let probes = json!([
+            {"id": "P1", "finding": "F1", "site": "a.py:1",
+             "target": {"kind": "py-instance", "module": "a", "qualname": "Reg", "attr": "_items"}},
+            {"id": "P2", "finding": "F2", "site": "a.py:1",
+             "target": {"kind": "py-instance", "module": "a", "qualname": "Pool", "attr": "_jobs"}},
+        ]);
+        let m = manifest(probes, &["F1", "F2"]);
+        let hidden = "probe a.Reg._items: partial read: objects are frozen (gc.freeze) and are not scanned, so an instance among them is not read; the sum may leave instances out";
+        let ramp = |step: f64| -> Vec<f64> { (0..9).map(|i| 10.0 + step * f64::from(i)).collect() };
+        let cols = vec![
+            Col::counter("probe:a.Reg._items", &ramp(10.0)),
+            Col::counter("probe:a.Reg._items.instances", &[1.0; 9]),
+            Col::counter("probe:a.Reg._items.max", &ramp(10.0)),
+            Col::counter("probe:a.Pool._jobs", &ramp(10.0)),
+            Col::counter("probe:a.Pool._jobs.instances", &[1.0; 9]),
+            Col::counter("probe:a.Pool._jobs.max", &ramp(10.0)),
+        ];
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols,
+            |cs| {
+                for c in cs {
+                    c.finding = Some(FindingId::new(if c.name.contains("Reg") { 1 } else { 2 }));
+                }
+            },
+            None,
+            &[hidden],
+        );
+        let of = |n: u32| v.iter().find(|x| x.finding == FindingId::new(n)).unwrap();
+        assert_eq!(of(1).verdict, Verdict::Grew, "{v:?}");
+        assert!(
+            of(1)
+                .detail
+                .contains("objects frozen by gc.freeze are not scanned"),
+            "{}",
+            of(1).detail
+        );
+        assert_eq!(of(2).verdict, Verdict::Grew, "{v:?}");
+        assert!(
+            !of(2).detail.contains("frozen"),
+            "the clean probe must not carry the other's mark: {}",
+            of(2).detail
+        );
+        // The same for a probe that read nothing: the other probe's mark is not its word.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("os.rss", &[5.0; 9])],
+            |_| {},
+            None,
+            &[
+                hidden,
+                "probe a.Pool._jobs: no live instance of a.Pool at this checkpoint: nothing measured",
+            ],
+        );
+        let of = |n: u32| v.iter().find(|x| x.finding == FindingId::new(n)).unwrap();
+        assert_eq!(of(2).verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            of(2).detail.contains("keep an instance of Pool alive")
+                && !of(2).detail.contains("frozen"),
+            "{}",
+            of(2).detail
         );
     }
 

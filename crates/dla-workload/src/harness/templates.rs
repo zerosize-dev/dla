@@ -112,6 +112,27 @@ mod tests {
         assert!(err.contains("@@DLA_Y@@"), "{err}");
     }
 
+    // The Python driver teaches the connected pair in comments. A comment that names `DLA-HOOK x:`
+    // or says "has not been filled in" would make a third hook or an unfilled one of it.
+    #[test]
+    fn the_python_driver_teaches_the_connected_pair_without_adding_a_hook() {
+        assert_eq!(hooks(PY_DRIVER), vec!["setup", "unit"]);
+        let lines: Vec<&str> = PY_DRIVER
+            .lines()
+            .filter(|l| l.contains("connected pair") || l.contains("Per-connection"))
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("daemon thread")) && lines.len() >= 2,
+            "{lines:?}"
+        );
+        for l in lines {
+            assert!(
+                !l.contains("DLA-HOOK") && !l.contains("has not been filled in"),
+                "{l}"
+            );
+        }
+    }
+
     #[test]
     fn empty_package_drops_the_line() {
         let t = "package @@DLA_PACKAGE@@;\n\nclass A {}\n";

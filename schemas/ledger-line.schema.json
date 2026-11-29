@@ -857,6 +857,10 @@
       "description": "Writers and removers found for a finding's holder, and its holder, owner, region and\nsite when none is recorded yet. It does not change the finding's state; the report lists\nthe sites under the finding.",
       "type": "object",
       "properties": {
+        "aliased": {
+          "description": "Something outside the writer sites holds the holder's value under another name: it is\nread as a bare right-hand side, passed as a call argument or returned. A whole-value\nreplacement can then still grow the object the other name points to.",
+          "type": "boolean"
+        },
         "also_origin": {
           "description": "Another origin that raised the same site (a DLA rule or analyzer hit and the census\nentry of one site are one finding); the finding lists it in `also_origins`.",
           "anyOf": [
@@ -945,6 +949,17 @@
             "null"
           ]
         },
+        "other_os": {
+          "description": "The code runs only on another operating system than the one the census ran on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OtherOs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "owner": {
           "description": "Owning field or container; applied only when the finding has no owner yet.",
           "type": [
@@ -1021,6 +1036,20 @@
               "type": "null"
             }
           ]
+        },
+        "replacing_sites": {
+          "description": "The writer sites (`file:line`, a subset of `writers`) that replace the whole value of\nthe holder without reading the old one: a fresh empty value, or a value built apart\nfrom the holder and bound to it once, in a function that names the holder nowhere else.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scoped_sites": {
+          "description": "The writer sites (`file:line`, a subset of `writers`) that set a scoped value (a context\nvariable set with a token that a `finally` resets, a thread-local set that a `finally`\nremoves), so that the value is gone when the scope ends.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "site": {
           "description": "`file:line` of the finding; applied only when the finding has no site yet.",
@@ -1408,6 +1437,32 @@
     "Origin": {
       "type": "string",
       "pattern": "^(census|growth-series|archetype-row|correlation|residual|verifier|hypothesis|detector:[^\\s:/]+/\\S+|known-leak:\\S+)$"
+    },
+    "OtherOs": {
+      "description": "Code that runs only on another operating system than the census ran on.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "The system the census ran on: the mark is read against it.",
+          "type": "string"
+        },
+        "only_on": {
+          "description": "The systems the code can run on (`windows`, `linux`, `macos`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "signal": {
+          "description": "The line that shows it, for example `imports msvcrt at its top level in src/pkg/con.py`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "only_on",
+        "host",
+        "signal"
+      ]
     },
     "OwnerCreation": {
       "description": "How instances of a holder's owner type come to exist.",

@@ -4479,6 +4479,153 @@ def unit(key):
     );
 }
 
+/// A driver-mode Python harness like `py_instance_run`, with one `py-attr` probe per dotted
+/// `qualname` of module `lib`.
+fn py_attr_run(lib_src: &str, unit: &str, qualnames: &[&str]) -> (Fx, RunOutput, SeriesFile) {
+    let fx = fixture("", &["python"], &[1]);
+    fs::write(fx.work.join("lib.py"), lib_src).unwrap();
+    let tmpl = fs::read_to_string(fx.agent.join("dla_harness.py")).unwrap();
+    let indent = |t: &str| t.replace('\n', "\n    ");
+    let driver = tmpl
+        .replace("@@DLA_STEP@@", "40")
+        .replace("@@DLA_WARMUP@@", "1")
+        .replace("@@DLA_ROUNDS@@", "8")
+        .replace("@@DLA_REPEAT@@", "50")
+        .replace(
+            "raise NotImplementedError(\"DLA-HOOK setup has not been filled in\")",
+            "import lib",
+        )
+        .replace(
+            "raise NotImplementedError(\"DLA-HOOK unit has not been filled in\")",
+            &indent(unit),
+        );
+    fs::create_dir_all(fx.hdir.join("driver")).unwrap();
+    fs::write(fx.hdir.join("driver/dla_harness.py"), driver).unwrap();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let envs = vec![(
+        s("PYTHONPATH"),
+        format!("{}{sep}{}", fx.agent.display(), fx.work.display()),
+    )];
+    let mut m = manifest(
+        Runtime::Python,
+        &[
+            "python3",
+            &fx.hdir.join("driver/dla_harness.py").to_string_lossy(),
+        ],
+        envs,
+        40,
+    );
+    m.mode = HarnessMode::Driver;
+    m.key_modes = vec![KeyMode::Fresh];
+    m.agent = AgentKind::DriverPython;
+    m.probes = qualnames
+        .iter()
+        .enumerate()
+        .map(|(i, q)| attr_probe(&format!("P{}", i + 1), "lib", q))
+        .collect();
+    write_manifest(&fx, &m);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let series = load(&fx, &out, 0);
+    (fx, out, series)
+}
+
+#[test]
+fn python_attr_probe_reads_a_field_a_base_class_moved_to_the_instances() {
+    if !have(&["python3"]) {
+        return;
+    }
+    // `Item.rows` is annotated in the class body, but the base class removes it from the class
+    // dictionary and every instance holds its own: a class read finds nothing, the instances do.
+    // `Shared.table` is a class value and is read through the class.
+    let lib = r#"
+class Model:
+    def __init_subclass__(cls):
+        for name in list(cls.__dict__.get("__annotations__", {})):
+            if name in cls.__dict__:
+                delattr(cls, name)
+    def __init__(self):
+        self.rows = {}
+class Item(Model):
+    rows: dict = {}
+class Shared:
+    table = {}
+_KEPT = []
+def unit(key):
+    if not _KEPT:
+        _KEPT.append(Item())
+    _KEPT[0].rows[key] = key
+    Shared.table[key] = key
+"#;
+    let (_fx, _out, series) = py_attr_run(
+        lib,
+        "import lib\nlib.unit(key)",
+        &["Item.rows", "Shared.table"],
+    );
+    let rows = "probe:lib.Item.rows";
+    let v: Vec<f64> = col_values(&series, rows).into_iter().flatten().collect();
+    assert_eq!(v.len(), 9, "every point reads the instance: {v:?}");
+    assert!(v.windows(2).all(|w| w[1] > w[0]), "{v:?}");
+    assert!(
+        col_values(&series, &format!("{rows}.instances"))
+            .iter()
+            .flatten()
+            .all(|n| *n == 1.0)
+    );
+    assert!(
+        !series
+            .limitations
+            .iter()
+            .any(|l| l.contains("attribute path failed")),
+        "{:?}",
+        series.limitations
+    );
+    // The class value is read through the class: no instance column, and it grows too.
+    assert!(
+        series
+            .column_index("probe:lib.Shared.table.instances")
+            .is_none()
+    );
+    assert!(passes(&series, "probe:lib.Shared.table"));
+}
+
+#[test]
+fn python_freeze_before_any_instance_existed_hides_nothing() {
+    if !have(&["python3"]) {
+        return;
+    }
+    // The driver freezes everything in its setup, before the library has made any instance. The
+    // instances the units make afterwards are not among the frozen objects: every point reads a sum.
+    let lib = r#"
+class Reg:
+    def __init__(self):
+        self._v = []
+_ALL = []
+def unit(key):
+    if not _ALL:
+        _ALL.append(Reg())
+    _ALL[0]._v.append(key)
+"#;
+    let (_fx, _out, series) = py_instance_run(
+        lib,
+        "import gc, lib\ngc.freeze()",
+        "import lib\nlib.unit(key)",
+        &[("Reg", "_v")],
+        &[],
+    );
+    let v = col_values(&series, "probe:lib.Reg._v");
+    assert_eq!(v.len(), 9, "{v:?}");
+    assert!(v.iter().all(Option::is_some), "{v:?}");
+    assert!(
+        !series
+            .limitations
+            .iter()
+            .any(|l| l.contains("objects are frozen (gc.freeze)") || l.contains("partial read")),
+        "{:?}",
+        series.limitations
+    );
+    assert!(passes(&series, "probe:lib.Reg._v"), "{v:?}");
+}
+
 #[test]
 fn python_instance_probe_of_a_late_instance_is_not_listed_as_unwired() {
     if !have(&["python3"]) {

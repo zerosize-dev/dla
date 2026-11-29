@@ -48,6 +48,13 @@ jobs:
       - name: pytest for the Python test-loop tests
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      # The unit tests of the Python agent and of the test loop (plain unittest; test_dla_harness.py
+      # is a driver template that generated harnesses copy, not a test of this repository).
+      - name: Python agent unit tests
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m unittest discover -s harness/python -p 'test_agent_*.py'
+          python3 -m unittest discover -s harness/python -p 'test_pytest_loop_*.py'
       - name: Test
         run: cargo test --workspace --no-fail-fast
 

@@ -171,6 +171,187 @@ fn container_name(base: &str) -> bool {
     .is_match(base)
 }
 
+/// What a class-body annotation says of the name it declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ann {
+    /// `ClassVar[..]` or `Final[..]`: a class attribute, left to the value rule.
+    ClassLevel,
+    /// A collection: it can grow.
+    Container,
+    /// `str`, `bytes`, `tuple`: it grows only when something rebinds it to a longer value.
+    Text,
+    /// One value with no growth shape (a number, a flag, a time, a path, a callable).
+    Scalar,
+    /// Any other class name.
+    Other,
+}
+
+/// The parts of `text` between top-level `sep` characters (brackets nest).
+fn split_top(text: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut from) = (0i32, 0usize);
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(&text[from..i]);
+                from = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[from..]);
+    out
+}
+
+/// The last dotted segment of the name before the first `[`.
+fn annotation_name(t: &str) -> &str {
+    let head = t.split('[').next().unwrap_or(t).trim();
+    head.rsplit('.').next().unwrap_or(head).trim()
+}
+
+/// The annotation without `Optional[..]`, `X | None`, `Union[X, None]` and `Annotated[X, ..]`.
+fn strip_annotation(text: &str) -> &str {
+    let mut t = text.trim().trim_matches(['"', '\'']).trim();
+    for _ in 0..6 {
+        let alts: Vec<&str> = split_top(t, '|')
+            .into_iter()
+            .map(str::trim)
+            .filter(|p| *p != "None")
+            .collect();
+        if alts.len() == 1 && alts[0] != t {
+            t = alts[0];
+            continue;
+        }
+        let name = annotation_name(t);
+        let inner = t
+            .find('[')
+            .and_then(|i| t.strip_suffix(']').map(|u| &u[i + 1..]));
+        match (name, inner) {
+            ("Optional" | "Annotated", Some(i)) => {
+                t = split_top(i, ',')[0].trim();
+            }
+            ("Union", Some(i)) => {
+                let Some(x) = split_top(i, ',')
+                    .into_iter()
+                    .map(str::trim)
+                    .find(|p| *p != "None")
+                else {
+                    return t;
+                };
+                t = x;
+            }
+            _ => return t,
+        }
+    }
+    t
+}
+
+/// Classifies the annotation of a class-body name by its root type.
+fn annotation_holder(text: &str) -> Ann {
+    let t = strip_annotation(text);
+    match annotation_name(t) {
+        "ClassVar" | "Final" => Ann::ClassLevel,
+        "dict" | "list" | "set" | "deque" | "defaultdict" | "OrderedDict" | "Counter"
+        | "ChainMap" | "Mapping" | "MutableMapping" | "Sequence" | "MutableSequence"
+        | "MutableSet" | "Dict" | "List" | "Set" | "Deque" | "DefaultDict" | "Queue"
+        | "SimpleQueue" | "bytearray" | "array" => Ann::Container,
+        "str" | "bytes" | "tuple" | "Tuple" => Ann::Text,
+        "int" | "float" | "bool" | "complex" | "Literal" | "datetime" | "date" | "time"
+        | "timedelta" | "Path" | "PurePath" | "Callable" | "Any" | "None" | "NoneType"
+        | "Decimal" => Ann::Scalar,
+        _ => Ann::Other,
+    }
+}
+
+/// The last dotted segment of a decorator (arguments stripped).
+fn decorator_name(d: &str) -> &str {
+    let t = d.trim().trim_start_matches('@').trim();
+    let head = t.split('(').next().unwrap_or(t);
+    head.rsplit('.').next().unwrap_or(head).trim()
+}
+
+/// What the class statement around a body says: `None` for a body that declares no
+/// holders (a typed mapping, a named tuple, a protocol, an enum), else whether it carries a
+/// dataclass-like decorator.
+fn class_shape(c: Node<'_>, src: &str) -> Option<bool> {
+    if let Some(sup) = c.child_by_field_name("superclasses") {
+        let mut w = sup.walk();
+        for b in sup.named_children(&mut w) {
+            if vocab::non_field_base().is_match(annotation_name(text(b, src))) {
+                return None;
+            }
+        }
+    }
+    let decorated = c.parent().filter(|p| p.kind() == "decorated_definition");
+    Some(decorated.is_some_and(|p| {
+        let mut w = p.walk();
+        p.named_children(&mut w)
+            .filter(|d| d.kind() == "decorator")
+            .any(|d| vocab::dataclass_decorator().is_match(decorator_name(text(d, src))))
+    }))
+}
+
+/// True when the file rebinds `.name` to something built from itself, or appends to it with
+/// `+=`: a text or tuple field that grows.
+fn grows_by_rebind(src: &str, name: &str) -> bool {
+    let n = regex::escape(name);
+    Regex::new(&format!(r"\.{n}\s*\+=|\.{n}\s*=[^=\n]*\.{n}\b")).is_ok_and(|r| r.is_match(src))
+}
+
+/// What to do with an annotated class-body name.
+#[derive(Debug, PartialEq, Eq)]
+enum Declared {
+    /// Not a holder.
+    Drop,
+    /// An instance field the source is confident of.
+    Field,
+    /// A class attribute: the value rule decides.
+    ClassAttr,
+}
+
+fn declared(
+    dataclass: bool,
+    ann: &str,
+    name: &str,
+    value: Option<Node<'_>>,
+    src: &str,
+) -> Declared {
+    let listed = value.and_then(|v| value_class(v, src, name, true, false));
+    let shape = annotation_holder(ann);
+    match shape {
+        Ann::ClassLevel => return Declared::ClassAttr,
+        Ann::Scalar => {
+            return if listed.is_some_and(|(k, _)| k == "container") {
+                Declared::ClassAttr
+            } else {
+                Declared::Drop
+            };
+        }
+        Ann::Text if listed.is_none() && !grows_by_rebind(src, name) => return Declared::Drop,
+        Ann::Other if !(link_name(name) || listed.is_some_and(|(k, _)| k == "instance")) => {
+            return Declared::Drop;
+        }
+        _ => {}
+    }
+    let field_call = value.is_some_and(|v| {
+        v.kind() == "call"
+            && matches!(
+                field_text(v, "function", src)
+                    .unwrap_or("")
+                    .rsplit('.')
+                    .next(),
+                Some("field" | "Field")
+            )
+    });
+    if value.is_none() || field_call || dataclass {
+        Declared::Field
+    } else {
+        Declared::ClassAttr
+    }
+}
+
 /// Enumerates the holders of one Python file.
 pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
     let src = cx.src();
@@ -179,14 +360,62 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
     let mut seen_attr: std::collections::HashSet<String> = std::collections::HashSet::new();
     visit(root, &mut |n| match n.kind() {
         "assignment" => {
-            let (Some(l), Some(r)) = (
-                n.child_by_field_name("left"),
-                n.child_by_field_name("right"),
-            ) else {
+            let Some(l) = n.child_by_field_name("left") else {
                 return;
             };
             let func = ancestors(n).find(|a| a.kind() == "function_definition");
             let class = ancestors(n).find(|a| a.kind() == "class_definition");
+            let value = n.child_by_field_name("right");
+            // A name declared in a class body: the annotation says whether it is a
+            // collection that instances hold, one value, or a class attribute.
+            if func.is_none()
+                && l.kind() == "identifier"
+                && let Some(c) = class
+            {
+                let Some(dataclass) = class_shape(c, src) else {
+                    return;
+                };
+                if let Some(t) = n.child_by_field_name("type") {
+                    let name = text(l, src);
+                    match declared(dataclass, text(t, src), name, value, src) {
+                        Declared::Drop => return,
+                        Declared::ClassAttr => {}
+                        Declared::Field => {
+                            let cp = class_path(n, src, Lang::Python);
+                            let owner_class = cp.rsplit('.').next().unwrap_or("");
+                            if !(cx.info.is_long_lived(owner_class)
+                                || cx.info.selfref.contains(owner_class))
+                            {
+                                return;
+                            }
+                            // The same name set again by `self.name = ..` is one holder.
+                            if !seen_attr.insert(format!("{cp}.{name}")) {
+                                return;
+                            }
+                            let scope = if name.starts_with('_') {
+                                Scope::File
+                            } else {
+                                Scope::Project
+                            };
+                            found.push(
+                                Raw::new(
+                                    "instance-field",
+                                    Holder::ContainerField,
+                                    Region::Heap,
+                                    &cx.file.rel,
+                                    line(n),
+                                    join_owner(&prefix, &format!("{cp}.{name}")),
+                                )
+                                .tracking(name, scope, true),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            let Some(r) = value else {
+                return;
+            };
             match (func, l.kind()) {
                 (None, "identifier") => {
                     let name = text(l, src);
@@ -492,5 +721,76 @@ mod tests {
         // The same constructors reached through an alias of the module are still listed.
         let r = listed("import zstandard as zs\ndef f():\n    return zs.ZstdCompressor(level=3)\n");
         assert_eq!(r.len(), 1, "{r:?}");
+    }
+
+    /// The class members the census lists (module-level instances are left out).
+    fn members(src: &str) -> Vec<String> {
+        run(src)
+            .iter()
+            .filter(|h| h.kind == "instance-field" || h.kind == "class-attr")
+            .map(|h| h.owner.clone())
+            .collect()
+    }
+
+    fn owners(src: &str, kind: &str) -> Vec<String> {
+        run(src)
+            .iter()
+            .filter(|h| h.kind == kind)
+            .map(|h| h.owner.clone())
+            .collect()
+    }
+
+    #[test]
+    fn confident_declared_fields_are_instance_fields_and_the_rest_are_not_listed() {
+        let src = "@dataclass\nclass O:\n    name: str\n    tags: list[str] = field(default_factory=list)\nclass P(Model):\n    meta: dict | None = Field(default=None)\n    hdr: str | None = None\nclass Q(Model):\n    items: dict\no = O()\np = P()\nq = Q()\n";
+        assert_eq!(
+            owners(src, "instance-field"),
+            ["pkg.reg.O.tags", "pkg.reg.P.meta", "pkg.reg.Q.items"]
+        );
+        assert!(owners(src, "class-attr").is_empty(), "{:?}", run(src));
+        // Every field is one holder of the kind `instance-field` and no other.
+        assert_eq!(members(src).len(), 3);
+    }
+
+    #[test]
+    fn class_attributes_and_bodies_that_declare_no_holders_stay_as_they_were() {
+        let src = "class R:\n    reg: dict[str, int] = {}\nclass R2:\n    ids: ClassVar[set[int]] = set()\nclass R3(Base):\n    cache: dict = {}\nr = R()\nr3 = R3()\n";
+        assert_eq!(
+            owners(src, "class-attr"),
+            ["pkg.reg.R.reg", "pkg.reg.R2.ids", "pkg.reg.R3.cache"]
+        );
+        assert!(owners(src, "instance-field").is_empty());
+        let none = "class T(TypedDict):\n    rows: list\n    extra: dict = {}\nclass Color(Enum):\n    ALL = []\n    seen: set = set()\nclass NT(NamedTuple):\n    items: list\nclass Pr(Protocol):\n    sink: list\nclass Pr2(Protocol[T]):\n    sink2: list = []\nt = T()\nc = Color()\n";
+        assert!(members(none).is_empty(), "{:?}", run(none));
+    }
+
+    #[test]
+    fn a_field_that_holds_one_value_is_dropped_and_a_text_field_needs_a_growth_shape() {
+        let src = "class S:\n    n: int = Field(default=0)\n    ok: bool\n    kind: Kind\n    code: str = Field(default='')\n    buf: str\n    buf2: str\n    def add(self, x):\n        self.buf += x\ns = S()\n";
+        assert_eq!(
+            owners(src, "instance-field"),
+            ["pkg.reg.S.code", "pkg.reg.S.buf"]
+        );
+        assert_eq!(members(src).len(), 2, "{:?}", run(src));
+        // A self-referential rebind counts as growth as well.
+        let rebind = "class S:\n    buf: str\n    def add(self, x):\n        self.buf = self.buf + x\ns = S()\n";
+        assert_eq!(owners(rebind, "instance-field"), ["pkg.reg.S.buf"]);
+        // A scalar annotation does not drop a name that is given a collection.
+        let kept = "class S:\n    n: int = []\ns = S()\n";
+        assert_eq!(owners(kept, "class-attr"), ["pkg.reg.S.n"]);
+    }
+
+    #[test]
+    fn a_declared_field_obeys_the_long_lived_gate_and_is_one_holder_with_its_self_assignment() {
+        // A result-shaped class is not long lived.
+        let gate = "class Parsed:\n    hits: list = field(default_factory=list)\n";
+        assert!(members(gate).is_empty(), "{:?}", run(gate));
+        // The body field and `self.tags = []` are one holder.
+        let one = "class W:\n    tags: list[str] = field(default_factory=list)\n    def __init__(self):\n        self.tags = []\nw = W()\n";
+        assert_eq!(owners(one, "instance-field"), ["pkg.reg.W.tags"]);
+        assert_eq!(members(one).len(), 1);
+        // A declaration that is dropped does not hide the name from `self.items = []`.
+        let dropped = "class V:\n    items: int = Field(default=0)\n    def __init__(self):\n        self.items = []\nv = V()\n";
+        assert_eq!(owners(dropped, "instance-field"), ["pkg.reg.V.items"]);
     }
 }

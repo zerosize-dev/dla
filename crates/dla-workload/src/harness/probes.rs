@@ -1322,6 +1322,38 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_instance_field_gives_one_instance_probe_and_no_attribute_probe() {
+        let d = tempfile::tempdir().unwrap();
+        let c = |kind: &str| Cand {
+            finding: None,
+            owner: "src.pkg.reg.Session.tags".to_owned(),
+            kind: kind.to_owned(),
+            site: "src/pkg/reg.py:5".to_owned(),
+        };
+        // The census gives a field declared in a class body the kind `instance-field`: the
+        // agent reads it from the live instances, so it is never also a class-attribute probe.
+        let (sp, _) = targets_for(d.path(), Runtime::Python, &c("instance-field"), false, None);
+        assert_eq!(
+            sp,
+            [ProbeTarget::PyInstance {
+                module: "pkg.reg".into(),
+                qualname: "Session".into(),
+                attr: "tags".into()
+            }]
+        );
+        assert!(!sp.iter().any(|t| matches!(t, ProbeTarget::PyAttr { .. })));
+        // A class attribute with a dotted name still gives the class-attribute probe.
+        let (sp, _) = targets_for(d.path(), Runtime::Python, &c("class-attr"), false, None);
+        assert_eq!(
+            sp,
+            [ProbeTarget::PyAttr {
+                module: "pkg.reg".into(),
+                qualname: "Session.tags".into()
+            }]
+        );
+    }
+
+    #[test]
     fn one_column_per_path_and_asked_instance_probes_are_read_first() {
         let inst = |class: &str| ProbeTarget::PyInstance {
             module: "pkg.reg".into(),

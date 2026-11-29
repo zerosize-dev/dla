@@ -1480,3 +1480,89 @@ fn python_reference_says_a_capture_run_may_end_its_series_early() {
         assert!(python.contains(want), "python.md lacks: {want}");
     }
 }
+
+/// Round AD, part one: the Python reference says a declared field is read from the live instances,
+/// how a text field is sized and when a freeze hides nothing.
+#[test]
+fn python_reference_says_a_declared_field_is_read_from_the_instances() {
+    let python =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "is read from the live instances",
+        "A text or bytes field is read by its length",
+        "Fields that are a number, a flag or an enum are not listed",
+        "Objects frozen before any instance of the class existed hide nothing",
+        "the series changes its source and the sum reads `partial read` from then on",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
+}
+
+/// Round AE: the late start of a capture, connected pairs, the detector pass and the
+/// `env_unavailable` rule are told in the references, and the old wording is gone.
+#[test]
+fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_unavailable_is_accepted()
+ {
+    let read = |p: &str| {
+        fs::read_to_string(root().join(p))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let refs = "skills/detect-leak-anywhere/references/";
+    let python = read(&format!("{refs}python.md"));
+    for want in [
+        "traces three rounds of a smaller set of files",
+        "## Connected pairs",
+        "run_coroutine_threadsafe",
+        "daemon=True",
+        "a warning before exit means the collector freed it",
+        "means something held it until shutdown",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
+    let stages = read(&format!("{refs}stages.md"));
+    let recovery = read(&format!("{refs}recovery.md"));
+    let jvm = read(&format!("{refs}jvm.md"));
+    for (name, text) in [("stages.md", &stages), ("recovery.md", &recovery)] {
+        assert!(
+            !text.contains("a target no driver can reach is given up with"),
+            "{name} still gives up a target no driver can reach on a bare env_unavailable"
+        );
+        assert!(!text.contains("a peer"), "{name} still names a peer");
+    }
+    assert!(
+        recovery.contains("accepted after a run of a harness that declared it failed"),
+        "recovery.md lacks the failed-run rule"
+    );
+    assert!(
+        stages.contains(
+            "env_unavailable` (after a run of a harness that declared the finding failed"
+        ),
+        "stages.md lacks the failed-run rule in the abort list"
+    );
+    assert!(
+        jvm.contains("after the run of the harness failed with the connection or startup error"),
+        "jvm.md lacks the failed-run rule"
+    );
+    // Code for another system is closed by the tool, not by the finding-level rule above.
+    assert!(
+        stages.contains("Code that exists only for another operating system"),
+        "stages.md lacks the other-system sentence"
+    );
+    assert!(
+        stages.contains("`close-rest` closes it `suspected_static_only` with `env_unavailable`"),
+        "stages.md lacks the close-rest closure of code for another system"
+    );
+    // The summary note says what a warning before exit and one at exit mean.
+    let note = read("crates/dla-cli/src/summarize/py_resources.rs");
+    assert!(
+        note.contains("a warning before exit means the object was collected: a missing close, not retained memory"),
+        "the ResourceWarning summary note lacks the collected sentence"
+    );
+}

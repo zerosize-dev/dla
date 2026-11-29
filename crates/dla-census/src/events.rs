@@ -36,6 +36,9 @@ pub struct Event {
     pub args: String,
     /// The right-hand side of an assignment.
     pub rhs: String,
+    /// The method called on the holder (`append`, `set`); empty for an assignment, an index
+    /// write, a send and the forms that are not a method call.
+    pub verb: String,
 }
 
 /// Verbs that read an element out of the holder and so deepen what follows.
@@ -181,6 +184,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                     depth: depth_of(depth),
                     args,
                     rhs: String::new(),
+                    verb: verb.to_owned(),
                 });
             }
             continue;
@@ -193,6 +197,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                 depth: 0,
                 args: String::new(),
                 rhs: String::new(),
+                verb: String::new(),
             });
             continue;
         }
@@ -202,6 +207,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                 depth: 0,
                 args: rest.get(2..).unwrap_or("").to_owned(),
                 rhs: String::new(),
+                verb: String::new(),
             });
             continue;
         }
@@ -216,6 +222,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                     depth: depth_of(depth),
                     args: rest.to_owned(),
                     rhs: String::new(),
+                    verb: String::new(),
                 });
             } else {
                 let d = if verb == "del" {
@@ -228,6 +235,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                     depth: depth_of(d),
                     args: rest.to_owned(),
                     rhs: String::new(),
+                    verb: String::new(),
                 });
             }
             continue;
@@ -242,6 +250,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                         depth: depth_of(depth - 1),
                         args: idx.clone(),
                         rhs,
+                        verb: String::new(),
                     });
                 } else {
                     out.push(Event {
@@ -249,6 +258,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                         depth: depth_of(depth - 1),
                         args: idx.clone(),
                         rhs,
+                        verb: String::new(),
                     });
                 }
             } else if depth == 0 {
@@ -272,6 +282,7 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                         String::new()
                     },
                     rhs,
+                    verb: String::new(),
                 });
             }
         }
