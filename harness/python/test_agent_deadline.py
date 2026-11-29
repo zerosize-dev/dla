@@ -115,6 +115,53 @@ def retention(files):
     return [(n, json.loads(files[n])) for n in names]
 
 
+class Forecast(unittest.TestCase):
+    def agent(self):
+        agent = load_agent()
+        agent._deadline_on = lambda: True
+        agent._traced = lambda: None
+        return agent
+
+    def test_the_heap_size_goes_with_the_dearest_block_reading(self):
+        agent = self.agent()
+        agent._traced = lambda: (100, 100)
+        agent._deadline_note("block", 5.0)
+        agent._traced = lambda: (1000, 1000)
+        agent._deadline_note("block", 1.0)  # cheaper, and taken at a bigger heap
+        self.assertEqual(agent._deadline["block"], 5.0)
+        self.assertEqual(agent._deadline["traced"], 100)
+        agent._traced = lambda: (400, 400)
+        self.assertEqual(agent._scale(), 4.0)
+
+    def test_the_probe_part_of_an_ordinary_checkpoint_has_no_instance_floor(self):
+        agent = self.agent()
+        os.environ["DLA_INSTANCE_SECS"] = "10"
+        self.addCleanup(os.environ.pop, "DLA_INSTANCE_SECS", None)
+        agent._instance_specs_cache = []
+        self.assertAlmostEqual(agent._part("probe"), 2.0 * agent._DEADLINE_MARGIN)
+        self.assertAlmostEqual(agent._probe_need(), 2.0 * agent._DEADLINE_MARGIN)
+        agent._instance_specs_cache = [("P1", "m", "C", "a")]
+        # An ordinary checkpoint keeps the measured reading; the last one counts the instance step
+        # at its most (the reads, then the shared walk time).
+        self.assertAlmostEqual(agent._part("probe"), 2.0 * agent._DEADLINE_MARGIN)
+        self.assertAlmostEqual(agent._probe_need(), 20.0 * agent._DEADLINE_MARGIN)
+
+    def test_a_cheap_instance_read_does_not_keep_back_the_whole_ceiling(self):
+        agent = self.agent()
+        os.environ["DLA_INSTANCE_SECS"] = "10"
+        self.addCleanup(os.environ.pop, "DLA_INSTANCE_SECS", None)
+        agent._instance_specs_cache = [("P1", "m", "C", "a")]
+        margin = agent._DEADLINE_MARGIN
+        # Nothing read yet: the ceiling.
+        self.assertAlmostEqual(agent._probe_need(), 20.0 * margin)
+        # A read that took 0.5 s: a few times that, not 20 s.
+        agent._deadline_note("instance", 0.5)
+        self.assertAlmostEqual(agent._probe_need(), 2.0 * margin)
+        # A dear read is still capped by the ceiling.
+        agent._deadline_note("instance", 30.0)
+        self.assertAlmostEqual(agent._probe_need(), 20.0 * margin)
+
+
 class ShouldStop(unittest.TestCase):
     def test_the_stop_rule_is_a_table(self):
         agent = load_agent()

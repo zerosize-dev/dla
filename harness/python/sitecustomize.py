@@ -543,17 +543,24 @@ def _is_stdlib_instance(value):
 
 
 def _module_probes(probe_id, modname, mod, deadline):
+    """The probes of a module's containers, and whether the deadline stopped the walk."""
     out = []
+    cut = False
     items = list(vars(mod).items())
     for name, value in items:
-        if len(out) >= _MODULE_NAME_CAP or time.monotonic() > deadline:
+        if len(out) >= _MODULE_NAME_CAP:
+            break
+        if time.monotonic() > deadline:
+            cut = True
             break
         if name.startswith("__") and name.endswith("__"):
             continue
         path = f"{modname}.{name}"
         if isinstance(value, _SKIP_TYPES + (types.FunctionType,)):
             if isinstance(value, type) and getattr(value, "__module__", None) in (modname, getattr(mod, "__name__", None)):
-                out.extend(_class_probes(probe_id, modname, value, deadline))
+                got, class_cut = _class_probes(probe_id, modname, value, deadline)
+                out.extend(got)
+                cut = cut or class_cut
             continue
         if isinstance(value, _CONTAINERS) or _is_cache(value):
             out.append(_record(probe_id, name, path, value))
@@ -561,7 +568,7 @@ def _module_probes(probe_id, modname, mod, deadline):
             rec = _record(probe_id, name, path, value)
             if rec["reachable"] is not None and rec["reachable"] > 1:
                 out.append(rec)
-    return out
+    return out, cut
 
 
 def _class_probes(probe_id, modname, cls, deadline):
@@ -569,12 +576,12 @@ def _class_probes(probe_id, modname, cls, deadline):
     out = []
     for attr, value in list(vars(cls).items()):
         if time.monotonic() > deadline:
-            break
+            return out, True
         if attr.startswith("__") and attr.endswith("__"):
             continue
         if isinstance(value, _CONTAINERS) or _is_cache(value):
             out.append(_record(probe_id, f"{cls.__qualname__}.{attr}", f"{modname}.{cls.__qualname__}.{attr}", value))
-    return out
+    return out, False
 
 
 def _resolve(root, dotted):
@@ -757,7 +764,7 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
     mod = _find_module(modname)
     cls = _class_of(mod, qualname) if mod is not None else None
     if cls is None:
-        base["error"] = f"attribute path failed: {modname} has no class named {qualname} at module level (a class made inside a function cannot be found): nothing measured"
+        base["error"] = f"attribute path failed: class {qualname} of {modname} cannot be found at module level (a class made inside a function has no import path): nothing measured"
         return base
     instances = []
     for t in _with_subclasses(cls):
@@ -859,6 +866,15 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
 
 
 
+def _holder_status(path, rec):
+    """The status line of a probe that read one holder: `ok`, or `partial read` when a limit cut
+    the walk (the count it holds is then the cap, never a reading of the holder)."""
+    error = rec.get("error") or ""
+    if error.startswith(("walk truncated", "walk stopped")):
+        return f"probe {path}: {_PARTIAL_MARK}: {error}, so the holder was not read to the end"
+    return f"probe {path}: ok"
+
+
 def _probes(limitations, instances=None):
     path = _env("DLA_HARNESS_PROBES")
     if path is None:
@@ -907,32 +923,43 @@ def _probes(limitations, instances=None):
                 out.append(_record(probe_id, modname, str(modname), None, "module not loaded by the workload at this checkpoint (a probe never imports it)"))
                 continue
             if kind == "pymodule":
-                found = _module_probes(probe_id, modname, mod, deadline)
+                found, walk_cut = _module_probes(probe_id, modname, mod, deadline)
                 out.extend(found)
-                if time.monotonic() > deadline:
+                if walk_cut:
                     statuses.append(f"probe {path}: {_PARTIAL_MARK}: the walk stopped at the deadline after {_PROBE_DEADLINE_S:.0f} s, so the holder was not read to the end")
                 elif found:
-                    statuses.append(f"probe {path}: ok")
+                    # A container whose own walk a limit cut counts the cap, not the container.
+                    cut_rec = next((r for r in found if str(r.get("error") or "").startswith(("walk truncated", "walk stopped"))), None)
+                    statuses.append(_holder_status(path, cut_rec if cut_rec is not None else {}))
                 else:
                     statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
             elif kind == "pyglobal":
                 name = target.get("name")
-                out.append(_record(probe_id, name, path, _resolve_path(mod, name)))
-                statuses.append(f"probe {path}: ok")
+                rec = _record(probe_id, name, path, _resolve_path(mod, name))
+                out.append(rec)
+                statuses.append(_holder_status(path, rec))
             elif kind == "pyattr":
                 qual = target.get("qualname")
-                out.append(_record(probe_id, qual, path, _resolve_path(mod, qual)))
-                statuses.append(f"probe {path}: ok")
+                rec = _record(probe_id, qual, path, _resolve_path(mod, qual))
+                out.append(rec)
+                statuses.append(_holder_status(path, rec))
             elif kind == "pyinstance":
                 if instances is None:
                     out.append(_record(probe_id, path, path, None, "instance index not built at this point: nothing measured"))
                 else:
+                    t_inst = time.monotonic()
                     out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations, instance_walk_deadline))
+                    _deadline_note("instance", time.monotonic() - t_inst)
         except _PathFailed as exc:
             statuses.append(f"probe {path}: attribute path failed at {exc.part!r}: {type(exc.cause).__name__}: {str(exc.cause)[:120]}")
         except BaseException as exc:
             if path is not None:
-                statuses.append(f"probe {path}: attribute path failed: {type(exc).__name__}: {str(exc)[:120]}")
+                # Only `_PathFailed` is a failed path. A resource limit may not repeat on a rerun
+                # (a partial read); any other fault is a read the probe could not make.
+                if isinstance(exc, (MemoryError, RecursionError)):
+                    statuses.append(f"probe {path}: {_PARTIAL_MARK}: {type(exc).__name__} stopped the read, so the holder was not read to the end")
+                else:
+                    statuses.append(f"probe {path}: could not read the field: {type(exc).__name__}: {str(exc)[:120]}")
             else:
                 out.append({"id": spec.get("id") if isinstance(spec, dict) else None, "name": None, "path": None, "size": None, "reachable": None, "bytes": None, "error": repr(exc)})
     for line in statuses:
@@ -2789,7 +2816,7 @@ def _heap_build(objs, base, counts, limitations, bound=None, why=None):
     if not raw:
         notes.append("values are not written: a dict key is shown as its type (DLA_RAW_VALUES=1 allows raw values)")
     sites = []
-    walk = {"kept": 0, "walked": 0, "not_walked": 0, "scanned": 0, "of": len(objs), "bound_secs": secs}
+    walk = {"kept": 0, "walked": 0, "not_walked": 0, "deadline_cut": 0, "scanned": 0, "of": len(objs), "bound_secs": secs}
     if why:
         walk["bound_why"] = why
         notes.append(
@@ -2854,6 +2881,9 @@ def _heap_build(objs, base, counts, limitations, bound=None, why=None):
                 walk["kept"] += len(kept)
                 walk["walked"] += entry["walked"]
                 walk["not_walked"] += not_walked
+                # Of those, the objects the time bound stopped (not the node cap): the only ones a
+                # longer time limit can change.
+                walk["deadline_cut"] = walk.get("deadline_cut", 0) + mine["timed_out"] + mine["partial"]
                 for key, n in mine.items():
                     tally[key] += n
                 sites.append(entry)
@@ -2906,10 +2936,11 @@ def _heap_build(objs, base, counts, limitations, bound=None, why=None):
 # captures that fit; a step left out is said in the record. Without DLA_KILL_AT nothing here acts.
 
 _DEADLINE_MARGIN = 1.25  # every cost is read at this share above what was measured
+_INSTANCE_GROWTH = 4.0  # the last checkpoint reads up to this many times the dearest instance read so far
 _DEADLINE_SLACK = 5.0  # seconds always kept back
 _DEADLINE_WALK_MIN = 10.0  # shortest bound the walk is given
 _deadline = {
-    "block": 0.0, "alloc": 0.0, "other": 0.0, "probe": 0.0, "walk": 0.0, "ckpt": 0.0,
+    "block": 0.0, "alloc": 0.0, "other": 0.0, "probe": 0.0, "walk": 0.0, "ckpt": 0.0, "instance": 0.0,
     "traced": 0, "rounds": [], "round_end": None, "stopped": None,
 }
 _series_end_pending = None
@@ -2938,11 +2969,13 @@ def _deadline_note(name, secs):
     """Remembers the dearest reading of a part of a checkpoint and the traced bytes then."""
     if not _deadline_on():
         return
-    if name == "block":
-        traced = _traced()
-        _deadline["traced"] = traced[0] if traced else 0
     if secs > _deadline[name]:
         _deadline[name] = secs
+        if name == "block":
+            # The heap size goes with the dearest reading, so the scale of a later heap is read
+            # against the heap that reading was taken at, not the latest one.
+            traced = _traced()
+            _deadline["traced"] = traced[0] if traced else 0
 
 
 def _prior():
@@ -2976,6 +3009,22 @@ def _part(name):
     return got * _DEADLINE_MARGIN * _scale()
 
 
+def _probe_need():
+    """The probe step of the LAST checkpoint, in seconds. It reads the most instances of the run, so no
+    earlier reading is a ceiling for it: the instance step can take its read time and then the shared
+    walk time (twice DLA_INSTANCE_SECS). An ordinary checkpoint keeps the measured `_part("probe")`."""
+    need = _part("probe")
+    if _instance_specs():
+        # The ceiling is twice DLA_INSTANCE_SECS. Once an instance read was measured, the last
+        # checkpoint (which reads more instances) is forecast at a few times the dearest one, up
+        # to that ceiling, so a cheap probe does not keep back the time of the ceiling.
+        ceiling = 2.0 * _instance_deadline_s()
+        seen = _deadline["instance"]
+        secs = ceiling if seen <= 0 else min(ceiling, max(1.0, _INSTANCE_GROWTH * seen))
+        need = max(need, secs * _DEADLINE_MARGIN * _scale())
+    return need
+
+
 def _walk_cost():
     """What the walk is expected to take: it grows with the heap as the block count does, up to its bound."""
     if "heap" not in _CAPTURE_KINDS:
@@ -2985,7 +3034,7 @@ def _walk_cost():
 
 def _steps_need(with_walk):
     """Seconds the parts of a last checkpoint take after the block count."""
-    need = _part("probe")
+    need = _probe_need()
     if "alloc" in _CAPTURE_KINDS:
         need += _part("alloc")
     if "histogram" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
@@ -3054,7 +3103,7 @@ def _walk_bound():
     if not _deadline_on():
         return full, None
     left = kill_left()
-    rest = _part("probe") + _DEADLINE_SLACK + max(_DEADLINE_SLACK, 0.02 * max(left, 0.0))
+    rest = _probe_need() + _DEADLINE_SLACK + max(_DEADLINE_SLACK, 0.02 * max(left, 0.0))
     if "alloc" in _CAPTURE_KINDS:
         rest += _part("alloc")
     if "histogram" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
@@ -3069,7 +3118,7 @@ def _step_fits(name, text, final, limitations):
         return True
     left = kill_left()
     need = _part(name)
-    keep = _part("probe") + _DEADLINE_SLACK
+    keep = _probe_need() + _DEADLINE_SLACK
     if need <= left - keep:
         return True
     limitations.append(

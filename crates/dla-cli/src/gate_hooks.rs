@@ -930,7 +930,7 @@ fn split_parked(missing: &[Missing]) -> (Vec<Missing>, Vec<Missing>) {
 fn parked_line(parked: &[Missing]) -> String {
     let ids: Vec<&str> = parked.iter().take(5).map(|m| m.id.as_str()).collect();
     format!(
-        "{} item(s) are left open and not asked for: the tool failed twice at each ({}{}). They stay in the report as not measured. Spend the time on the items below.",
+        "{} item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each ({}{}). They stay in the report as not measured. Spend the time on the items below.",
         parked.len(),
         ids.join(", "),
         if parked.len() > ids.len() {
@@ -1128,7 +1128,7 @@ fn stop_only_parked(run_dir: &Path, parked: &[Missing]) -> Result<HookOut, Strin
     let ids: Vec<String> = parked.iter().take(5).map(|m| m.id.clone()).collect();
     RunState::update(run_dir, |s| {
         s.stamp_stop(format!(
-            "{} only items the tool failed twice at are left: {}",
+            "{} only captures that wrote no usable file twice are left: {}",
             gate::STOP_BLOCKED_REASON,
             ids.join(", ")
         ));
@@ -1137,7 +1137,7 @@ fn stop_only_parked(run_dir: &Path, parked: &[Missing]) -> Result<HookOut, Strin
     .map_err(|e| format!("cannot update the run state: {e}"))?;
     Ok(HookOut {
         stdout: String::new(),
-        stderr: "dla gate: only items the tool failed twice at are left; the stop is allowed and the run is INCOMPLETE with them named".to_owned(),
+        stderr: "dla gate: only captures that wrote no usable file twice are left; the stop is allowed and the run is INCOMPLETE with them named".to_owned(),
         code: 0,
     })
 }
@@ -1528,7 +1528,7 @@ mod tests {
             "{reason}"
         );
         assert!(
-            reason.contains("1 item(s) are left open and not asked for: the tool failed twice at each (S1:capture)"),
+            reason.contains("1 item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each (S1:capture)"),
             "{reason}"
         );
         assert!(!reason.contains("- S1:capture"), "{reason}");
@@ -1556,7 +1556,7 @@ mod tests {
         let why = st.incomplete_reason.unwrap();
         assert!(
             why.starts_with(&format!(
-                "{} only items the tool failed twice at are left: S1:capture, S7:capture",
+                "{} only captures that wrote no usable file twice are left: S1:capture, S7:capture",
                 gate::STOP_BLOCKED_REASON
             )),
             "{why}"
@@ -1591,7 +1591,7 @@ mod tests {
         assert!(
             st.incomplete_reason
                 .unwrap()
-                .starts_with(&format!("{} only items", gate::STOP_BLOCKED_REASON))
+                .starts_with(&format!("{} only captures", gate::STOP_BLOCKED_REASON))
         );
     }
 

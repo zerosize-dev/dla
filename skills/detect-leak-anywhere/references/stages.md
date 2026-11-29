@@ -750,15 +750,29 @@ The growing columns of one capture summary (`dla summarize alloc-stack-diff`, ty
 
 A unit that calls the holder's own writer is read as `grown only by calling the registration function itself` only when the census says every writer site runs at start-up or in an initialiser. A writer the census does not read so (a handler, a function a run-time caller reaches with a key from a parameter) is a public entry: its growth through the driver is `reproduced through the public API`. With no census facts on the writer sites the trigger is `not checked`.
 
-### A probe that was never wired (`not_wired`)
+### A probe that read nothing of its holder (`not_wired`)
 
-`not_wired` is a reading of its own: a Go field probe read nothing. It is not a miss and not "not
-reached": the target was NOT MEASURED. It does not feed the two-driver rule. `dla trend` and the
+`not_wired` is a reading of its own: the probe read nothing, or only part, of the holder. It is not a
+miss and not "not reached": the target was NOT MEASURED. It does not feed the two-driver rule. `dla trend` and the
 queue never rescue it to `executed`; only an alloc-test of an absent site asks coverage. The
-detail says the cause. Untracked (`no tracked object of type`): call `dlaTrack(<your T>)` in setup of
-the same driver and run the harness again; `dla harness run` prints `PROBE NOT WIRED` first for the
-probes that have no column. No size (a map type with no length): the probe cannot read a size of that
-field kind; the target needs another reading (a site or a count column), not `dlaTrack`. No reason
-recorded: the probe read nothing and nothing said why; give no `dlaTrack` advice. A pending
-not-wired target goes to a focus batch, and two runs of different drivers that both read it
-`not_wired` settle it as unresolved, not measured, with its cause.
+detail says the cause, and each cause has its own fix (the same text as `references/recovery.md`):
+
+- Untracked (Go, `no tracked object of type`): call `dlaTrack(<your T>)` in setup of the same driver and
+  run the harness again; `dla harness run` prints `PROBE NOT WIRED` first for the probes that have no column.
+- No size (`could not read the field`): the probe cannot read a size of that field kind; the target
+  needs another reading (a site or a count column), not `dlaTrack` and not another driver.
+- No reason recorded: the probe read nothing and nothing said why; read the limitations of the run, and
+  give no `dlaTrack` advice.
+- Path failed (Python or Node, `attribute path failed`): the module loaded and the tool could not
+  resolve the holder's path. A run whose coverage shows a line that adds to the holder ran settles it
+  after one run (a class that cannot be found at module level needs it too); otherwise a changed driver
+  that calls the holder's writers is tried once.
+- No instance (Python instance probe): no live instance of the class existed at any checkpoint; keep one
+  alive until the last checkpoint.
+- Partial read (`partial read`): the probe read part of the holder (frozen objects, also when no instance
+  was found among the rest, a value with no length, a walk the object cap or the deadline cut). Growth of the
+  part counts; a flat part is not a reading. A cheaper driver may read all of it when the time limit cut the
+  read; frozen objects are read only by a driver that does not call `gc.freeze` before the instances exist.
+
+A pending not-wired target goes to a focus batch. Two runs of different drivers that both read it
+`not_wired` settle it as unresolved, not measured, with its cause (one run for the path cases above).

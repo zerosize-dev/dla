@@ -5063,6 +5063,8 @@ fn run_loaded(
         "driver_digest": dla_core::harness::driver_digest(&ctx.run_dir, &manifest.id),
         // The limit the run was made with: a parked capture asks again when it changes.
         "timeout_secs": opts.timeout_secs.unwrap_or(manifest.timeout_secs),
+        // A run made with a limit other than the harness's own never parks a capture item.
+        "timeout_override": opts.timeout_secs.is_some_and(|t| t != manifest.timeout_secs),
         "setup_digest": dla_core::harness::setup_digest(&ctx.run_dir, &manifest.id),
         "purpose": manifest.purpose.map(|p| p.as_str()),
         "varies": varies,

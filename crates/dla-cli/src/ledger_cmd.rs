@@ -964,6 +964,17 @@ fn refuse_target_pending(
                         "a changed driver of {} that calls the code of the holder's writers, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
                         m.harness
                     )
+                } else if cause == dla_core::harness::WiringCause::Partial {
+                    format!(
+                        "a cheaper driver of {} that lets the probe read all of the holder, then run again, or growth as the only reading of the target; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        m.harness
+                    )
+                } else if cause == dla_core::harness::WiringCause::Unrecorded {
+                    format!(
+                        "{} (the driver of {} is not the fix); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        cause.advice(),
+                        m.harness
+                    )
                 } else {
                     "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
                 }

@@ -1099,10 +1099,38 @@ pub fn focus_notes(
                 cause_of(m),
                 dla_core::harness::WiringCause::Untracked
                     | dla_core::harness::WiringCause::NoInstance
+                    | dla_core::harness::WiringCause::Partial
+                    | dla_core::harness::WiringCause::PathFailed
+                    | dla_core::harness::WiringCause::Unrecorded
             )
     }) {
         out.push(
-            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, it read only part of the holder, the tool could not resolve the holder's path, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them. A target whose path failed is asked once more with a driver that calls the code of its writers.".to_owned(),
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Unrecorded)
+    {
+        out.push(format!(
+            "Not measured: the probe of some targets read nothing in an earlier harness and no reason was recorded. {}; do not add dlaTrack for them.",
+            dla_core::harness::WiringCause::Unrecorded.advice()
+        ));
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::PathFailed)
+    {
+        out.push(
+            "Not measured: the tool could not resolve the holder's path of some targets in an earlier harness. Make this driver call the code of the holder's writers (named below); if the path still fails, the target settles as not measured. This is no dlaTrack fix.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Partial)
+    {
+        out.push(
+            "Not measured: the probe of some targets read only part of the holder in an earlier harness. If the time limit cut the read, make this driver cheaper (fewer or smaller units per round); if objects were frozen with gc.freeze, do not freeze before the instances exist. A part that still stays unread gives growth only, where a sum is written.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {
@@ -1375,7 +1403,48 @@ mod tests {
         let n = focus_notes(&part, &asked);
         assert!(
             n.iter()
-                .any(|x| x.contains("it read only part of the holder")),
+                .any(|x| x.contains("cheaper") && x.contains("read only part of the holder"))
+                && !n.iter().any(|x| x.contains("another reading")),
+            "{n:?}"
+        );
+        // A failed path has its own note: a driver that calls the writers, never another reading.
+        let mut pf = missed.clone();
+        pf.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items {}: no attribute",
+                    dla_core::harness::WIRING_PATH_FAILED_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&pf, &asked);
+        assert!(
+            n.iter().any(|x| x.contains("holder's path")
+                && x.contains("call the code of the holder's writers")
+                && x.contains("settles as not measured"))
+                && !n.iter().any(|x| x.contains("another reading")),
+            "{n:?}"
+        );
+        // No reason recorded has its own note, with the cause's own advice and no `another reading`.
+        let mut unrec = missed.clone();
+        unrec.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: "probe a.Reg._items read nothing and no reason was recorded".into(),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&unrec, &asked);
+        assert!(
+            n.iter().any(|x| x.contains("no reason was recorded")
+                && x.contains("read the limitations of the run"))
+                && !n.iter().any(|x| x.contains("another reading")),
             "{n:?}"
         );
         // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.

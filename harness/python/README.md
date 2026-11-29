@@ -135,16 +135,28 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     `max` the largest, and `reachable` and `bytes` come from one shared walk over the 2000 largest values
     (null when the walk was cut). Columns: `probe:<module>.<Class>.<attr>` and its `.instances`, `.max`,
     `.reachable`, `.bytes`. A point with no sum has no value for the column, never 0: no live instance
-    (limitation `no live instance of <module>.<Class> at this checkpoint`), none holds the attribute, a
+    (limitation `no live instance of <module>.<Class> at this checkpoint`; when objects are frozen and no
+    instance was found the line says `partial read: no instance of the class was found, and N objects are
+    frozen ...` instead: do not freeze before the instances exist), none holds the attribute, a
     property, a value with no length, a class not at module level, a read that passed `DLA_INSTANCE_SECS`
     (default 10 s: no sum is written, because a partial sum is the oldest instances and would read flat), or
     objects frozen by `gc.freeze` after instances were first read (some may be hidden for good). While any
     object is frozen, or when some instances hold a value that is not a built-in container (a `None` is an
     empty slot, not such a value), the sum is still written but the limitation `probe <path>: partial read:
     ...` says it left instances out: growth of that sum counts, a flat one is `not_wired`. The walks of the
-    values of all instance probes share one more `DLA_INSTANCE_SECS` after the reads; a walk that runs out leaves `reachable` and `bytes` empty. The limitation `instance probes: K objects are frozen (gc.freeze)
-    ...` says so for every record. A module probe whose walk hit its deadline says `partial read`, never
-    `attribute path failed`, even when it read a container before the cut. A probe kind
+    values of all instance probes share one more `DLA_INSTANCE_SECS` after the reads; a walk that runs out
+    leaves `reachable` and `bytes` empty. The limitation `instance probes: K objects are frozen
+    (gc.freeze) ...` says so for every record. A module probe whose walk hit its deadline says `partial read`, never
+    `attribute path failed`, even when it read a container before the cut. A global or class attribute whose
+    walk hit the object cap says `partial read` too (never `ok`): the count at the cap is no reading of the
+    holder, so the series leaves it out of the column. A class that is not at module level (made inside a
+    function, or bound later by code a driver did not call) says `attribute path failed: class ... cannot be found
+    at module level`: it settles after one run only when the coverage of that run shows the holder's writer lines
+    ran; otherwise a changed driver is asked once.
+  - Time: the instance step of the LAST checkpoint is forecast at most at twice `DLA_INSTANCE_SECS` (the reads, then the
+    shared walk time), and once an instance read was timed, at four times the dearest one so far (at least 1 s),
+    so one cheap probe does not keep back the whole ceiling; an ordinary checkpoint keeps the measured probe time, so `reserve_secs` does not grow
+    by that floor for every checkpoint left. A probe kind
     this agent does not know adds a limitation line.
   - `reachable`: iterative walk over `gc.get_referents` with an `id()` visited set, bounded at
     2,000,000 objects, `bytes` = sum of `sys.getsizeof`. Types, modules, code and frames are not

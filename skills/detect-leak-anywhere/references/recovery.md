@@ -262,12 +262,17 @@ driver's: the agent says in the limitations why (`probe <path>: ...`).
   path (a `src/` layout name, or an attribute the class does not have). When the coverage of that
   run shows a line that adds to the holder ran, one run settles the target as not measured. Without
   that proof the holder may be made by code the driver never called: one more run with a changed
-  driver that calls it is asked, then the target settles.
+  driver that calls it is asked, then the target settles. A class "cannot be found at module level"
+  is the same: it may be bound later by code the first driver never called.
+- "could not read the field": the module loaded and the probe could not read the holder (a value with
+  no length, an object whose state is private, an instance probe with no readable length); it needs
+  another reading (a site or a count column), not another driver.
 - "loaded, no container": the module holds no container the probe reads (a stdlib type, a kind
   with no size).
-- "partial read": the probe read only part of an instance holder (objects frozen with gc.freeze,
-  a value with no length, or a read the walk deadline cut). Growth of the part counts as growth; a
-  flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more.
+- "partial read": the probe read only part of a holder (instances frozen with gc.freeze, a value
+  with no length, or an instance or module walk the deadline cut). Growth of the part counts as growth; a
+  flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more when the time
+  limit cut the read; for frozen objects (also with no instance found) do not call `gc.freeze` before the instances exist.
 
 Only "module not loaded" is `not_loaded`: the workload did not import that module.
 
@@ -298,7 +303,8 @@ limit or ended by themselves; the item says which.
   explain stays unexplained; do not write it up as flat.
 - Spend the time on what the hook lists: the queue, the open growth, the findings.
 - A cut run is often a driver that is too slow for the time limit. A changed driver (shorter units,
-  another hook) asks again, and so does a later capture run that writes a file.
+  another hook), another mode or a new `timeout_secs` asks again, and so does a later capture run
+  that writes a file.
 - The open item of a parked heap residual can be left unresolved with the remedy "the capture could
   not be taken"; the report prints it as a limitation.
 - `dla run abort --blocker tool` is not for this while other work can be measured. It names a

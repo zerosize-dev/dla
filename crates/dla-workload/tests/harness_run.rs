@@ -3854,7 +3854,23 @@ fn the_run_record_names_the_drivers_that_hung_at_exit() {
     assert_eq!(v["hung_at_exit"], serde_json::json!(["p1-native"]), "{v}");
     // The limit and the modes of the run: a parked capture reads them.
     assert_eq!(v["timeout_secs"], 40, "{v}");
+    assert_eq!(v["timeout_override"], false, "{v}");
     assert!(v["modes"].is_array() && v["partial"].is_array(), "{v}");
+    // A run with another limit says so: a parked capture never counts it.
+    let o2 = run(
+        &fx.ctx,
+        "H1",
+        &RunOptions {
+            timeout_secs: Some(30),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    let first = o2.summary["series"][0].as_str().unwrap().to_owned();
+    let raw = fs::read_to_string(fx.hdir.join(format!("run-{first}.json"))).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v2["timeout_secs"], 30, "{v2}");
+    assert_eq!(v2["timeout_override"], true, "{v2}");
     // A driver stopped at the finish line is not a failed process: the runtime still counts
     // as run.
     let ev = fx.ctx.ledger().unwrap().evidence().last().unwrap().clone();

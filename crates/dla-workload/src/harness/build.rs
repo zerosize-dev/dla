@@ -365,10 +365,17 @@ pub fn build_series(
                 // sizes over the live instances; a record with no sum (no instance, or a read cut
                 // short) has no column at that point, never a 0 and never a partial sum.
                 let summed = probe.agg.as_deref() == Some("sum");
+                // A walk a limit cut counts the cap, not the holder: the count of reachable objects
+                // is left out of the column then (the agent says `partial read` for the path).
+                let cut = probe
+                    .error
+                    .as_deref()
+                    .is_some_and(dla_core::harness::is_walk_cut);
+                let reached = if cut { None } else { probe.reachable };
                 let primary = if summed {
                     probe.size
                 } else {
-                    probe.reachable.or(probe.size)
+                    reached.or(probe.size)
                 };
                 if primary.is_none() && (probe.bytes.is_none() || summed) {
                     if let Some(e) = &probe.error {
@@ -414,7 +421,7 @@ pub fn build_series(
                             put(&mut t, format!("{base}.{suffix}"), v);
                         }
                     }
-                } else if let (Some(_), Some(s)) = (probe.reachable, probe.size) {
+                } else if let (Some(_), Some(s)) = (reached, probe.size) {
                     put(&mut t, format!("{base}.size"), s);
                 }
                 if let Some(b) = probe.bytes {
@@ -986,6 +993,34 @@ mod tests {
         let s2 = build_series(&ctx(), &manifest(Runtime::Jvm), &params(), &plain);
         let i = s2.column_index("probe:shop.Cache.M").unwrap();
         assert_eq!(s2.columns[i].region, SeriesRegion::Heap);
+    }
+
+    #[test]
+    fn a_walk_a_limit_cut_never_puts_its_cap_in_the_column() {
+        let point = |k: u32, probe: serde_json::Value| {
+            pt(
+                f64::from(k),
+                json!({"dla_harness":1,"phase":"exit","pid":1,"runtime":"python",
+                "values":{"os.rss": 5e6},"probes":[probe]}),
+            )
+        };
+        let rec = |size: f64, reachable: f64, error: serde_json::Value| json!({"id":"P1","path":"pkg.CACHE","size":size,"reachable":reachable,"bytes":null,"error":error});
+        let pts = vec![
+            point(1, rec(10.0, 40.0, json!(null))),
+            // The walk hit the cap: `reachable` is the cap, the holder holds `size` entries.
+            point(
+                2,
+                rec(50.0, 1000.0, json!("walk truncated at 1000 objects")),
+            ),
+            point(3, rec(90.0, 1000.0, json!("walk stopped at the deadline"))),
+        ];
+        let s = build_series(&ctx(), &manifest(Runtime::Python), &params(), &pts);
+        let i = s.column_index("probe:pkg.CACHE").unwrap();
+        // The cut points read the length of the holder, never the cap.
+        assert_eq!(s.values(i), [Some(40.0), Some(50.0), Some(90.0)]);
+        // The side column of the sizes is written only where the walk finished.
+        let z = s.column_index("probe:pkg.CACHE.size").unwrap();
+        assert_eq!(s.values(z), [Some(10.0), None, None]);
     }
 
     #[test]

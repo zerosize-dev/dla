@@ -1233,6 +1233,22 @@ fn a_walk_the_time_limit_cut_is_a_cut_record_for_the_gate_whatever_share_it_miss
 }
 
 #[test]
+fn objects_a_node_cap_left_out_are_not_a_time_limit_cut_even_under_a_short_deadline() {
+    let p = Project::new();
+    // The run deadline shortened the bound, but the 35 objects not walked were stopped by the
+    // search cap (`deadline_cut` 0): more time would not change them.
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":5,"not_walked":35,"deadline_cut":0,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "limitations":[]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert!(r["result"].get("walk_cut").is_none(), "{r}");
+}
+
+#[test]
 fn a_walk_cut_by_the_agents_own_bound_is_no_walk_cut_record_for_the_gate() {
     let p = Project::new();
     let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[

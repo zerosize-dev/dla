@@ -89,6 +89,10 @@ struct WalkIn {
     walked: u64,
     #[serde(default)]
     not_walked: u64,
+    /// Of `not_walked`, the objects the time bound stopped. An agent that does not write it
+    /// leaves `None`: all of `not_walked` is read as the time bound's then.
+    #[serde(default)]
+    deadline_cut: Option<u64>,
     #[serde(default)]
     scanned: u64,
     #[serde(default)]
@@ -1084,16 +1088,16 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
             if holders.len() > n {
                 base.insert("more".into(), json!(holders.len() - n));
             }
-            // A walk the time limit cut, with any kept object not walked, is no complete record:
-            // the gate keeps the capture item open for it.
-            if let Some(w) = f
-                .walk
-                .as_ref()
-                .filter(|w| w.bound_why.as_deref() == Some("deadline") && w.not_walked > 0)
-            {
+            // A walk the time limit cut, with any kept object it stopped, is no complete record:
+            // the gate keeps the capture item open for it. Objects a node cap left out are not
+            // the time limit's.
+            if let Some((w, lost)) = f.walk.as_ref().and_then(|w| {
+                let lost = w.deadline_cut.unwrap_or(w.not_walked);
+                (w.bound_why.as_deref() == Some("deadline") && lost > 0).then_some((w, lost))
+            }) {
                 base.insert(
                         "walk_cut".into(),
-                        json!({"why": "deadline", "not_walked": w.not_walked, "kept": w.kept, "bound_secs": w.bound_secs}),
+                        json!({"why": "deadline", "not_walked": lost, "kept": w.kept, "bound_secs": w.bound_secs}),
                     );
             }
             if no_chain > 0 {

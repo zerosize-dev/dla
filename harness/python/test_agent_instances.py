@@ -153,6 +153,82 @@ class Holder(unittest.TestCase):
         self.assertEqual(len(said), 1, lims)
         self.assertTrue(said[0].startswith("probe synth_pkg: partial read: "), said)
 
+    def test_a_module_container_whose_walk_hit_the_object_cap_is_a_partial_read_not_ok(self):
+        import json
+        import tempfile
+
+        agent = self.agent
+        self.mod.BIG = {i: [i] for i in range(200)}
+        agent._MAX_OBJECTS = 20
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "probes.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "P2", "target": {"kind": "py-module", "module": "synth_pkg"}}], fh)
+            os.environ["DLA_HARNESS_PROBES"] = path
+            self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+            lims = []
+            agent._probes(lims)
+        said = [x for x in lims if x.startswith("probe synth_pkg: ")]
+        self.assertEqual(len(said), 1, lims)
+        self.assertTrue(said[0].startswith("probe synth_pkg: partial read: walk truncated"), said)
+
+    def _probe_with_faulty_record(self, exc):
+        import json
+        import tempfile
+
+        agent = self.agent
+        exec("A = {1: [1]}\n", self.mod.__dict__)
+
+        def boom(*args, **kwargs):
+            raise exc
+
+        agent._record = boom
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "probes.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "P3", "target": {"kind": "py-global", "module": "synth_pkg", "name": "A"}}], fh)
+            os.environ["DLA_HARNESS_PROBES"] = path
+            self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+            lims = []
+            agent._probes(lims)
+        return [x for x in lims if x.startswith("probe synth_pkg.A: ")]
+
+    def test_a_read_fault_that_is_not_a_failed_path_does_not_say_attribute_path_failed(self):
+        said = self._probe_with_faulty_record(TypeError("odd value"))
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0].startswith("probe synth_pkg.A: could not read the field: TypeError"), said)
+        self.assertNotIn("attribute path failed", said[0])
+
+    def test_a_resource_limit_during_a_probe_read_is_a_partial_read(self):
+        said = self._probe_with_faulty_record(MemoryError())
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0].startswith("probe synth_pkg.A: partial read: MemoryError"), said)
+
+    def test_a_module_read_to_the_end_is_ok_though_the_clock_passed_the_deadline_after_it(self):
+        import json
+        import tempfile
+
+        agent = self.agent
+        exec("A = {1: [1]}\n", self.mod.__dict__)
+        real = agent._record
+
+        def slow(*args, **kwargs):
+            time.sleep(0.3)  # the last name is read, then the deadline is past
+            return real(*args, **kwargs)
+
+        agent._record = slow
+        agent._PROBE_DEADLINE_S = 0.2
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "probes.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "P2", "target": {"kind": "py-module", "module": "synth_pkg"}}], fh)
+            os.environ["DLA_HARNESS_PROBES"] = path
+            self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+            lims = []
+            agent._probes(lims)
+        said = [x for x in lims if x.startswith("probe synth_pkg: ")]
+        self.assertEqual(said, ["probe synth_pkg: ok"], lims)
+
     def test_the_walks_of_all_instance_probes_share_one_budget(self):
         agent = self.agent
         a = self.mod.Cache()
@@ -164,6 +240,60 @@ class Holder(unittest.TestCase):
         self.assertIsNone(rec["reachable"])
         self.assertIn("walk stopped at the deadline", rec["error"])
         del a
+
+    def _probe_global_with_cap(self, cap):
+        import json
+        import tempfile
+
+        agent = self.agent
+        self.mod.BIG = {i: [i] for i in range(50)}
+        agent._MAX_OBJECTS = cap
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "probes.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "P4", "target": {"kind": "py-global", "module": "synth_pkg", "name": "BIG"}}], fh)
+            os.environ["DLA_HARNESS_PROBES"] = path
+            self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+            lims = []
+            out = agent._probes(lims)
+        return out, [x for x in lims if x.startswith("probe synth_pkg.BIG: ")]
+
+    def test_a_global_whose_walk_hit_the_object_cap_says_partial_read_never_ok(self):
+        out, said = self._probe_global_with_cap(20)
+        self.assertEqual(out[0]["size"], 50, "the length of the holder is still read")
+        self.assertTrue(out[0]["error"].startswith("walk truncated"), out[0])
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0].startswith("probe synth_pkg.BIG: partial read: walk truncated"), said)
+
+    def test_a_global_read_to_the_end_is_ok(self):
+        _out, said = self._probe_global_with_cap(1_000_000)
+        self.assertEqual(said, ["probe synth_pkg.BIG: ok"])
+
+    def test_a_class_made_inside_a_function_cannot_be_found_at_module_level_and_says_so(self):
+        agent = self.agent
+        exec("def make():\n    class Local:\n        pass\n    return Local\n", self.mod.__dict__)
+        lims = []
+        index = agent._instance_index(gc.get_objects(), lims)
+        rec = agent._instance_record("P1", "synth_pkg", "make.<locals>.Local", "items", index, time.monotonic() + 30, lims)
+        self.assertTrue(rec["error"].startswith("attribute path failed: class make.<locals>.Local of synth_pkg cannot be found at module level"), rec["error"])
+
+    def test_an_instance_probe_keeps_the_forecast_of_an_ordinary_checkpoint_near_the_one_without(self):
+        agent = self.agent
+        agent._deadline_on = lambda: True
+        agent._traced = lambda: None
+        os.environ["DLA_INSTANCE_SECS"] = "10"
+        self.addCleanup(os.environ.pop, "DLA_INSTANCE_SECS", None)
+        agent._instance_specs_cache = []
+        without = agent.reserve_secs(20)
+        ckpt_without = agent._ckpt_cost()
+        agent._instance_specs_cache = [("P1", "synth_pkg", "Cache", "items")]
+        with_spec = agent.reserve_secs(20)
+        # Only the last checkpoint reads the most instances: 19 ordinary ones do not take the floor.
+        self.assertEqual(agent._ckpt_cost(), ckpt_without)
+        floor = 2.0 * 10.0 * agent._DEADLINE_MARGIN
+        self.assertLess(with_spec - without, floor, (without, with_spec))
+        # The last checkpoint counts the read time and the shared walk time of the instance step.
+        self.assertGreaterEqual(agent._steps_need(False), floor)
 
     def test_the_probe_forecast_counts_the_instance_index(self):
         agent = self.agent

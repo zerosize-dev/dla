@@ -279,3 +279,90 @@ fn a_retention_record_whose_walk_was_cut_is_no_capture_for_the_remedy() {
         "{remedy}"
     );
 }
+
+#[test]
+fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_holder() {
+    // H1 read the holder through a partial sum (a flat column, verdict `not_wired`); H2 only ran
+    // the function (`executed`). The column of H1 is no flat reading, so H2's `executed` may not
+    // say the holder showed no growth.
+    let (r, f1) = run_with(None);
+    let id: FindingId = f1.parse().unwrap();
+    let verdict = |v: Verdict| TargetVerdict {
+        finding: id.clone(),
+        verdict: v,
+        column: None,
+        detail: "x".into(),
+        declared: true,
+        writers: vec![],
+    };
+    TrendReport {
+        schema_version: 1,
+        id: "T1".into(),
+        series: "S1".into(),
+        thresholds: GateThresholds::default(),
+        columns: vec![flat_column(
+            "probe:price_for.cache@shop/cache.py:4",
+            Some("F1"),
+            Some("shop/cache.py:4"),
+        )],
+        targets: vec![verdict(Verdict::NotWired)],
+    }
+    .save(&r.run_dir)
+    .unwrap();
+    let m: HarnessManifest = serde_json::from_value(json!({
+        "id": "H2", "runtime": "python", "mode": "driver",
+        "scratch": "x", "run": {"argv": ["x"], "cwd": "."},
+        "warmup": 1, "iterations": 8, "step": 1, "key_modes": ["fresh"],
+        "targets": [f1], "agent": "driver-python", "timeout_secs": 60,
+    }))
+    .unwrap();
+    m.save(&r.run_dir).unwrap();
+    fs::write(
+        r.run_dir.join("series/S2.json"),
+        json!({"id": "S2", "source": {"kind": "harness", "harness": "H2"},
+            "axis": "n", "columns": [], "points": []})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        r.run_dir.join("harness/H2/run-S2.json"),
+        json!({"series": ["S2"]}).to_string(),
+    )
+    .unwrap();
+    let mut l = Ledger::load(&r.run_dir).unwrap();
+    l.add_evidence(NewEvidence {
+        source: Source::Repo {
+            commit: "c".into(),
+            path: None,
+        },
+        tool: Tool {
+            name: "t".into(),
+            version: "1".into(),
+        },
+        authority: Authority::Test,
+        kind: EvidenceKind::Workload,
+        result: json!({"harness": "H2", "mode": "driver", "runtime": "python", "series": ["S2"]}),
+        raw: None,
+        coverage: EvidenceCoverage::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    drop(l);
+    TrendReport {
+        schema_version: 1,
+        id: "T2".into(),
+        series: "S2".into(),
+        thresholds: GateThresholds::default(),
+        columns: vec![],
+        targets: vec![verdict(Verdict::Executed)],
+    }
+    .save(&r.run_dir)
+    .unwrap();
+    r.ok(&["ledger", "close-rest"]);
+    let remedy = r.remedy_of(&f1);
+    assert!(
+        remedy.contains("its holder was not measured") && !remedy.contains("showed no growth"),
+        "{remedy}"
+    );
+}

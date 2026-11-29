@@ -1640,7 +1640,7 @@ fn blind_spots(out: &mut String, view: &RunView) {
     // subsection is written only when there is one.
     let parked = gate::parked_items(view);
     if !parked.is_empty() {
-        out.push_str("### Not measured: the tool failed twice\n\n");
+        out.push_str("### Not measured: a capture wrote no usable file in two runs\n\n");
         for (h, m) in parked {
             let _ = writeln!(out, "- {h}: {}: {}", m.id, inline(&m.description));
         }

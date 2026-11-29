@@ -287,12 +287,23 @@ enum HolderMeasured {
 /// a site or holder column (of a harness series or of a capture summary) at its site or at one of
 /// its writer lines. Whole-process columns are no measure of a holder.
 fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
-    let column = view.trends.iter().flat_map(|t| &t.columns).any(|c| {
-        c.finding.as_ref() == Some(&f.id)
-            || c.candidates.contains(&f.id)
-            || dla_core::grown::column_site(c)
-                .is_some_and(|site| dla_core::grown::finding_is_at_site(&view.ledger, f, site))
-    });
+    // A trend that read the finding `not_wired` (a partial sum, a cut walk, a series ended on
+    // purpose) has no flat reading of the holder: its columns are no measure of it.
+    let column = view
+        .trends
+        .iter()
+        .filter(|t| {
+            !t.targets
+                .iter()
+                .any(|v| v.finding == f.id && v.verdict == Verdict::NotWired)
+        })
+        .flat_map(|t| &t.columns)
+        .any(|c| {
+            c.finding.as_ref() == Some(&f.id)
+                || c.candidates.contains(&f.id)
+                || dla_core::grown::column_site(c)
+                    .is_some_and(|site| dla_core::grown::finding_is_at_site(&view.ledger, f, site))
+        });
     if column {
         return HolderMeasured::Column;
     }

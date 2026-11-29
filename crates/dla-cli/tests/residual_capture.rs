@@ -596,7 +596,7 @@ fn a_capture_the_tool_failed_at_twice_is_parked_not_asked_again_and_stays_in_the
     assert_eq!(st["complete"], false, "{st}");
     let md = String::from_utf8(base(r.dir.path()).arg("report").output().unwrap().stdout).unwrap();
     assert!(
-        md.contains("### Not measured: the tool failed twice"),
+        md.contains("### Not measured: a capture wrote no usable file in two runs"),
         "{md}"
     );
     assert!(md.contains("- H1: H1:residual-capture: "), "{md}");

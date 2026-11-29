@@ -438,6 +438,96 @@ fn a_not_wired_target_is_told_to_track_its_object_and_is_not_a_miss() {
         "{}",
         o.text
     );
+    // A partial read: a cheaper driver may read all of it, so the fix is no other reading.
+    set_detail("probe P1 (shop.m.C.f) partial read: the walk stopped at the deadline");
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        o.text.contains("cheaper driver")
+            && !o.text.contains("count column")
+            && !o.text.contains("dlaTrack"),
+        "{}",
+        o.text
+    );
+    // A failed path: a driver that calls the code of the holder's writers, no other reading.
+    set_detail("probe P1 (shop.m.C.f) attribute path failed at 'x': AttributeError");
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        o.json["error"]["missing"]
+            .as_str()
+            .unwrap()
+            .contains("a changed driver of")
+            && o.text.contains("calls the code of the holder's writers")
+            && !o.text.contains("count column")
+            && !o.text.contains("dlaTrack"),
+        "{}",
+        o.text
+    );
+    // No reason recorded: the fix is the cause's own advice (read the limitations), the same
+    // text the queue line and the view give; never another driver and never another reading.
+    set_detail("probe P1 (shop.m.C.f) read nothing and no reason was recorded");
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        o.text
+            .contains("read the limitations of the run for why the probe read nothing")
+            && !o.text.contains("count column")
+            && !o.text.contains("dlaTrack"),
+        "{}",
+        o.text
+    );
+    // No live instance: the driver keeps one alive until the last checkpoint.
+    set_detail("probe P1 (shop.m.C.f) found no live instance of shop.m.C");
+    let o = r.run(&[
+        "ledger",
+        "resolve",
+        &wired_off,
+        "--as",
+        "suspected_static_only",
+        "--reason",
+        "not_exercised",
+        "--remedy",
+        "x",
+    ]);
+    assert_eq!(o.json["error"]["code"], "target-pending", "{}", o.text);
+    assert!(
+        o.text
+            .contains("an instance of its class kept alive until the last checkpoint")
+            && !o.text.contains("dlaTrack"),
+        "{}",
+        o.text
+    );
     set_detail(untracked);
     let o = r.run(&[
         "ledger",

@@ -1716,6 +1716,9 @@ impl ReportFacts {
         let mut missed_once = 0;
         let mut missed_gated = 0;
         let (mut unwired_settled, mut unwired_pending) = (0, 0);
+        // The other causes (a path the tool could not resolve, a part of the holder, no size, no
+        // instance): "never wired" is true of the untracked cause only.
+        let (mut unread_settled, mut unread_pending) = (0, 0);
         let mut targeted = 0;
         for id in &ranked {
             let t = self.index.targeted_in(id);
@@ -1730,10 +1733,16 @@ impl ReportFacts {
                 Some(Verdict::Executed) => executed += 1,
                 Some(Verdict::Unknown) => no_coverage += 1,
                 Some(Verdict::NotWired) => {
-                    if self.index.standing(id) == Standing::Settled(Why::NotWired) {
-                        unwired_settled += 1;
-                    } else {
-                        unwired_pending += 1;
+                    let settled = self.index.standing(id) == Standing::Settled(Why::NotWired);
+                    let never_wired = self
+                        .index
+                        .wiring_miss(id)
+                        .is_none_or(|m| m.wiring_cause() == crate::harness::WiringCause::Untracked);
+                    match (never_wired, settled) {
+                        (true, true) => unwired_settled += 1,
+                        (true, false) => unwired_pending += 1,
+                        (false, true) => unread_settled += 1,
+                        (false, false) => unread_pending += 1,
                     }
                 }
                 Some(
@@ -1775,6 +1784,8 @@ impl ReportFacts {
                 unwired_pending,
                 "not measured: the probe was never wired, retry pending",
             ),
+            (unread_settled, "not measured, settled unresolved"),
+            (unread_pending, "not measured, retry pending"),
             (unread, "not read yet"),
         ] {
             if n > 0 {
@@ -1868,10 +1879,9 @@ impl ReportFacts {
                         && m.wiring_cause() == crate::harness::WiringCause::PathFailed =>
                 {
                     format!(
-                        "; {} ({}): {}",
+                        "; {} ({}); settled as not measured, no driver fix",
                         m.wiring_cause().not_measured(),
-                        m.harness,
-                        m.wiring_cause().advice()
+                        m.harness
                     )
                 }
                 Some(m) if self.index.standing(id) == Standing::Settled(Why::NotWired) => format!(
@@ -1958,6 +1968,34 @@ mod tests {
             .insert(FindingId::new(2), miss(Verdict::NotExecuted));
         let text = steps(&q, "r");
         assert!(text.contains("missed by an earlier harness"), "{text}");
+    }
+
+    #[test]
+    fn a_partial_read_target_is_listed_as_not_measured_in_the_queue_item() {
+        let mut q = RuntimeQueue {
+            runtime: "python".into(),
+            focus: true,
+            ..RuntimeQueue::default()
+        };
+        q.missed.insert(
+            FindingId::new(1),
+            Miss {
+                harness: "H1".into(),
+                verdict: Verdict::NotWired,
+                detail: format!(
+                    "probe P1 (a.Reg._items) {}: objects are frozen",
+                    crate::harness::WIRING_PARTIAL_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let item = crate::view::queue_item(&q);
+        assert!(
+            item.description
+                .contains("Not measured, the probe read only part of the holder"),
+            "{}",
+            item.description
+        );
     }
 
     #[test]
@@ -2861,9 +2899,29 @@ mod tests {
         let text = ReportFacts::of(&view).unwrap().targeted(&f1).unwrap();
         assert!(
             text.contains("the module loaded and the tool could not resolve the path")
-                && text.contains("settles it as not measured")
+                && text.contains("settled as not measured, no driver fix")
+                && !text.contains("is tried once")
                 && !text.contains("by two drivers"),
             "{text}"
+        );
+        // A class not found at module level may be bound lazily by code the first driver never
+        // called (a factory, a module `__getattr__`): without the coverage proof one run settles
+        // nothing, the same as any other failed path.
+        let structural = format!(
+            "probe P1 (pkg.m.C.f) {}: class C of pkg.m {} (a class made inside a function has no import path)",
+            crate::harness::WIRING_PATH_FAILED_MARK,
+            "cannot be found at module level"
+        );
+        run.trend_detail("T1", "S1", &[(1, NW)], &structural);
+        assert_eq!(Index::of(&run.reload()).standing(&f1), Standing::Pending);
+        let structural_proven = format!(
+            "{structural}; function C.f at m.py:3 was executed ({})",
+            crate::harness::WIRING_CODE_RAN_MARK
+        );
+        run.trend_detail("T1", "S1", &[(1, NW)], &structural_proven);
+        assert_eq!(
+            Index::of(&run.reload()).standing(&f1),
+            Standing::Settled(Why::NotWired)
         );
         // The untracked cause still waits for its second driver.
         run.trend_detail("T1", "S1", &[(1, NW)], crate::harness::GO_UNTRACKED_MARK);
@@ -3007,6 +3065,41 @@ mod tests {
         let t = facts.targeted(&FindingId::new(1)).unwrap();
         assert!(t.contains("read not_wired by two drivers"), "{t}");
         assert!(!t.contains("not reached"), "{t}");
+    }
+
+    #[test]
+    fn the_queue_line_says_never_wired_only_for_the_untracked_cause() {
+        let (run, _) = Run::new(2);
+        ran(
+            &run,
+            "H1",
+            &[1, 2],
+            &hook_driver("a = 1", "u(1)"),
+            "S1",
+            &[(1, NW), (2, NW)],
+        );
+        // F1: a Python path the tool could not resolve (settled by its proof), F2: a part read.
+        let path_failed = format!(
+            "probe P1 (pkg.m.C.f) attribute path failed at 'src': AttributeError; function C.f at m.py:3 was executed ({})",
+            crate::harness::WIRING_CODE_RAN_MARK
+        );
+        run.trend_detail("T1", "S1", &[(1, NW), (2, NW)], &path_failed);
+        let line = ReportFacts::of(&run.reload()).unwrap().line().unwrap();
+        assert!(
+            line.contains("not measured, settled unresolved 2") && !line.contains("never wired"),
+            "{line}"
+        );
+        run.trend_detail(
+            "T1",
+            "S1",
+            &[(1, NW), (2, NW)],
+            "probe P1 (pkg.m.C.f) partial read: frozen",
+        );
+        let line = ReportFacts::of(&run.reload()).unwrap().line().unwrap();
+        assert!(
+            line.contains("not measured, retry pending 2") && !line.contains("never wired"),
+            "{line}"
+        );
     }
 
     #[test]

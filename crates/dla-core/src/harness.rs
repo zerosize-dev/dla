@@ -226,6 +226,11 @@ pub const WIRING_NO_SIZE_MARK: &str = "could not read the field";
 /// The text a `not_wired` detail carries when no `probe <path>:` limitation said why it read nothing.
 pub const WIRING_UNRECORDED_MARK: &str = "read nothing and no reason was recorded";
 
+/// The text a Node agent writes after `probe <path>: ` for an ES module it cannot check (no
+/// `module.registerHooks`): the module may or may not have loaded. Never "not loaded", never a
+/// failed path.
+pub const NODE_ESM_UNKNOWN_MARK: &str = "could not tell whether the module loaded";
+
 /// The text a `not_wired` detail carries when the Python probe found its module loaded and the
 /// attribute path of the holder failed (the agent says it after `probe <path>: `).
 pub const WIRING_PATH_FAILED_MARK: &str = "attribute path failed";
@@ -250,6 +255,12 @@ pub const PY_NO_INSTANCE_MARK: &str = "no live instance of ";
 /// instances it could not scan (objects frozen with `gc.freeze`), a value with no readable
 /// length, or a read the time limit stopped. A rerun or a cheaper driver can change it.
 pub const WIRING_PARTIAL_MARK: &str = "partial read";
+
+/// True when an agent's probe error says a limit (the object cap or the deadline) stopped the walk
+/// of a holder. The count it holds is then the cap or the time, never a reading of the holder.
+pub fn is_walk_cut(error: &str) -> bool {
+    error.starts_with("walk truncated") || error.starts_with("walk stopped")
+}
 
 /// The text a `not_wired` detail carries when the coverage of the same run shows the function
 /// that holds the target's writers ran. A path the tool could not resolve in such a run is the
@@ -327,7 +338,7 @@ impl WiringCause {
                 "keep one instance of the class alive until the last checkpoint (build it in setup or keep it in the state the units share)"
             }
             Self::Partial => {
-                "a rerun with a cheaper driver may read all of it; frozen objects and values with no length stay unread, so growth is the only reading the probe can give"
+                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; objects frozen with gc.freeze are read only by a driver that does not freeze them before the instances exist; a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
             }
         }
     }

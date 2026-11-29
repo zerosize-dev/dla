@@ -53,6 +53,13 @@ impl Failed {
 
     /// The sentence that names the failure and what was seen.
     pub fn text(&self, harness: &str) -> String {
+        format!(
+            "{} (a run made with a --timeout override is not counted)",
+            self.what_was_seen(harness)
+        )
+    }
+
+    fn what_was_seen(&self, harness: &str) -> String {
         let seen = self.cause();
         if self.cut_runs == 0 {
             format!(
@@ -62,7 +69,7 @@ impl Failed {
             )
         } else if self.cut_runs >= self.runs {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen}: a driver pace problem the model can fix)",
+                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen}: a driver pace problem the model can fix, or a larger timeout_secs)",
                 self.kinds.join(","),
                 self.runs
             )
@@ -81,6 +88,9 @@ struct Seen {
     digest: Option<String>,
     /// The `timeout_secs` the run was made with.
     timeout: Option<u64>,
+    /// The run was made with a time limit other than the harness's own (`--timeout`): it is no
+    /// run of the harness as it stands, so it never counts.
+    overridden: bool,
     /// The key modes the run measured; a record with none is of no mode.
     modes: Vec<String>,
     /// The run deadline cut the run short, or a mode was not run: its record has a `partial`
@@ -90,12 +100,38 @@ struct Seen {
     cut: bool,
     /// Needed kinds the run has the no-file line of.
     no_file: usize,
-    /// True when the run wrote a file of a needed kind.
+    /// True when the run wrote a file of a needed kind that is no cut walk.
     wrote: bool,
+    /// The only files of a needed kind the run wrote are retention records whose walk the time
+    /// limit cut: no capture, and the run counts as one that was cut at the time limit.
+    walk_cut: bool,
     asked: bool,
 }
 
-fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
+/// True when the capture file at the run-relative `rel` is a retention record whose walk the time
+/// limit cut (an agent record with `walk.bound_why` `deadline` that lost objects to the time
+/// bound). A file that cannot be read, or that is large, is not read as cut.
+fn is_cut_walk(run_dir: &Path, rel: &str) -> bool {
+    const MAX_BYTES: u64 = 64 << 20;
+    let path = run_dir.join(rel);
+    if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_BYTES) {
+        return false;
+    }
+    let Some(doc) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return false;
+    };
+    let Some(w) = doc.get("walk") else {
+        return false;
+    };
+    let n = |k: &str| w.get(k).and_then(Value::as_u64);
+    w.get("bound_why").and_then(Value::as_str) == Some("deadline")
+        && n("deadline_cut").or_else(|| n("not_walked")).unwrap_or(0) > 0
+}
+
+fn read_record(run_dir: &Path, path: &Path, needs: &[&str]) -> Option<Seen> {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let lines: Vec<&str> = doc
         .get("limitations")
@@ -104,21 +140,40 @@ fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let files: Vec<&str> = doc
+    let captures: Vec<&Value> = doc
         .get("captures")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|c| c.get("kind").and_then(Value::as_str))
         .collect();
+    // A needed kind counts as written when one of its files is not a cut walk; a kind whose
+    // files are all cut walks counts as failed (as if the no-file line had been written).
+    let kind_files = |k: &str| {
+        captures
+            .iter()
+            .filter(|c| c.get("kind").and_then(Value::as_str) == Some(k))
+            .collect::<Vec<_>>()
+    };
+    let cut_only = |k: &str| {
+        let files = kind_files(k);
+        !files.is_empty()
+            && files.iter().all(|c| {
+                c.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| is_cut_walk(run_dir, p))
+            })
+    };
+    let walk_cut = needs.iter().any(|k| cut_only(k));
     let no_file = needs
         .iter()
         .filter(|k| {
             let line = capture_no_file_line(k);
-            lines.iter().any(|l| *l == line)
+            lines.iter().any(|l| *l == line) || cut_only(k)
         })
         .count();
-    let wrote = needs.iter().any(|k| files.contains(k));
+    let wrote = needs
+        .iter()
+        .any(|k| !kind_files(k).is_empty() && !cut_only(k));
     // The key modes the run measured (`fresh`, `repeated`); `mode` is the kind of harness.
     let modes: Vec<String> = doc
         .get("modes")
@@ -129,6 +184,10 @@ fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
         .collect();
     Some(Seen {
         timeout: doc.get("timeout_secs").and_then(Value::as_u64),
+        overridden: doc
+            .get("timeout_override")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         modes,
         partial: doc
             .get("partial")
@@ -150,6 +209,7 @@ fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
             .any(|e| e.get("code").is_none_or(Value::is_null)),
         no_file,
         wrote,
+        walk_cut,
         asked: no_file > 0 || wrote,
     })
 }
@@ -167,9 +227,10 @@ fn current_timeout(run_dir: &Path, harness: &str) -> Option<u64> {
 /// twice with its current driver and `timeout_secs`: the newest runs that asked for a capture of
 /// those kinds, in the order of their first series number (never by file time), all have the
 /// driver digest and the `timeout_secs` the harness has now, have the no-file line of every
-/// needed kind and wrote no file of any. A run that wrote a file ends the count; a run with
+/// needed kind and wrote no file of any. A run made with a `--timeout` override never counts (a
+/// file it wrote still ends the count). A run that wrote a file ends the count; a run with
 /// another digest or `timeout_secs`, or with none, ends it too; a run of another mode, a run
-/// the run deadline cut short (its `partial` list is not empty), a run whose driver hung at its
+/// the run deadline cut short (its `partial` list is not empty; one that wrote a file still ends the count), a run whose driver hung at its
 /// exit after all its rounds and a run that asked for no capture are skipped.
 pub fn capture_failure(
     run_dir: &Path,
@@ -196,13 +257,25 @@ pub fn capture_failure(
     let mut runs = 0;
     let mut cut_runs = 0;
     for (_, path) in records.iter().rev().take(LOOK_AT) {
-        let Some(seen) = read_record(path, needs) else {
+        let Some(seen) = read_record(run_dir, path, needs) else {
             break;
         };
         if seen.digest.as_deref() != Some(current.as_str()) {
             break;
         }
+        if seen.overridden {
+            // A run made with another time limit says nothing of the harness as it stands: it does
+            // not count, and it ends the count only by writing a file.
+            if seen.wrote {
+                break;
+            }
+            continue;
+        }
         if seen.timeout != Some(timeout) {
+            break;
+        }
+        if seen.partial && seen.wrote {
+            // A cut run that still wrote a file shows the capture can work.
             break;
         }
         if seen.hung || seen.partial || !seen.asked || !seen.modes.iter().any(|m| m == mode) {
@@ -212,7 +285,7 @@ pub fn capture_failure(
             break;
         }
         runs += 1;
-        cut_runs += usize::from(seen.cut);
+        cut_runs += usize::from(seen.cut || seen.walk_cut);
     }
     (runs >= TWICE).then(|| Failed {
         runs,
@@ -251,6 +324,7 @@ mod tests {
         mode: &'a str,
         partial: &'a [&'a str],
         timeout: u64,
+        overridden: bool,
     }
 
     fn rec<'a>(dir: &Path, first: u32, no_file: &'a [&'a str]) -> Rec<'a> {
@@ -264,6 +338,7 @@ mod tests {
             mode: "fresh",
             partial: &[],
             timeout: 600,
+            overridden: false,
         }
     }
 
@@ -279,6 +354,7 @@ mod tests {
             "modes": [r.mode],
             "partial": r.partial,
             "timeout_secs": r.timeout,
+            "timeout_override": r.overridden,
         });
         let path = dir.join(format!("harness/H1/run-S{}.json", r.first));
         std::fs::write(&path, doc.to_string()).unwrap();
@@ -447,7 +523,7 @@ mod tests {
         );
         let dir = run_with_driver("a");
         let p = write(dir.path(), &rec(dir.path(), 1, &["heap"]));
-        let seen = read_record(&p, &["heap"]).unwrap();
+        let seen = read_record(dir.path(), &p, &["heap"]).unwrap();
         assert_eq!((seen.no_file, seen.wrote, seen.asked), (1, false, true));
     }
 
@@ -471,6 +547,53 @@ mod tests {
                 .runs,
             2
         );
+    }
+
+    #[test]
+    fn a_cut_run_that_wrote_a_file_ends_the_count() {
+        let dir = run_with_driver("a");
+        for n in [1, 2] {
+            write(dir.path(), &rec(dir.path(), n, &BOTH));
+        }
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
+        let mut ok = rec(dir.path(), 3, &[]);
+        ok.files = &["heap"];
+        ok.partial =
+            &["point p2 did not finish: the limit was the time left before the run deadline"];
+        write(dir.path(), &ok);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+    }
+
+    /// Run `n` wrote one heap file whose retention walk is `walk` (a JSON object).
+    fn write_heap_record(dir: &Path, n: u32, walk: Value) {
+        let mut r = rec(dir, n, &[]);
+        r.files = &["heap"];
+        let path = write(dir, &r);
+        let rel = format!("harness/H1/out/heap-{n}.json");
+        std::fs::create_dir_all(dir.join("harness/H1/out")).unwrap();
+        std::fs::write(dir.join(&rel), json!({"walk": walk}).to_string()).unwrap();
+        let mut doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        doc["captures"][0]["path"] = json!(rel);
+        std::fs::write(&path, doc.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_retention_record_the_time_limit_cut_counts_as_a_failed_capture() {
+        let dir = run_with_driver("a");
+        let cut = json!({"bound_why": "deadline", "not_walked": 2, "deadline_cut": 2});
+        for n in [1, 2] {
+            write_heap_record(dir.path(), n, cut.clone());
+        }
+        let f = capture_failure(dir.path(), "H1", "fresh", &["heap"]).unwrap();
+        assert_eq!((f.runs, f.cut_runs), (2, 2), "{f:?}");
+        // A whole walk is a capture: it ends the count.
+        write_heap_record(
+            dir.path(),
+            3,
+            json!({"bound_why": "deadline", "not_walked": 4, "deadline_cut": 0}),
+        );
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &["heap"]), None);
     }
 
     #[test]
@@ -511,5 +634,45 @@ mod tests {
             write(dir.path(), &r);
         }
         assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
+    }
+
+    #[test]
+    fn a_run_made_with_a_timeout_override_is_not_counted() {
+        let dir = run_with_driver("a");
+        // Two failed runs with `--timeout 1200` (the harness says 600): the record keeps the limit
+        // the run had, which is never the harness's own, so they park nothing.
+        for n in [1, 2] {
+            let mut r = rec(dir.path(), n, &BOTH);
+            r.timeout = 1200;
+            r.overridden = true;
+            write(dir.path(), &r);
+        }
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        // They are skipped, not a break: two plain failures around them park the item, and the
+        // text says an override run is not counted.
+        write(dir.path(), &rec(dir.path(), 3, &BOTH));
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        write(dir.path(), &rec(dir.path(), 4, &BOTH));
+        let f = capture_failure(dir.path(), "H1", "fresh", &BOTH).unwrap();
+        assert_eq!(f.runs, 2);
+        assert!(f.text("H1").contains("--timeout override is not counted"));
+        // A newer override run does not end the count of the plain runs before it.
+        let mut newer = rec(dir.path(), 5, &BOTH);
+        newer.timeout = 1200;
+        newer.overridden = true;
+        write(dir.path(), &newer);
+        assert_eq!(
+            capture_failure(dir.path(), "H1", "fresh", &BOTH)
+                .unwrap()
+                .runs,
+            2
+        );
+        // An override run that wrote a file ends the count.
+        let mut ok = rec(dir.path(), 6, &BOTH);
+        ok.timeout = 1200;
+        ok.overridden = true;
+        ok.files = &["heap"];
+        write(dir.path(), &ok);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
     }
 }
