@@ -4325,3 +4325,6 @@ unattended run at a time and no builder beside it.
 - Last minors L1-L11 fixed (wf_c70cb0fa-3cd), check clean. My checks all green (fmt, clippy ws, lib tests, touched targets, pytest 39, schema).
 - My e2e on synthetic src layout (u188/e2e) found 3 holes -> u188/ac-e2e-brief.md: E1 module alias src.pkg.store read as not loaded (R5), E2 driver cannot import src layout w/o install, E3 probe column tied to sibling holders in the same body (F4 flat read as grew; pre-existing, all runtimes).
 - E1-E3 workflow wf_360dd348-c4a (task whq7lc21w) running. After it: rerun e2e myself, then CI snapshot -> main -> preview.21 -> b2-mcp blind rerun.
+- E1-E3 done and checked by me (e2e both imports: F1-F3 grew, F4 constant; all checks green). Commit msg 54 updated.
+- CI ae3f252 run 46250957622: 14/15; ubuntu clippy+test hit the known alloc_test os.rss_file flake (4th time, task 110). Re-ran failed jobs. When green: commit-snapshot-tree.sh ae3f252... msg 54 -> main, push main + dev, then Version preview.21, release, rig, b2-mcp-2 blind run.
+- Deleted /root/dla-real/b2-mcp (old run dir; keep copy stays). 2.4 GB free.
