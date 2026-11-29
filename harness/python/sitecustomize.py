@@ -539,6 +539,56 @@ def _find_module(name):
     return None
 
 
+def _find_modules(name):
+    """Every loaded copy of a module: `[(loaded name, module)]`, the module by its own name first,
+    then the module loaded as `src.` + name (the layout alias: a `src/` directory without
+    `__init__.py` is no package, so the same file can be imported with that prefix). No other
+    name counts: a module that only shares the last part of the name is other code. Never imports."""
+    first = _find_module(name)
+    out = []
+    if first is not None:
+        out.append((name, first))
+    if not isinstance(name, str) or not name:
+        return out
+    alias = "src." + name
+    try:
+        mod = sys.modules.get(alias)
+    except BaseException:
+        mod = None
+    if mod is not None and mod is not first:
+        out.append((alias, mod))
+    return out
+
+
+def _copies_note(modname, copies, limitations):
+    """Say it when a module was read under another name, or under more than one."""
+    if not copies or (len(copies) == 1 and copies[0][0] == modname):
+        return
+    names = ", ".join(c[0] for c in copies)
+    if len(copies) > 1:
+        note = f"module {modname} is loaded under {len(copies)} names ({names}); each copy holds its own state, so the column is the sum of the copies"
+    else:
+        note = f"module {modname} was read under the name {names} (the same code loaded under another name)"
+    if note not in limitations:
+        limitations.append(note)
+
+
+def _merge_records(recs):
+    """One record from the records of one holder in several copies of its module: the numbers add up.
+    A copy that could not be read keeps its error, so the sum is a partial one and says so."""
+    if len(recs) == 1:
+        return recs[0]
+    out = dict(recs[0])
+    for key in ("size", "reachable", "bytes"):
+        vals = [r.get(key) for r in recs if r.get(key) is not None]
+        out[key] = sum(vals) if vals else None
+    err = next((r["error"] for r in recs if r.get("error")), None)
+    if err is None and any(r.get(k) is None for r in recs for k in ("size", "reachable", "bytes")):
+        err = "walk stopped: a copy of the module could not be read"
+    out["error"] = err
+    return out
+
+
 def _is_stdlib_instance(value):
     root = (getattr(type(value), "__module__", "") or "").split(".")[0]
     return root in getattr(sys, "stdlib_module_names", frozenset()) or root == "builtins"
@@ -699,11 +749,11 @@ def _instance_index(objs, limitations):
         return None
     wanted = {}
     for _pid, modname, qualname, _attr in specs:
-        mod = _find_module(modname)
-        cls = _class_of(mod, qualname) if mod is not None else None
-        if cls is not None:
-            for t in _with_subclasses(cls):
-                wanted[id(t)] = t
+        for _alias, mod in _find_modules(modname):
+            cls = _class_of(mod, qualname)
+            if cls is not None:
+                for t in _with_subclasses(cls):
+                    wanted[id(t)] = t
     mark_phase(f"instance scan ({len(objs)} objects)")
     by_type = {}
     if wanted:
@@ -763,14 +813,18 @@ def _read_instance_attr(obj, names):
 def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitations, walk_deadline=None):
     path = f"{modname}.{qualname}.{attr}"
     base = {"id": probe_id, "name": f"{qualname}.{attr}", "path": path, "size": None, "reachable": None, "bytes": None, "instances": None, "max": None, "agg": "sum", "partial": None, "error": None}
-    mod = _find_module(modname)
-    cls = _class_of(mod, qualname) if mod is not None else None
-    if cls is None:
+    classes = {}
+    for _alias, mod in _find_modules(modname):
+        cls = _class_of(mod, qualname)
+        if cls is not None:
+            for t in _with_subclasses(cls):
+                classes[id(t)] = t
+    if not classes:
         base["error"] = f"attribute path failed: class {qualname} of {modname} cannot be found at module level (a class made inside a function has no import path): nothing measured"
         return base
     instances = []
-    for t in _with_subclasses(cls):
-        instances.extend(index["by_type"].get(id(t), ()))
+    for tid in classes:
+        instances.extend(index["by_type"].get(tid, ()))
     total = len(instances)
     frozen_now = index["frozen"]
     state = _instance_state.setdefault(path, {"freeze": frozen_now, "seen": False, "tainted": False})
@@ -868,6 +922,24 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
 
 
 
+def _read_copies(probe_id, name, path, copies, dotted):
+    """The record of one holder, summed over every loaded copy of its module. A copy that lacks
+    the holder is skipped while another has it; when none has it, the first failure is raised."""
+    recs = []
+    first_fail = None
+    for _alias, copy in copies:
+        try:
+            value = _resolve_path(copy, dotted)
+        except _PathFailed as exc:
+            if first_fail is None:
+                first_fail = exc
+            continue
+        recs.append(_record(probe_id, name, path, value))
+    if not recs:
+        raise first_fail
+    return _merge_records(recs)
+
+
 def _holder_status(path, rec):
     """The status line of a probe that read one holder: `ok`, or `partial read` when a limit cut
     the walk (the count it holds is then the cap, never a reading of the holder)."""
@@ -912,7 +984,8 @@ def _probes(limitations, instances=None):
             modname = target.get("module")
             path = str(modname)
             mark_phase(f"checkpoint: probe {probe_id} ({kind} {modname})")
-            mod = _find_module(modname)
+            copies = _find_modules(modname)
+            mod = copies[0][1] if copies else None
             if kind == "pyglobal":
                 path = f"{modname}.{target.get('name')}"
             elif kind == "pyattr":
@@ -925,8 +998,19 @@ def _probes(limitations, instances=None):
                 # The error record says it: its limitation line is `probe <module>: module not loaded ...`.
                 out.append(_record(probe_id, modname, str(modname), None, "module not loaded by the workload at this checkpoint (a probe never imports it)"))
                 continue
+            _copies_note(modname, copies, limitations)
             if kind == "pymodule":
-                found, walk_cut = _module_probes(probe_id, modname, mod, deadline)
+                found = []
+                walk_cut = False
+                for _alias, copy in copies:
+                    got, cut = _module_probes(probe_id, modname, copy, deadline)
+                    found.extend(got)
+                    walk_cut = walk_cut or cut
+                if len(copies) > 1:
+                    merged = {}
+                    for rec in found:
+                        merged.setdefault(rec.get("name"), []).append(rec)
+                    found = [_merge_records(g) for g in merged.values()]
                 out.extend(found)
                 if walk_cut:
                     statuses.append(f"probe {path}: {_PARTIAL_MARK}: the walk stopped at the deadline after {_PROBE_DEADLINE_S:.0f} s, so the holder was not read to the end")
@@ -938,12 +1022,12 @@ def _probes(limitations, instances=None):
                     statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
             elif kind == "pyglobal":
                 name = target.get("name")
-                rec = _record(probe_id, name, path, _resolve_path(mod, name))
+                rec = _read_copies(probe_id, name, path, copies, name)
                 out.append(rec)
                 statuses.append(_holder_status(path, rec))
             elif kind == "pyattr":
                 qual = target.get("qualname")
-                rec = _record(probe_id, qual, path, _resolve_path(mod, qual))
+                rec = _read_copies(probe_id, qual, path, copies, qual)
                 out.append(rec)
                 statuses.append(_holder_status(path, rec))
             elif kind == "pyinstance":

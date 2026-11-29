@@ -15,7 +15,9 @@ stop hook kept asking for it.
   a loaded module with nothing readable, or a cut read is `not_wired` with its own cause (`PathFailed`,
   `Partial`), then falls back to the coverage verdict. The Node agent had the same holes (a loaded
   module with only class fields, a binding of a module loaded before the agent, an ES module it cannot
-  check, a cut walk) and is fixed alike.
+  check, a cut walk) and is fixed alike. A module loaded as `src.` + its import path is the same code
+  and is read; the generated driver of a `src/` layout appends `src` to `sys.path` after site-packages,
+  so the plain import works without an install and an installed copy still wins.
 - Instance attributes get an automatic `py-instance` probe: the agent finds the live instances of the
   class and writes the sum of the attribute's sizes, with `.instances`, `.max`, `.reachable` and
   `.bytes` beside it. A side column is never the holder's reading. Frozen objects, values with no
@@ -31,3 +33,7 @@ stop hook kept asking for it.
   parked. It leaves the stop hook's demand list while other work can be measured, stays in the final
   gate and the status with its cause, and is asked for again after a changed driver, mode or
   `timeout_secs`. A run cut by the run deadline or made with a `--timeout` override is no failure.
+- A probe column of one holder is no longer tied to the other holders declared in the same function
+  or class body. One growing attribute set in `__init__` made every sibling attribute read as grown;
+  this held for the field probes of every runtime. A finding with no owner, or one the column cannot
+  read, keeps its tie.

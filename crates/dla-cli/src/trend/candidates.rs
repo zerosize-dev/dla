@@ -152,7 +152,17 @@ impl<'a> Matcher<'a> {
             .finding(id)
             .and_then(|f| f.owner.as_deref())
             .is_some_and(|o| {
-                !o.trim().is_empty() && !dla_core::trend::probe_column_matches_owner(column, o)
+                let o = o.trim();
+                // Only an owner spelled as a dotted holder path is known to be another holder.
+                // Any other spelling (`a::B::f`, `p.a.Pool.Run -> func literal`) is not read.
+                let dotted = !o.is_empty()
+                    && o.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    });
+                dotted && !dla_core::trend::probe_column_matches_owner(column, o)
             })
     }
 
@@ -474,6 +484,25 @@ mod tests {
             assert!(got.contains(&FindingId::new(id)), "{id} in {got:?}");
         }
         assert!(!got.contains(&FindingId::new(4)), "{got:?}");
+    }
+
+    #[test]
+    fn a_probe_column_keeps_the_body_tie_of_an_owner_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = "class Registry:\n    def __init__(self):\n        self._entries = {}\n        self._seen = {}\n";
+        fs::write(dir.path().join("store.py"), py).unwrap();
+        let mut ledger = ledger_with(&[("census", Some("store.py:3"))]);
+        let mut nf = NewFinding::new(
+            Origin::parse("census").unwrap(),
+            vec![dla_core::EvidenceId::new(1)],
+        );
+        nf.site = Some("store.py:4".into());
+        nf.owner = Some("pkg::Registry::init -> closure".into());
+        ledger.add_finding(nf).unwrap();
+        let mut m = Matcher::new(dir.path(), &ledger);
+        let mut c = trend_of("store.py:3", None);
+        c.name = "probe:Registry._entries".into();
+        assert!(m.candidates(&c).contains(&FindingId::new(2)));
     }
 
     #[test]

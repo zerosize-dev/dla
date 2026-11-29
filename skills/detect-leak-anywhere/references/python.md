@@ -17,7 +17,10 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   `sys.getsizeof`, and probes of module-level containers, `lru_cache` wrappers (`currsize`) and
   class attributes (`PyModule`, `PyGlobal`, `PyAttr`; a module-level `lru_cache` function is a
   `PyGlobal`). A probe reads only modules the workload already imported and never imports one: a
-  module that is not in `sys.modules` at the checkpoint has no column and a limitation line. The agent
+  module that is not in `sys.modules` at the checkpoint has no column and a limitation line. A module loaded
+  as `src.` + the probe's module name (`src.pkg.store` for `pkg.store`) is the same code: the probe reads every loaded copy and
+  sums them, and a limitation says which names it read. A generated driver of a `src/` layout project appends
+  `src` to `sys.path`: import the code by its plain path (`import pkg.store`). The agent
   writes its current phase to `<dump file>.phase` for a run killed at its timeout.
   `values_pre_gc` shows cyclic garbage waiting for the collector. The interpreter's internal caches
   are emptied too (`sys._clear_internal_caches()`, else `sys._clear_type_cache()`): its attribute cache

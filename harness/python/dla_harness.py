@@ -17,6 +17,14 @@ import time
 
 import sitecustomize as dla  # the DLA agent; writes the checkpoint records
 
+# A `src/` layout project that is not installed: its `src` directory is added to the END of sys.path, so
+# an installed or editable copy of the project still wins and the code imports by its plain import path.
+SRC_DIR = "@@DLA_SRC_DIR@@"
+if SRC_DIR:
+    _src = os.path.join(os.getcwd(), SRC_DIR)
+    if os.path.isdir(_src) and _src not in sys.path:
+        sys.path.append(_src)
+
 STEP = int(os.environ.get("DLA_STEP") or "@@DLA_STEP@@")
 WARMUP = int(os.environ.get("DLA_WARMUP") or "@@DLA_WARMUP@@")
 ROUNDS = int(os.environ.get("DLA_ROUNDS") or "@@DLA_ROUNDS@@")

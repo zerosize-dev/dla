@@ -211,6 +211,94 @@ fn python_command_mode_harness() {
     assert!(ctx.run_dir.join("harness/H2/harness.json").is_file());
 }
 
+/// A project with a `src/` layout (no `src/__init__.py`) holding package `pkg`, driver mode.
+fn src_layout_driver(with_src: bool, src_is_package: bool) -> (tempfile::TempDir, ToolCtx) {
+    let (d, ctx) = fixture("python-report-memo");
+    if with_src {
+        let pkg = ctx.project.join("src/pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("__init__.py"), "").unwrap();
+        if src_is_package {
+            fs::write(ctx.project.join("src/__init__.py"), "").unwrap();
+        }
+        fs::write(
+            pkg.join("store.py"),
+            "CACHE = {}\n\n\ndef put(key):\n    CACHE[key] = key\n",
+        )
+        .unwrap();
+    }
+    dla_census::census(&ctx, Runtime::Python).unwrap();
+    dla_workload::discover(&ctx, Some(Runtime::Python)).unwrap();
+    let mut o = opts(Runtime::Python);
+    o.driver = true;
+    if with_src {
+        let ledger = ctx.ledger().unwrap();
+        let store = ledger
+            .findings()
+            .find(|f| {
+                f.site
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("src/pkg/store.py"))
+            })
+            .expect("census finding for the module global")
+            .id
+            .clone();
+        drop(ledger);
+        o.probe_findings = vec![store];
+    }
+    generate(&ctx, &o).unwrap();
+    (d, ctx)
+}
+
+#[test]
+fn a_src_layout_driver_appends_src_to_the_path_and_says_to_import_by_the_plain_name() {
+    let (_d, ctx) = src_layout_driver(true, false);
+    let driver = ctx.run_dir.join("harness/H1/driver/dla_harness.py");
+    let text = fs::read_to_string(&driver).unwrap();
+    assert!(text.contains("SRC_DIR = \"src\""), "{text}");
+    assert!(text.contains("sys.path.append"), "{text}");
+    assert!(
+        text.contains("import pkg.store`, not `import src.pkg.store"),
+        "the block says how to import: {text}"
+    );
+    // A real interpreter: the prelude runs before `setup()`, and the path gets `src` last.
+    let work = ctx.run_dir.join("harness/H1/work");
+    let agent = ctx.run_dir.join("harness/H1/agent");
+    let Ok(out) = std::process::Command::new("python3")
+        .current_dir(&work)
+        .env("PYTHONPATH", &agent)
+        .arg("-c")
+        .arg(format!(
+            "import os, runpy, sys\nos._exit = lambda code: None\nrunpy.run_path({:?}, run_name='__main__')\nprint(sys.path[-1])\nimport pkg.store\nprint(pkg.store.CACHE)",
+            driver.to_str().unwrap()
+        ))
+        .output()
+    else {
+        return;
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.lines().next().unwrap_or("").ends_with("src") && said.contains("{}"),
+        "{said} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_flat_layout_driver_has_no_src_line_in_its_block() {
+    // No `src/` at all, and a `src` that is itself a package (it imports as `src.pkg`).
+    for (with_src, src_is_package) in [(false, false), (true, true)] {
+        let (_d, ctx) = src_layout_driver(with_src, src_is_package);
+        let text =
+            fs::read_to_string(ctx.run_dir.join("harness/H1/driver/dla_harness.py")).unwrap();
+        assert!(
+            text.contains("SRC_DIR = \"\""),
+            "{with_src} {src_is_package}: {text}"
+        );
+        assert!(!text.contains("layout. The driver adds"), "{text}");
+    }
+}
+
 #[test]
 fn node_command_mode_resolves_the_npm_script() {
     let (_d, ctx) = prepare("node-retry-scheduler", Runtime::Node);
