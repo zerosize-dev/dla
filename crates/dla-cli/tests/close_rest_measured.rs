@@ -247,3 +247,147 @@ fn a_capture_summary_with_no_column_at_the_writer_lines_adds_what_the_captures_s
         "{remedy}"
     );
 }
+
+#[test]
+fn a_retention_record_whose_walk_was_cut_is_no_capture_for_the_remedy() {
+    let (r, f1) = run_with(None);
+    let mut l = Ledger::load(&r.run_dir).unwrap();
+    l.add_evidence(NewEvidence {
+        source: Source::Artifact {
+            path: "harness/H1/out/p1-fresh/capture/1/heap-1.json".into(),
+            sha256: "0".into(),
+        },
+        tool: Tool {
+            name: dla_core::measured_holders::TOOL.into(),
+            version: "1".into(),
+        },
+        authority: Authority::Live,
+        kind: EvidenceKind::RetentionPath,
+        result: json!({"holders": [],
+            "walk_cut": {"why": "deadline", "not_walked": 3, "kept": 40, "bound_secs": 8.0}}),
+        raw: None,
+        coverage: EvidenceCoverage::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    drop(l);
+    r.ok(&["ledger", "close-rest"]);
+    let remedy = r.remedy_of(&f1);
+    assert!(
+        !remedy.contains("show no growth at its writer lines"),
+        "{remedy}"
+    );
+}
+
+/// H1 has one flat column; `h1_verdict` is what its trend read for a finding (with `detail`);
+/// H2 only ran the function of F1 (`executed`). The remedy of F1 must not say it showed no growth.
+fn holder_not_measured_by(h1_finding: Option<&str>, detail: &str) -> String {
+    let (r, f1) = run_with(None);
+    let id: FindingId = f1.parse().unwrap();
+    let verdict = |v: Verdict| TargetVerdict {
+        finding: id.clone(),
+        verdict: v,
+        column: None,
+        detail: "x".into(),
+        declared: true,
+        writers: vec![],
+    };
+    let other = h1_finding.map(|g| TargetVerdict {
+        finding: g.parse().unwrap(),
+        detail: detail.into(),
+        ..verdict(Verdict::NotWired)
+    });
+    TrendReport {
+        schema_version: 1,
+        id: "T1".into(),
+        series: "S1".into(),
+        thresholds: GateThresholds::default(),
+        columns: vec![flat_column(
+            "probe:price_for.cache@shop/cache.py:4",
+            Some("F1"),
+            Some("shop/cache.py:4"),
+        )],
+        targets: vec![other.unwrap_or_else(|| verdict(Verdict::NotWired))],
+    }
+    .save(&r.run_dir)
+    .unwrap();
+    let m: HarnessManifest = serde_json::from_value(json!({
+        "id": "H2", "runtime": "python", "mode": "driver",
+        "scratch": "x", "run": {"argv": ["x"], "cwd": "."},
+        "warmup": 1, "iterations": 8, "step": 1, "key_modes": ["fresh"],
+        "targets": [f1], "agent": "driver-python", "timeout_secs": 60,
+    }))
+    .unwrap();
+    m.save(&r.run_dir).unwrap();
+    fs::write(
+        r.run_dir.join("series/S2.json"),
+        json!({"id": "S2", "source": {"kind": "harness", "harness": "H2"},
+            "axis": "n", "columns": [], "points": []})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        r.run_dir.join("harness/H2/run-S2.json"),
+        json!({"series": ["S2"]}).to_string(),
+    )
+    .unwrap();
+    let mut l = Ledger::load(&r.run_dir).unwrap();
+    l.add_evidence(NewEvidence {
+        source: Source::Repo {
+            commit: "c".into(),
+            path: None,
+        },
+        tool: Tool {
+            name: "t".into(),
+            version: "1".into(),
+        },
+        authority: Authority::Test,
+        kind: EvidenceKind::Workload,
+        result: json!({"harness": "H2", "mode": "driver", "runtime": "python", "series": ["S2"]}),
+        raw: None,
+        coverage: EvidenceCoverage::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    drop(l);
+    TrendReport {
+        schema_version: 1,
+        id: "T2".into(),
+        series: "S2".into(),
+        thresholds: GateThresholds::default(),
+        columns: vec![],
+        targets: vec![verdict(Verdict::Executed)],
+    }
+    .save(&r.run_dir)
+    .unwrap();
+    r.ok(&["ledger", "close-rest"]);
+    r.remedy_of(&f1)
+}
+
+#[test]
+fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_holder() {
+    // H1 read the holder through a partial sum (a flat column, verdict `not_wired`); H2 only ran
+    // the function (`executed`). The column of H1 is no flat reading, so H2's `executed` may not
+    // say the holder showed no growth.
+    let remedy = holder_not_measured_by(None, "x");
+    assert!(
+        remedy.contains("its holder was not measured") && !remedy.contains("showed no growth"),
+        "{remedy}"
+    );
+}
+
+#[test]
+fn a_partial_probe_column_is_no_measure_of_a_finding_that_only_shares_its_site() {
+    // The partial verdict is another finding's (F99, a declared sibling): F1 is tied to the column
+    // by its site only, and the column was read in part.
+    let remedy = holder_not_measured_by(
+        Some("F99"),
+        "probe P1 (price_for.cache) partial read: walk truncated at 100 objects",
+    );
+    assert!(
+        remedy.contains("its holder was not measured") && !remedy.contains("showed no growth"),
+        "{remedy}"
+    );
+}

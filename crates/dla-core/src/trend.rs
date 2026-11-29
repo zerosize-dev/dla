@@ -392,7 +392,7 @@ pub fn probe_column_matches_owner(column: &str, owner: &str) -> bool {
     } else {
         return false;
     };
-    let stem = ["size", "bytes", "classes"]
+    let stem = ["size", "bytes", "classes", "instances", "max", "reachable"]
         .iter()
         .find_map(|s| name.strip_suffix(s).and_then(|n| n.strip_suffix('.')));
     let dotted_suffix = |long: &str, short: &str| {
@@ -580,6 +580,16 @@ mod tests {
             "Audit.trail"
         ));
         assert!(probe_column_matches_owner("probe:Cache.size", "Cache.size"));
+        // The siblings of a Python instance probe tie by their owner.
+        for suffix in ["instances", "max", "reachable"] {
+            assert!(
+                probe_column_matches_owner(
+                    &format!("probe:pkg.Reg._items.{suffix}"),
+                    "pkg.Reg._items"
+                ),
+                "{suffix}"
+            );
+        }
         // The classes a probed class loader defined are a measure of that holder.
         assert!(probe_column_matches_owner(
             "probe:quotes.PricingRules.LOADER.classes",

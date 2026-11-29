@@ -820,7 +820,7 @@ fn the_python_test_loop_is_never_put_under_a_shell_timeout_and_a_registration_ta
     let stages = read("skills/detect-leak-anywhere/references/stages.md");
     assert!(
         python.contains(
-            "A run with `--capture` ends by itself within `DLA_COMMAND_SECS` (default 420 s, seven minutes): the loop is given what is left after about 10 s of start-up and the time the capture may take (`DLA_HEAP_SECS` plus 12 s), cuts its rounds (not below 3, so its allocation profiles and the retention record are taken) and then drops the slowest test files to fit, and `_attention` says what was shortened. A plain loop runs up to its limit of 1800 s (30 minutes) per key mode, or `DLA_COMMAND_SECS` when that is set, and the tool may move it to the background: wait for it. Run `dla harness run <H>` for it as a plain foreground command with the tool's longest timeout. When the tool moves the command to the background because it runs long, wait for the notice that it ended and do other read-only work meanwhile. Never start it with the shell's `&` or `nohup` and never put it under `timeout`: a shell background job is killed when the command returns, and a cut run writes no series."
+            "A run with `--capture` ends by itself within `DLA_COMMAND_SECS` (default 420 s, seven minutes): the loop is given what is left after about 10 s of start-up and the time the capture may take (`DLA_HEAP_SECS` plus 24 s for two profiles plus 15 s), cuts its rounds (not below 3, so its allocation profiles and the retention record are taken) and then drops the slowest test files to fit, and `_attention` says what was shortened. A plain loop runs up to its limit of 1800 s (30 minutes) per key mode, or `DLA_COMMAND_SECS` when that is set, and the tool may move it to the background: wait for it. Run `dla harness run <H>` for it as a plain foreground command with the tool's longest timeout. When the tool moves the command to the background because it runs long, wait for the notice that it ended and do other read-only work meanwhile. Never start it with the shell's `&` or `nohup` and never put it under `timeout`: a shell background job is killed when the command returns, and a cut run writes no series."
         ),
         "python.md does not keep the loop out of the shell's timeout"
     );
@@ -1431,4 +1431,52 @@ fn every_reference_that_prints_an_abort_on_a_blocker_names_its_evidence() {
         stages.contains("`blocker-not-recorded`"),
         "stages.md names the refusal"
     );
+}
+
+/// A Python instance attribute has a probe of its own that needs no wiring: the reference says how
+/// to read its columns, what no live instance means and where the probe stops.
+#[test]
+fn python_reference_says_how_an_instance_attribute_is_read() {
+    let python =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "## Instance attributes",
+        "gets a probe of its own, `py-instance`",
+        "The driver tracks nothing and holds nothing",
+        "Its siblings are `.instances` (how many), `.max` (the largest one), `.reachable` and `.bytes`",
+        "A point with no sum has no value, never 0",
+        "keep one instance of the class alive until the last checkpoint",
+        "an object frozen with `gc.freeze` is not scanned",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
+    assert!(
+        !python.contains("dlaTrack"),
+        "python.md sends a Python target to dlaTrack"
+    );
+}
+
+/// A capture run that ends its series early is told in the Python reference: what the run says, that
+/// a short series shows no flat line, and what a walk cut by the time limit needs.
+#[test]
+fn python_reference_says_a_capture_run_may_end_its_series_early() {
+    let python =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "## A capture run that ends its series early",
+        "The run says `SERIES STOPPED EARLY` and not `PROCESS CUT`",
+        "A short series shows no flat line, so do not close a target as flat from it",
+        "`WALK CUT SHORT: the time limit left only S s for the walk`",
+        "its round record was lost",
+    ] {
+        assert!(python.contains(want), "python.md lacks: {want}");
+    }
 }

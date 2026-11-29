@@ -255,6 +255,28 @@ Moves that feel like progress and are not. Where a gate also refuses the move, i
 no size). A close is refused with the fix "not measured: call dlaTrack(<your T>) in setup of the
 driver, run the harness again". It is not a reason to close by itself.
 
+A Python or Node probe can read `not_wired` too, and then the cause is the tool's, not the
+driver's: the agent says in the limitations why (`probe <path>: ...`).
+
+- "attribute path failed at <part>": the module loaded and the tool could not resolve the holder's
+  path (a `src/` layout name, or an attribute the class does not have). When the coverage of that
+  run shows a line that adds to the holder ran, one run settles the target as not measured. Without
+  that proof the holder may be made by code the driver never called: one more run with a changed
+  driver that calls it is asked, then the target settles. A class "cannot be found at module level"
+  is the same: it may be bound later by code the first driver never called.
+- "could not read the field": the module loaded and the probe could not read the holder (a value with
+  no length, an object whose state is private, an instance probe with no readable length); it needs
+  another reading (a site or a count column), not another driver.
+- "loaded, no container": the module holds no container the probe reads (a stdlib type, a kind
+  with no size).
+- "partial read": the probe read only part of a holder (instances frozen with gc.freeze, a value
+  with no length, or an instance or module walk the deadline cut). Growth of the part counts as growth; a
+  flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more when the time
+  limit cut the read; a walk the object cap cut (Python and Node) means the holder is larger than the cap, and
+  no driver reads it all; for frozen Python objects (also with no instance found) do not call `gc.freeze` before the instances exist.
+
+Only "module not loaded" is `not_loaded`: the workload did not import that module.
+
 ## A driver that does not exit
 
 The limitation "all N rounds were written; the process did not exit after S s" means the series is
@@ -270,3 +292,22 @@ alive. The run record lists the label as `hung_at_exit`.
 - If the stack shows a thread, timer or goroutine of the workload and not the hooks' cleanup, it may
   itself be a leak: say so in the finding.
 - Set `DLA_EXIT_GRACE_SECS` only to wait longer for a slow exit; it never moves the timeout.
+
+## When a capture wrote no complete file in two runs
+
+An item of kind `tool_failed` (`S1:capture`, `H2:residual-capture`) means the last two capture runs of
+that harness, with the driver as it is now, wrote no complete capture file: no file at all, or a
+Python retention record whose walk the time limit cut (that file counts as none). The runs were cut at
+the time limit or ended by themselves; the item says which.
+
+- Do not run the capture a third time. The stop hook does not ask for it and does not count it.
+- The item stays in the final gate and in the report as not measured. The growth it was meant to
+  explain stays unexplained; do not write it up as flat.
+- Spend the time on what the hook lists: the queue, the open growth, the findings.
+- A cut run is often a driver that is too slow for the time limit. A changed driver (shorter units,
+  another hook), another mode or a new `timeout_secs` asks again, and so does a later capture run
+  that writes a file.
+- The open item of a parked heap residual can be left unresolved with the remedy "the capture could
+  not be taken"; the report prints it as a limitation.
+- `dla run abort --blocker tool` is not for this while other work can be measured. It names a
+  harness that recorded a failure; a parked capture does not hold the run.

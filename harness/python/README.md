@@ -122,6 +122,43 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     a memoised method is found).
   - `PyGlobal`: one named module-level value. `PyAttr`: dotted `qualname` resolved from the module
     (`ReportBuilder.category_totals`; an `lru_cache` gives `currsize`).
+  - `PyInstance` (`py-instance`, `module`, `qualname`, `attr`): one attribute of the live instances of a
+    class (and its subclasses), for a census `instance-field` or `registry-field` holder (`self._x = {}`).
+    Nothing is wired and the driver holds nothing: at each checkpoint, after the forced collection and
+    before the object list is dropped, one pass over the list the checkpoint already built finds the
+    instances (a class is found by a plain look at the module and class dictionaries, never by `getattr`).
+    The attribute is read without running project code: a slot by its member descriptor, anything else from
+    the instance's own `__dict__` (reading it builds the dict of an instance that has inline values, once);
+    a class-level default is not an instance value; a property or other data descriptor is said and not read;
+    the value's length is the built-in container's own, never a project `__len__`. The record has
+    `agg` `sum`: `size` is the exact sum over the instances that hold the attribute, `instances` how many,
+    `max` the largest, and `reachable` and `bytes` come from one shared walk over the 2000 largest values
+    (null when the walk was cut). Columns: `probe:<module>.<Class>.<attr>` and its `.instances`, `.max`,
+    `.reachable`, `.bytes`. A point with no sum has no value for the column, never 0: no live instance
+    (limitation `no live instance of <module>.<Class> at this checkpoint`; when objects are frozen and no
+    instance was found the line says `partial read: no instance of the class was found, and N objects are
+    frozen ...` instead: do not freeze before the instances exist), none holds the attribute, a
+    property, a value with no length, a class not at module level, a read that passed `DLA_INSTANCE_SECS`
+    (default 10 s: no sum is written, because a partial sum is the oldest instances and would read flat), or
+    objects frozen by `gc.freeze` after instances were first read (some may be hidden for good). While any
+    object is frozen, or when some instances hold a value that is not a built-in container (a `None` is an
+    empty slot, not such a value), the sum is still written but the limitation `probe <path>: partial read:
+    ...` says it left instances out: growth of that sum counts, a flat one is `not_wired`. The walks of the
+    values of all instance probes share one more `DLA_INSTANCE_SECS` after the reads; a walk that runs out
+    leaves `reachable` and `bytes` empty. The limitation `instance probes: K objects are frozen
+    (gc.freeze) ...` says so for every record. A module probe whose walk hit its deadline says `partial read`, never
+    `attribute path failed`, even when it read a container before the cut. A global or class attribute whose
+    walk hit the object cap says `partial read` too (never `ok`): the count at the cap is no reading of the
+    holder, so the series leaves the reachable count out of the column at every point of that probe and writes the
+    size of the holder instead (one measure for the whole column). A class that is not at module level (made inside a
+    function, or bound later by code a driver did not call) says `attribute path failed: class ... cannot be found
+    at module level`: it settles after one run only when the coverage of that run shows the holder's writer lines
+    ran; otherwise a changed driver is asked once.
+  - Time: the instance step of the LAST checkpoint is forecast at most at twice `DLA_INSTANCE_SECS` (the reads, then the
+    shared walk time), and once an instance read was timed, at four times the dearest one so far (at least 1 s),
+    so one cheap probe does not keep back the whole ceiling; an ordinary checkpoint keeps the measured probe time, so `reserve_secs` does not grow
+    by that floor for every checkpoint left. A probe kind
+    this agent does not know adds a limitation line.
   - `reachable`: iterative walk over `gc.get_referents` with an `id()` visited set, bounded at
     2,000,000 objects, `bytes` = sum of `sys.getsizeof`. Types, modules, code and frames are not
     followed; functions are followed only into their closure and defaults; bound methods into
@@ -256,7 +293,7 @@ After the first run the driver:
    (also when every test was skipped), no test passed in any file stops with exit 2; a later run with failing tests is
    counted and its first failure recorded once; exit 2 also when no test passed in any run;
 3. estimates the whole series (warm-up plus rounds) from the time of the first run and, when it does not fit
-   `DLA_TIME_LIMIT_SECS` (margin 15 percent and 5 seconds; `dla harness run` sets it: for a plain loop the limit of the manifest (1800 s) or, when `DLA_COMMAND_SECS` is set, that less about 10 s of start-up; with `--capture` always `DLA_COMMAND_SECS`, default 420 s, less 10 s and the time the capture may take: `DLA_HEAP_SECS` plus 12 s), lowers the step (not below 1), with `--capture` cuts the
+   `DLA_TIME_LIMIT_SECS` (margin 15 percent and 5 seconds; `dla harness run` sets it: for a plain loop the limit of the manifest (1800 s) or, when `DLA_COMMAND_SECS` is set, that less about 10 s of start-up; with `--capture` always `DLA_COMMAND_SECS`, default 420 s, less 10 s and the time the capture may take: `DLA_HEAP_SECS` plus 24 s for two profiles plus 15 s), lowers the step (not below 1), with `--capture` cuts the
    rounds first (not below 3, so that its allocation profiles and the retention record are taken; a plain loop never cuts its rounds) and drops the slowest
    files until it fits (the time the checkpoints took counts too: a capture's profiles are taken there; the note `the test loop cut its rounds from <n> to <m>` says it) (limitation `dropped test file <path>: it took <t> s of <unit> s per run and the series would
    not fit <limit> s`); when one file alone does not fit it stops with `the tests are too slow for a series` and exit 3,
@@ -291,3 +328,31 @@ counts as a harness file: its lines have no `py.blocks@` column.
 | `DLA-HOOK unit` | `unit(i, key)` in `dla_harness.py` | one unit of the workload for `key`; derive ids from `key` so a repeated key reproduces an earlier request |
 
 The pytest variant has no hooks of its own; it reuses the two above.
+
+## The time limit of a capture run (`DLA_KILL_AT`)
+
+A capture run kept being killed in its last round, so its retention record was never written. `dla harness run`
+sets `DLA_KILL_AT` (epoch seconds: when it kills the process, never by hand) for every Python capture run, and
+`DLA_TIME_LIMIT_SECS` (the driver's limit) is the timeout less a first guess for the last checkpoint: the
+retention bound (`DLA_HEAP_SECS`), two allocation profiles and 15 s. The tool never cuts `DLA_ROUNDS` and never
+lowers the kill time.
+
+The agent measures what the parts of a checkpoint cost (the block count every checkpoint takes, the probes, the
+allocation snapshot, the other captures, the walk) and what a round costs, and prices each one at 1.25 times the
+dearest reading, scaled up by the traced bytes now over the traced bytes when it was read. Before a checkpoint,
+when the time to the kill would not hold this checkpoint, one more round and a full last checkpoint, this
+checkpoint becomes the last one and `checkpoint()` returns `True` (the generated drivers `break` on it). Never at
+the first checkpoint: the walk needs its block counts as a base. The row carries `last` and `series_end` (`why`
+`deadline`, `round`, `planned`, `left_secs`, `need_secs`). After a stop no further record is written, so a driver
+that ignores the value is safe. The last checkpoint takes the retention walk first (it reuses the block counts,
+so the order costs nothing), with a bound that fits the time left (at least 10 s, at most `DLA_HEAP_SECS`;
+`walk.bound_why` is `deadline` when the limit made it shorter), then the allocation profile and the other captures
+only if each fits; a step left out is named in the record's limitations. The retention file is written whole or
+not at all (a temporary file and a rename), so `dla harness run` lists a retention file of a killed process when
+it parses and holds the walk, even when its round row was lost.
+
+`DLA_PROBE_PRIOR_SECS` is a test knob: it sets the first guess of one block count and keeps later readings from
+falling under it. Without `DLA_KILL_AT` none of this acts. Limits: a single snapshot longer than the time left at
+the checkpoint before the last is still a kill; the walk is priced from the block count (four times it, at most
+its bound); other runtimes are not guarded by the agent.
+

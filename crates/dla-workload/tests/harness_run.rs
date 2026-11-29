@@ -3011,6 +3011,87 @@ fn a_python_module_probe_never_imports_a_module_the_workload_did_not_load() {
     );
 }
 
+fn attr_probe(id: &str, module: &str, qualname: &str) -> ProbeSpec {
+    ProbeSpec {
+        id: s(id),
+        finding: None,
+        target: ProbeTarget::PyAttr {
+            module: s(module),
+            qualname: s(qualname),
+        },
+        site: None,
+    }
+}
+
+/// A `src/` layout package (no `src/__init__.py`): the project puts `src` on the path, so the
+/// module is `pkg.store`, never `src.pkg.store`.
+fn write_src_layout_project(fx: &Fx) {
+    let pkg = fx.work.join("src/pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(
+        pkg.join("store.py"),
+        "class Cache:\n    items = {}\n\n\nCONFIG = 1\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("bare.py"), "X = 1\n").unwrap();
+    fs::write(
+        fx.work.join("app.py"),
+        "import sys\nsys.path.insert(0, 'src')\nimport pkg.store\nimport pkg.bare\npkg.store.Cache.items.update({i: i for i in range(int(sys.argv[1]))})\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_python_probe_says_what_it_saw_for_each_probe_in_a_src_layout() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let fx = fixture("", &["python"], &[1]);
+    write_src_layout_project(&fx);
+    let m = py_manifest(
+        &fx,
+        vec![
+            // The import path of the holder: read.
+            attr_probe("P1", "pkg.store", "Cache.items"),
+            // The qualname the census owner gave before the layout was stripped: its first part fails.
+            attr_probe("P2", "pkg.store", "src.pkg.store.Cache.items"),
+            // A module that loaded and holds no container.
+            module_probe("P3", "pkg.bare"),
+            // A module nobody imported.
+            module_probe("P4", "pkg.never"),
+        ],
+        40,
+    );
+    write_manifest(&fx, &m);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let series = load(&fx, &out, 0);
+    let names: Vec<&str> = series.columns.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"probe:pkg.store.Cache.items"), "{names:?}");
+    let said = |l: &str| series.limitations.iter().any(|x| x == l);
+    let all = series.limitations.join("\n");
+    assert!(said("probe pkg.store.Cache.items: ok"), "{all}");
+    assert!(
+        series.limitations.iter().any(|l| l
+            .starts_with("probe pkg.store.src.pkg.store.Cache.items: attribute path failed at 'src': AttributeError")),
+        "{all}"
+    );
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.starts_with("probe pkg.bare: loaded, no container")),
+        "{all}"
+    );
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.starts_with("probe pkg.never: module not loaded")),
+        "{all}"
+    );
+}
+
 #[test]
 fn a_python_point_killed_at_its_timeout_says_what_it_was_doing() {
     if !have(&["python3"]) {
@@ -3771,6 +3852,25 @@ fn the_run_record_names_the_drivers_that_hung_at_exit() {
     let raw = fs::read_to_string(fx.hdir.join("run-S1.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["hung_at_exit"], serde_json::json!(["p1-native"]), "{v}");
+    // The limit and the modes of the run: a parked capture reads them.
+    assert_eq!(v["timeout_secs"], 40, "{v}");
+    assert_eq!(v["timeout_override"], false, "{v}");
+    assert!(v["modes"].is_array() && v["partial"].is_array(), "{v}");
+    // A run with another limit says so: a parked capture never counts it.
+    let o2 = run(
+        &fx.ctx,
+        "H1",
+        &RunOptions {
+            timeout_secs: Some(30),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    let first = o2.summary["series"][0].as_str().unwrap().to_owned();
+    let raw = fs::read_to_string(fx.hdir.join(format!("run-{first}.json"))).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v2["timeout_secs"], 30, "{v2}");
+    assert_eq!(v2["timeout_override"], true, "{v2}");
     // A driver stopped at the finish line is not a failed process: the runtime still counts
     // as run.
     let ev = fx.ctx.ledger().unwrap().evidence().last().unwrap().clone();
@@ -3971,4 +4071,639 @@ fn the_node_agent_writes_a_report_on_sigusr2_when_asked_for_a_file() {
         text.contains("javascriptStack") || text.contains("libuv"),
         "{text}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Python instance probes (`py-instance`): read from the live instances, nothing wired
+
+/// A driver-mode Python harness over a `lib.py` made of `lib_src`, whose setup and unit bodies
+/// are given, with one `py-instance` probe per `(class, attr)` of module `lib`. `env` is added to
+/// the run environment. Returns the fixture, the run output and the series.
+fn py_instance_run(
+    lib_src: &str,
+    setup: &str,
+    unit: &str,
+    probes: &[(&str, &str)],
+    env: &[(&str, &str)],
+) -> (Fx, RunOutput, SeriesFile) {
+    let fx = fixture("", &["python"], &[1]);
+    fs::write(fx.work.join("lib.py"), lib_src).unwrap();
+    let tmpl = fs::read_to_string(fx.agent.join("dla_harness.py")).unwrap();
+    let indent = |t: &str| t.replace('\n', "\n    ");
+    let driver = tmpl
+        .replace("@@DLA_STEP@@", "40")
+        .replace("@@DLA_WARMUP@@", "1")
+        .replace("@@DLA_ROUNDS@@", "8")
+        .replace("@@DLA_REPEAT@@", "50")
+        .replace(
+            "raise NotImplementedError(\"DLA-HOOK setup has not been filled in\")",
+            &indent(setup),
+        )
+        .replace(
+            "raise NotImplementedError(\"DLA-HOOK unit has not been filled in\")",
+            &indent(unit),
+        );
+    fs::create_dir_all(fx.hdir.join("driver")).unwrap();
+    fs::write(fx.hdir.join("driver/dla_harness.py"), driver).unwrap();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut envs = vec![(
+        s("PYTHONPATH"),
+        format!("{}{sep}{}", fx.agent.display(), fx.work.display()),
+    )];
+    envs.extend(env.iter().map(|(k, v)| (s(k), s(v))));
+    let mut m = manifest(
+        Runtime::Python,
+        &[
+            "python3",
+            &fx.hdir.join("driver/dla_harness.py").to_string_lossy(),
+        ],
+        envs,
+        40,
+    );
+    m.mode = HarnessMode::Driver;
+    m.key_modes = vec![KeyMode::Fresh];
+    m.agent = AgentKind::DriverPython;
+    m.probes = probes
+        .iter()
+        .enumerate()
+        .map(|(i, (class, attr))| ProbeSpec {
+            id: format!("P{}", i + 1),
+            finding: Some(FindingId::new(i as u32 + 1)),
+            target: ProbeTarget::PyInstance {
+                module: s("lib"),
+                qualname: (*class).to_owned(),
+                attr: (*attr).to_owned(),
+            },
+            site: Some(s("lib.py:3")),
+        })
+        .collect();
+    write_manifest(&fx, &m);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let series = load(&fx, &out, 0);
+    (fx, out, series)
+}
+
+/// The values of a column, one per point (`None` where the point has no value).
+fn col_values(series: &SeriesFile, name: &str) -> Vec<Option<f64>> {
+    let i = series.column_index(name).unwrap_or_else(|| {
+        panic!(
+            "no column {name}; have {:?}",
+            series.columns.iter().map(|c| &c.name).collect::<Vec<_>>()
+        )
+    });
+    series.values(i).to_vec()
+}
+
+/// A registry the library builds itself inside its entry path: the driver never holds it.
+const REGISTRY_LIB: &str = r#"
+class Registry:
+    def __init__(self):
+        self._items = {}
+_STATE = {}
+def add(key, bounded=False):
+    reg = _STATE.get("r")
+    if reg is None:
+        reg = _STATE["r"] = Registry()
+    reg._items[key] = key
+    if bounded and len(reg._items) > 5:
+        reg._items.pop(next(iter(reg._items)))
+"#;
+
+#[test]
+fn python_instance_probe_grows_with_one_long_lived_instance_and_a_bounded_one_is_flat() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let (_fx, _out, grow) = py_instance_run(
+        REGISTRY_LIB,
+        "import lib",
+        "import lib\nlib.add(key)",
+        &[("Registry", "_items")],
+        &[],
+    );
+    let probe = "probe:lib.Registry._items";
+    assert!(passes(&grow, probe), "{:?}", col_values(&grow, probe));
+    // One instance, made by library code the driver never held; the largest equals the sum.
+    assert!(
+        col_values(&grow, &format!("{probe}.instances"))
+            .iter()
+            .flatten()
+            .all(|v| *v == 1.0)
+    );
+    assert_eq!(
+        col_values(&grow, probe),
+        col_values(&grow, &format!("{probe}.max"))
+    );
+    assert!(grow.column_index(&format!("{probe}.size")).is_none());
+    // The bounded control reads a column that stays flat.
+    let (_fx2, _out2, flat) = py_instance_run(
+        REGISTRY_LIB,
+        "import lib",
+        "import lib\nlib.add(key, True)",
+        &[("Registry", "_items")],
+        &[],
+    );
+    let v: Vec<f64> = col_values(&flat, probe).into_iter().flatten().collect();
+    assert_eq!(v.len(), 9, "{v:?}");
+    assert!(v.iter().all(|x| *x == 5.0), "{v:?}");
+    assert!(!passes(&flat, probe));
+}
+
+#[test]
+fn python_instance_probe_counts_live_instances_only_and_names_the_growth_by_instance_count() {
+    if !have(&["python3"]) {
+        return;
+    }
+    // Each unit builds and drops a Server (it refers to itself, so only a collection frees it);
+    // the library keeps exactly one.
+    let lib = r#"
+class Server:
+    def __init__(self):
+        self._conns = []
+        self.me = self
+_KEPT = []
+_ALL = []
+def churn(key):
+    if not _KEPT:
+        _KEPT.append(Server())
+    s = Server()
+    s._conns.append(key)
+def grow(key):
+    s = Server()
+    s._conns.extend([1, 2, 3])
+    _ALL.append(s)
+"#;
+    let (_fx, _out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.churn(key)",
+        &[("Server", "_conns")],
+        &[],
+    );
+    let inst = col_values(&series, "probe:lib.Server._conns.instances");
+    assert!(
+        inst.iter().flatten().all(|v| *v == 1.0),
+        "dead instances were counted: {inst:?}"
+    );
+    // The instance count itself is the growth: the sum and `.instances` grow, the largest is flat.
+    let (_fx2, _out2, g) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.grow(key)",
+        &[("Server", "_conns")],
+        &[],
+    );
+    let base = "probe:lib.Server._conns";
+    assert!(passes(&g, base) && passes(&g, &format!("{base}.instances")));
+    let max: Vec<f64> = col_values(&g, &format!("{base}.max"))
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(max.iter().all(|v| *v == 3.0), "{max:?}");
+}
+
+#[test]
+fn python_instance_probe_never_runs_project_code_and_reads_slots_subclasses_and_mangled_names() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let lib = r#"
+import os
+class Registry:
+    def __init__(self):
+        self._items = {}
+        self.__hidden = []
+class Sub(Registry):
+    pass
+class Slotted:
+    __slots__ = ("bag",)
+    def __init__(self):
+        self.bag = []
+class Prop:
+    calls = 0
+    def __init__(self):
+        self._v = {}
+    @property
+    def items(self):
+        Prop.calls += 1
+        return self._v
+    def __getattr__(self, name):
+        Prop.calls += 100
+        raise AttributeError(name)
+_KEEP = [Registry(), Sub(), Slotted(), Prop()]
+def step(key):
+    _KEEP[0]._items[key] = 1
+    _KEEP[1]._items[key] = 1
+    _KEEP[1]._Registry__hidden.append(key)
+    _KEEP[2].bag.append(key)
+    with open("calls.txt", "w") as fh:
+        fh.write(str(Prop.calls))
+"#;
+    let (fx, _out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.step(key)",
+        &[
+            ("Registry", "_items"),
+            ("Registry", "__hidden"),
+            ("Slotted", "bag"),
+            ("Prop", "items"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        fs::read_to_string(fx.work.join("calls.txt")).unwrap(),
+        "0",
+        "a probe ran a property or __getattr__"
+    );
+    let last = |n: &str| col_values(&series, n).into_iter().flatten().last().unwrap();
+    // The class and its subclass are both read: two instances, one key each per unit.
+    assert_eq!(last("probe:lib.Registry._items.instances"), 2.0);
+    assert_eq!(last("probe:lib.Registry.__hidden.instances"), 2.0);
+    assert!(last("probe:lib.Registry.__hidden") > 0.0);
+    assert!(last("probe:lib.Slotted.bag") > 0.0);
+    // A property is said, not read.
+    assert!(series.column_index("probe:lib.Prop.items").is_none());
+    assert!(
+        series.limitations.iter().any(|l| l
+            .starts_with("probe lib.Prop.items: could not read the field: the name is a property")),
+        "{:?}",
+        series.limitations
+    );
+}
+
+#[test]
+fn python_instance_probe_writes_no_value_for_a_read_cut_short() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let lib = r#"
+class Item:
+    def __init__(self):
+        self._v = []
+_ALL = [Item() for _ in range(60000)]
+def touch(key):
+    _ALL[0]._v.append(key)
+"#;
+    let (_fx, _out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.touch(key)",
+        &[("Item", "_v")],
+        &[("DLA_INSTANCE_SECS", "0.0001")],
+    );
+    // A partial sum is the oldest instances and would read flat: no value at any point.
+    assert!(
+        series.column_index("probe:lib.Item._v").is_none(),
+        "a partial sum was written"
+    );
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.contains("instance read stopped") && l.contains("no sum is written")),
+        "{:?}",
+        series.limitations
+    );
+}
+
+#[test]
+fn python_instance_probe_says_when_an_instance_holds_a_value_it_cannot_size() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let lib = r#"
+class Bag:
+    def __len__(self):
+        return 7
+class Holder:
+    def __init__(self, v):
+        self._items = v
+_KEEP = [Holder({}), Holder(Bag())]
+def step(key):
+    _KEEP[0]._items[key] = 1
+"#;
+    let (_fx, _out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.step(key)",
+        &[("Holder", "_items")],
+        &[],
+    );
+    assert!(series.column_index("probe:lib.Holder._items").is_some());
+    assert!(
+        series.limitations.iter().any(|l| l.starts_with(
+            "probe lib.Holder._items: partial read: some instances hold a value that is not a built-in container"
+        )),
+        "{:?}",
+        series.limitations
+    );
+}
+
+#[test]
+fn python_instance_probe_says_frozen_instances_and_writes_no_short_sum() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let lib = r#"
+import gc
+class Reg:
+    def __init__(self):
+        self._v = []
+_ALL = []
+_N = [0]
+def unit(key):
+    _N[0] += 1
+    r = Reg()
+    r._v.append(key)
+    _ALL.append(r)
+    if _N[0] == 45:
+        gc.freeze()
+"#;
+    let (_fx, _out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.unit(key)",
+        &[("Reg", "_v")],
+        &[],
+    );
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.contains("objects are frozen (gc.freeze)")),
+        "{:?}",
+        series.limitations
+    );
+    // Before the freeze the sum is read; after it instances are hidden, so no sum is written.
+    let v = col_values(&series, "probe:lib.Reg._v");
+    assert!(
+        v[0].is_some() && v.iter().skip(2).all(Option::is_none),
+        "{v:?}"
+    );
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.contains("probe lib.Reg._v:") && l.contains("no sum is written")),
+        "{:?}",
+        series.limitations
+    );
+}
+
+#[test]
+fn python_instance_probe_of_a_late_instance_is_not_listed_as_unwired() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let lib = r#"
+class Reg:
+    def __init__(self):
+        self._v = []
+_ALL = []
+_N = [0]
+def unit(key):
+    _N[0] += 1
+    if _N[0] == 50:
+        _ALL.append(Reg())
+    if _ALL:
+        _ALL[0]._v.append(key)
+"#;
+    let (_fx, out, series) = py_instance_run(
+        lib,
+        "import lib",
+        "import lib\nlib.unit(key)",
+        &[("Reg", "_v")],
+        &[],
+    );
+    // The first checkpoint found no instance, later ones read one.
+    let v = col_values(&series, "probe:lib.Reg._v");
+    assert!(v[0].is_none() && v.last().unwrap().is_some(), "{v:?}");
+    assert!(
+        series
+            .limitations
+            .iter()
+            .any(|l| l.starts_with("probe lib.Reg._v: no live instance of lib.Reg")),
+        "{:?}",
+        series.limitations
+    );
+    let cols: Vec<String> = series.columns.iter().map(|c| c.name.clone()).collect();
+    assert!(dla_workload::harness::run::unwired_probes(&series.limitations, &cols).is_empty());
+    let _ = out;
+    // An instance that never exists is listed, with the python remedy.
+    let (_fx2, _out2, never) = py_instance_run(
+        "class Reg:\n    def __init__(self):\n        self._v = []\ndef unit(key):\n    pass\n",
+        "import lib",
+        "import lib\nlib.unit(key)",
+        &[("Reg", "_v")],
+        &[],
+    );
+    let cols: Vec<String> = never.columns.iter().map(|c| c.name.clone()).collect();
+    let listed = dla_workload::harness::run::unwired_probes(&never.limitations, &cols);
+    assert_eq!(
+        listed,
+        [("lib.Reg._v".to_owned(), "Reg".to_owned(), true)],
+        "{:?}",
+        never.limitations
+    );
+}
+
+#[test]
+fn python_agent_says_a_probe_kind_it_does_not_know_instead_of_skipping_it_silently() {
+    if !have(&["python3"]) {
+        return;
+    }
+    let fx = fixture("", &["python"], &[1]);
+    let probes = fx.hdir.join("probes.json");
+    fs::write(
+        &probes,
+        r#"{"probes":[{"id":"P1","target":{"kind":"py-future-kind","module":"lib"}}]}"#,
+    )
+    .unwrap();
+    let out = fx.hdir.join("agent-out.jsonl");
+    let status = Command::new("python3")
+        .args([
+            "-c",
+            "import sitecustomize as dla; dla.checkpoint(1, last=True)",
+        ])
+        .env("PYTHONPATH", &fx.agent)
+        .env("DLA_HARNESS_OUT", &out)
+        .env("DLA_HARNESS_PROBES", &probes)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let text = fs::read_to_string(&out).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let said = rec["limitations"].to_string();
+    assert!(
+        said.contains("unknown probe kind") && said.contains("py-future-kind"),
+        "{said}"
+    );
+}
+
+// A series the agent ends on purpose, and the time limit of a capture run
+
+/// `normal` ordinary checkpoint rows, then one row that carries `series_end` (round `normal + 1`
+/// of 4 planned), then `tail`.
+fn stop_script(normal: u32, tail: &str) -> String {
+    format!(
+        "echo LINE-1\nfor i in $(seq 1 {normal}); do printf '{{\"dla_harness\":1,\"runtime\":\"RT\",\"phase\":\"checkpoint\",\"pid\":%s,\"x\":%s,\"t_ms\":%s}}\\n' $$ $((i*10)) $((i*5)) >> \"$DLA_HARNESS_OUT\"; done\nprintf '{{\"dla_harness\":1,\"runtime\":\"RT\",\"phase\":\"checkpoint\",\"pid\":%s,\"x\":%s,\"t_ms\":%s,\"last\":true,\"series_end\":{{\"why\":\"deadline\",\"round\":{},\"planned\":4,\"left_secs\":20.0,\"need_secs\":45.0}}}}\\n' $$ {} 99 >> \"$DLA_HARNESS_OUT\"\necho LINE-2\n{tail}",
+        normal + 1,
+        (normal + 1) * 10
+    )
+}
+
+#[test]
+fn a_series_stopped_on_purpose_is_not_worded_as_a_cut() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m) = hang_fixture(Runtime::Native, &stop_script(2, ""), 40);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let said = said(&out);
+    assert!(
+        said.contains("stopped its series at round 3 of 4 on purpose"),
+        "{said}"
+    );
+    assert!(said.contains("The record was taken at round 3"), "{said}");
+    assert!(!said.contains("wrote 3 of 4"), "{said}");
+    assert!(!said.contains("did not finish"), "{said}");
+    assert_eq!(out.stopped_early, ["p1-native"]);
+    assert_eq!(out.points, 3);
+    // The summary says it in its own line and never calls the series cut.
+    let o = run(&fx.ctx, "H1", &RunOptions::default()).unwrap();
+    let attention = o.summary["_attention"].to_string();
+    assert!(attention.contains("SERIES STOPPED EARLY"), "{attention}");
+    assert!(!attention.contains("PROCESS CUT"), "{attention}");
+    assert!(!attention.contains("the process was cut"), "{attention}");
+    assert_eq!(o.summary["stopped_early"], serde_json::json!(["p1-native"]));
+}
+
+#[test]
+fn a_deadline_stop_composes_with_the_finish_line() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // Three rows of four planned, the last with the stop; the process then hangs. The finish line
+    // counts the stop row as the last planned one: the grace of 1 s ends it, not the timeout.
+    let (fx, m) = hang_fixture(Runtime::Native, &stop_script(2, "sleep 300"), 60);
+    let t = std::time::Instant::now();
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    assert!(
+        t.elapsed().as_secs() < 25,
+        "stopped by the grace, not the timeout: {:?}",
+        t.elapsed()
+    );
+    let said = said(&out);
+    assert!(
+        said.contains(
+            "stopped its series at round 3 of 4 on purpose and the process did not exit after 1 s"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("all 4 rounds"), "{said}");
+    assert_eq!(out.stopped_early, ["p1-native"]);
+}
+
+fn python_capture_fixture(script: &str, timeout: u64) -> (Fx, HarnessManifest) {
+    let (fx, mut m) = hang_fixture(Runtime::Python, script, timeout);
+    m.timeout_secs = timeout;
+    write_manifest(&fx, &m);
+    (fx, m)
+}
+
+#[test]
+fn a_whole_retention_file_of_a_killed_process_is_listed_and_a_torn_one_is_not() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let tail = "d=\"$DLA_CAPTURE_DIR/$$\"; mkdir -p \"$d\"\nprintf '{\"dla_pyretain\":1,\"sites\":[],\"walk\":{\"kept\":0},\"limitations\":[]}\\n' > \"$d/py-1.retain.json\"\nprintf '{\"dla_pyretain\":1,\"sites\":[{\"si' > \"$d/py-2.retain.json\"\nsleep 300";
+    let (fx, m) = python_capture_fixture(&hang_script(2, tail), 3);
+    let opts = RunOptions {
+        capture: "heap".parse().unwrap(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let said = said(&out);
+    let listed: Vec<&str> = out.captures.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        listed.iter().any(|p| p.ends_with("py-1.retain.json")),
+        "{listed:?} {said}"
+    );
+    assert!(
+        !listed.iter().any(|p| p.ends_with("py-2.retain.json")),
+        "a torn file is not listed: {listed:?}"
+    );
+    let first = out
+        .captures
+        .iter()
+        .find(|c| c.path.ends_with("py-1.retain.json"))
+        .unwrap();
+    assert!(
+        first
+            .role
+            .as_deref()
+            .is_some_and(|r| r.contains("its round record was lost to the kill")),
+        "{first:?}"
+    );
+    assert!(
+        said.contains(
+            "py-1.retain.json was written whole before the kill; its round record was lost"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("not listed because the agent did not confirm them")
+            && said.contains("py-2.retain.json"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("--capture heap: no file was written"),
+        "{said}"
+    );
+}
+
+#[test]
+fn kill_time_and_time_limit_follow_the_final_timeout() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // The fake agent prints what the runner told it.
+    let tail = "echo \"SEEN kill=$DLA_KILL_AT limit=$DLA_TIME_LIMIT_SECS rounds=$DLA_ROUNDS\"";
+    let (fx, m) = python_capture_fixture(&hang_script(4, tail), 300);
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let opts = RunOptions {
+        capture: "heap,alloc".parse().unwrap(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = log_text(&fx, &out);
+    let line = seen.lines().find(|l| l.contains("SEEN kill=")).unwrap();
+    let kill: f64 = line
+        .split("kill=")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(
+        kill >= before + 299.0 && kill <= before + 310.0,
+        "the kill time is spawn plus the timeout: {kill} vs {before}"
+    );
+    // heap 60 + two profiles 24 + 15 = 99 kept back.
+    assert!(line.contains("limit=201 "), "{line}");
+    // The tool never cuts the rounds: the manifest's three stay.
+    assert!(line.contains("rounds=3"), "{line}");
+    assert!(
+        said(&out).contains("capture reserve: this capture run has 300 s; 99 s are kept back"),
+        "{}",
+        said(&out)
+    );
+    // A run without a capture gets no kill time and the whole timeout.
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let line = log_text(&fx, &out);
+    let line = line.lines().find(|l| l.contains("SEEN kill=")).unwrap();
+    assert!(line.contains("kill= limit=300 rounds=3"), "{line}");
 }

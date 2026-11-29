@@ -134,6 +134,7 @@ mod tests {
             ("WARMUP", "1"),
             ("ROUNDS", "8"),
             ("REPEAT", "64"),
+            ("SRC_DIR", "src"),
             ("CRATE", "demo"),
             ("UNSAFE_EXTERN", ""),
             ("SELECT", "\"shop.CartTest\""),

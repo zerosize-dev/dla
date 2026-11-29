@@ -146,6 +146,26 @@ impl<'a> Matcher<'a> {
             .unwrap_or_default()
     }
 
+    /// True when the finding `id` has an owner that the probe column `column` does not measure.
+    fn owns_another_holder(&self, id: &FindingId, column: &str) -> bool {
+        self.ledger
+            .finding(id)
+            .and_then(|f| f.owner.as_deref())
+            .is_some_and(|o| {
+                let o = o.trim();
+                // Only an owner spelled as a dotted holder path is known to be another holder.
+                // Any other spelling (`a::B::f`, `p.a.Pool.Run -> func literal`) is not read.
+                let dotted = !o.is_empty()
+                    && o.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    });
+                dotted && !dla_core::trend::probe_column_matches_owner(column, o)
+            })
+    }
+
     fn tree(&mut self, file: &str) -> Option<&(Tree, String)> {
         if !self.trees.contains_key(file) {
             let parsed = Lang::from_path(Path::new(file)).and_then(|lang| {
@@ -224,10 +244,14 @@ impl<'a> Matcher<'a> {
         let body = self
             .tree(&file)
             .and_then(|(t, src)| enclosing(t, src, line));
+        // A probe column names its holder: a finding that owns another holder is not tied
+        // to it by the body, only a finding with no owner or the column's own holder.
+        let is_probe = c.name.starts_with("probe:");
         for (id, ff, fl) in &sited {
             if *ff == file
                 && body.is_some_and(|(lo, hi)| (lo..=hi).contains(fl))
                 && !out.contains(id)
+                && !(is_probe && self.owns_another_holder(id, &c.name))
             {
                 out.push(id.clone());
             }
@@ -430,6 +454,55 @@ mod tests {
             m.candidates(&trend_of("store.py:4", None)),
             [FindingId::new(1)]
         );
+    }
+
+    #[test]
+    fn a_probe_column_in_a_body_ties_no_sibling_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = "class Registry:\n    def __init__(self):\n        self._entries = {}\n        self._seen = {}\n        self._log = []\n";
+        fs::write(dir.path().join("store.py"), py).unwrap();
+        let mut ledger = ledger_with(&[
+            ("census", Some("store.py:3")), // F1: no owner, at the column's site
+            ("census", Some("store.py:5")), // F2: no owner, in the body
+        ]);
+        let mut owned = |site: &str, owner: &str| {
+            let mut nf = NewFinding::new(
+                Origin::parse("census").unwrap(),
+                vec![dla_core::EvidenceId::new(1)],
+            );
+            nf.site = Some(site.into());
+            nf.owner = Some(owner.into());
+            ledger.add_finding(nf).unwrap();
+        };
+        owned("store.py:3", "pkg.Registry._entries"); // F3: the column's own holder
+        owned("store.py:4", "pkg.Registry._seen"); // F4: a sibling holder
+        let mut m = Matcher::new(dir.path(), &ledger);
+        let mut c = trend_of("store.py:3", None);
+        c.name = "probe:Registry._entries".into();
+        let got = m.candidates(&c);
+        for id in [1, 2, 3] {
+            assert!(got.contains(&FindingId::new(id)), "{id} in {got:?}");
+        }
+        assert!(!got.contains(&FindingId::new(4)), "{got:?}");
+    }
+
+    #[test]
+    fn a_probe_column_keeps_the_body_tie_of_an_owner_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = "class Registry:\n    def __init__(self):\n        self._entries = {}\n        self._seen = {}\n";
+        fs::write(dir.path().join("store.py"), py).unwrap();
+        let mut ledger = ledger_with(&[("census", Some("store.py:3"))]);
+        let mut nf = NewFinding::new(
+            Origin::parse("census").unwrap(),
+            vec![dla_core::EvidenceId::new(1)],
+        );
+        nf.site = Some("store.py:4".into());
+        nf.owner = Some("pkg::Registry::init -> closure".into());
+        ledger.add_finding(nf).unwrap();
+        let mut m = Matcher::new(dir.path(), &ledger);
+        let mut c = trend_of("store.py:3", None);
+        c.name = "probe:Registry._entries".into();
+        assert!(m.candidates(&c).contains(&FindingId::new(2)));
     }
 
     #[test]

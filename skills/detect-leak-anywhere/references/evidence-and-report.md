@@ -422,6 +422,10 @@ says so.
 
 ## Reading `not_wired`
 
-A target read `not_wired` was not measured: the probe was never wired to an object (fix the
-`dlaTrack` call and run again). Report it as "not measured: probe never wired", never as "not
-reached" or as clean.
+A target read `not_wired` was not measured: the probe read nothing, or only part, of its holder. The
+cause is in the detail, and the fix follows the cause (references/recovery.md, "A target that read
+`not_wired`"): `dlaTrack` for a Go probe that tracked nothing; another reading for a field with no size;
+one live instance kept for a Python instance probe; a cheaper driver for a partial read the time limit cut (none for the object cap); nothing for a
+path the tool could not resolve once coverage shows the code ran. Report it with the cause's own words
+(the detail's "not measured: ..." phrase), never as "not reached" or as clean, and never as "probe never
+wired" unless the cause is the untracked one.

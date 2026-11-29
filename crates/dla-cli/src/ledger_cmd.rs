@@ -943,7 +943,7 @@ fn refuse_target_pending(
         // The probe read nothing: not measured, not "not reached". Only the untracked cause
         // is a dlaTrack fix.
         let cause = m.wiring_cause();
-        let untracked = cause == dla_core::harness::WiringCause::Untracked;
+        let untracked = cause.is_driver_fix();
         return Err(Failure::refuse(
             core_codes::TARGET_PENDING,
             format!(
@@ -954,11 +954,30 @@ fn refuse_target_pending(
             ),
             if untracked {
                 format!(
-                    "the driver of {} with the object of its type tracked in setup, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
-                    m.harness
+                    "the driver of {} with {}, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                    m.harness,
+                    cause.driver_needs()
                 )
             } else {
-                "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+                if cause == dla_core::harness::WiringCause::PathFailed {
+                    format!(
+                        "a changed driver of {} that calls the code of the holder's writers, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        m.harness
+                    )
+                } else if cause == dla_core::harness::WiringCause::Partial {
+                    format!(
+                        "a cheaper driver of {} that lets the probe read all of the holder, then run again, or growth as the only reading of the target; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        m.harness
+                    )
+                } else if cause == dla_core::harness::WiringCause::Unrecorded {
+                    format!(
+                        "{} (the driver of {} is not the fix); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        cause.advice(),
+                        m.harness
+                    )
+                } else {
+                    "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+                }
             },
             if untracked {
                 format!(
@@ -1357,7 +1376,11 @@ fn refuse_uncaptured_residual(ctx: &Ctx, id: &OpenItemId) -> Res<()> {
     if view.state.status == dla_core::state::RunStatus::Aborted {
         return Ok(());
     }
-    let Some(u) = gate::uncaptured_residual_of(&view, &id.to_string()) else {
+    // A capture the tool failed at twice with the current driver is not asked for again: the
+    // item can be left unresolved, and the report prints it as not measured.
+    let Some(u) =
+        gate::uncaptured_residual_of(&view, &id.to_string()).filter(|u| u.parked.is_none())
+    else {
         return Ok(());
     };
     Err(Failure::refuse(
@@ -1366,11 +1389,7 @@ fn refuse_uncaptured_residual(ctx: &Ctx, id: &OpenItemId) -> Res<()> {
             "{id} cannot be left unresolved: it is a heap residual above its threshold and no summarized capture of its largest row ({}) exists: no retention or allocation-stack summary computed from capture files under harness/{}/ was written after the first series of the driver that wrote it (a capture taken before it, or of an earlier driver, says nothing of it; a capture run that records it could not write stacks releases it){}",
             u.series.join(", "),
             u.harness,
-            if u.blind.is_some() {
-                format!("; {}", u.blind_text())
-            } else {
-                String::new()
-            }
+            u.note()
         ),
         format!(
             "a capture of {} taken for {} and its summaries (who keeps the growth), then the item resolved by what they show",

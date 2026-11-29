@@ -319,6 +319,22 @@ pub fn build_series(
     // Points whose record lost sections: `(point number, sections)`.
     let mut reduced: Vec<(usize, Vec<String>)> = Vec::new();
 
+    // The probes (by path) a limit cut at any point of the series: such a column is the size of
+    // the holder at every point, never the reachable count at one point and the size at another.
+    let cut_paths: BTreeSet<String> = points
+        .iter()
+        .filter_map(|p| p.rec.as_ref())
+        .flat_map(|r| r.dump.probes.iter().flatten())
+        .filter(|probe| {
+            probe.agg.as_deref() != Some("sum")
+                && probe
+                    .error
+                    .as_deref()
+                    .is_some_and(dla_core::harness::is_walk_cut)
+        })
+        .filter_map(|probe| probe.path.clone().or_else(|| probe.name.clone()))
+        .collect();
+
     for (i, p) in points.iter().enumerate() {
         if let Some(rec) = &p.rec {
             let src = source_tag(runtime, rec.dump.phase);
@@ -361,8 +377,24 @@ pub fn build_series(
                 let Some(path) = probe.path.clone().or_else(|| probe.name.clone()) else {
                     continue;
                 };
-                let primary = probe.reachable.or(probe.size);
-                if primary.is_none() && probe.bytes.is_none() {
+                // `agg` `sum` (a Python instance probe): the primary figure is the exact sum of the
+                // sizes over the live instances; a record with no sum (no instance, or a read cut
+                // short) has no column at that point, never a 0 and never a partial sum.
+                let summed = probe.agg.as_deref() == Some("sum");
+                // A walk a limit cut counts the cap, not the holder. One measure per column for the
+                // whole series: once any point of the probe was cut, the column is the size at every
+                // point and the reachable count is left out (the agent says `partial read`).
+                let reached = if cut_paths.contains(&path) {
+                    None
+                } else {
+                    probe.reachable
+                };
+                let primary = if summed {
+                    probe.size
+                } else {
+                    reached.or(probe.size)
+                };
+                if primary.is_none() && (probe.bytes.is_none() || summed) {
                     if let Some(e) = &probe.error {
                         note(format!("probe {path}: {e}"), &mut limitations);
                     }
@@ -396,7 +428,17 @@ pub fn build_series(
                 if let Some(v) = primary {
                     put(&mut t, base.clone(), v);
                 }
-                if let (Some(_), Some(s)) = (probe.reachable, probe.size) {
+                if summed {
+                    for (suffix, v) in [
+                        ("instances", probe.instances),
+                        ("max", probe.max),
+                        ("reachable", probe.reachable),
+                    ] {
+                        if let Some(v) = v {
+                            put(&mut t, format!("{base}.{suffix}"), v);
+                        }
+                    }
+                } else if let (Some(_), Some(s)) = (reached, probe.size) {
                     put(&mut t, format!("{base}.size"), s);
                 }
                 if let Some(b) = probe.bytes {
@@ -968,6 +1010,115 @@ mod tests {
         let s2 = build_series(&ctx(), &manifest(Runtime::Jvm), &params(), &plain);
         let i = s2.column_index("probe:shop.Cache.M").unwrap();
         assert_eq!(s2.columns[i].region, SeriesRegion::Heap);
+    }
+
+    #[test]
+    fn a_walk_a_limit_cut_never_puts_its_cap_in_the_column() {
+        let point = |k: u32, probe: serde_json::Value| {
+            pt(
+                f64::from(k),
+                json!({"dla_harness":1,"phase":"exit","pid":1,"runtime":"python",
+                "values":{"os.rss": 5e6},"probes":[probe]}),
+            )
+        };
+        let rec = |size: f64, reachable: f64, error: serde_json::Value| json!({"id":"P1","path":"pkg.CACHE","size":size,"reachable":reachable,"bytes":null,"error":error});
+        let pts = vec![
+            point(1, rec(10.0, 40.0, json!(null))),
+            // The walk hit the cap: `reachable` is the cap, the holder holds `size` entries.
+            point(
+                2,
+                rec(50.0, 1000.0, json!("walk truncated at 1000 objects")),
+            ),
+            point(3, rec(90.0, 1000.0, json!("walk stopped at the deadline"))),
+        ];
+        let s = build_series(&ctx(), &manifest(Runtime::Python), &params(), &pts);
+        let i = s.column_index("probe:pkg.CACHE").unwrap();
+        // One measure for the whole column: the size at every point (a point before the cut does
+        // not read the reachable count), never the cap. No side column of sizes is written.
+        assert_eq!(s.values(i), [Some(10.0), Some(50.0), Some(90.0)]);
+        assert!(s.column_index("probe:pkg.CACHE.size").is_none());
+    }
+
+    #[test]
+    fn a_summed_instance_record_is_a_sum_column_with_siblings_and_no_value_when_it_has_no_sum() {
+        let rec = |size: serde_json::Value, extra: serde_json::Value| {
+            let mut p = json!({"id":"P1","path":"pkg.Reg._items","size":size,"reachable":9.0,
+                "bytes":null,"instances":2.0,"max":3.0,"agg":"sum","error":null});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let point = |k: u32, probe: serde_json::Value| {
+            pt(
+                f64::from(k),
+                json!({"dla_harness":1,"phase":"exit","pid":1,"runtime":"python",
+                "values":{"os.rss": 5e6},"probes":[probe]}),
+            )
+        };
+        let pts = vec![
+            point(1, rec(json!(5.0), json!({}))),
+            // A point with no sum (no live instance, or a read cut short): no value, never 0.
+            point(
+                2,
+                rec(
+                    json!(null),
+                    json!({"instances":0.0,"max":null,"reachable":null,"error":"no live instance of pkg.Reg at this checkpoint: nothing measured"}),
+                ),
+            ),
+            point(
+                3,
+                rec(
+                    json!(null),
+                    json!({"partial":true,"error":"could not read the field: instance read stopped"}),
+                ),
+            ),
+            point(4, rec(json!(7.0), json!({}))),
+        ];
+        let s = build_series(&ctx(), &manifest(Runtime::Python), &params(), &pts);
+        s.validate().unwrap();
+        let names: Vec<_> = s.columns.iter().map(|c| c.name.as_str()).collect();
+        // The primary is the sum (not the reachable count); the siblings are named; no `.size`.
+        let i = s.column_index("probe:pkg.Reg._items").unwrap();
+        assert_eq!(s.values(i), [Some(5.0), None, None, Some(7.0)]);
+        let n = s.column_index("probe:pkg.Reg._items.instances").unwrap();
+        assert_eq!(s.values(n)[0], Some(2.0));
+        assert!(names.contains(&"probe:pkg.Reg._items.max"), "{names:?}");
+        assert!(
+            names.contains(&"probe:pkg.Reg._items.reachable"),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"probe:pkg.Reg._items.size"), "{names:?}");
+        // The limitation says why two points have no value.
+        assert!(
+            s.limitations
+                .iter()
+                .any(|l| l.starts_with("probe pkg.Reg._items: no live instance of ")),
+            "{:?}",
+            s.limitations
+        );
+        assert!(
+            s.limitations
+                .iter()
+                .any(|l| l.contains("instance read stopped")),
+            "{:?}",
+            s.limitations
+        );
+        // A record with no `agg` keeps the reachable figure as the primary and a `.size` sibling.
+        let plain = vec![
+            point(
+                1,
+                json!({"id":"P1","path":"pkg.Reg._items","size":3,"reachable":9.0,"bytes":null}),
+            ),
+            point(
+                2,
+                json!({"id":"P1","path":"pkg.Reg._items","size":4,"reachable":10.0,"bytes":null}),
+            ),
+        ];
+        let s2 = build_series(&ctx(), &manifest(Runtime::Python), &params(), &plain);
+        let i = s2.column_index("probe:pkg.Reg._items").unwrap();
+        assert_eq!(s2.values(i), [Some(9.0), Some(10.0)]);
+        assert!(s2.column_index("probe:pkg.Reg._items.size").is_some());
     }
 
     #[test]

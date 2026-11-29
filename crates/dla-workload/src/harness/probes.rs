@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | JVM | `static*` owner `pkg.Class.FIELD` | `JvmStatic`; plus `JvmClass` for every class holding a candidate |
 //! | JVM | `container-field`, `registry-field` owner `pkg.Class.field` (an instance field, lifetime `object`) | `JvmInstance` first, then the `JvmClass` of the owner |
-//! | Python | `module-global`, `module-pointer` owner `a.b.NAME` | `PyGlobal`; `class-attr`, `cache-decorator` -> `PyAttr`; `PyModule` for every module with a candidate |
+//! | Python | `module-global`, `module-pointer` owner `a.b.NAME` | `PyGlobal`; `class-attr`, `cache-decorator` -> `PyAttr`; `instance-field`, `registry-field` owner `a.b.Class.attr` -> `PyInstance` (read from the live instances, nothing wired); `PyModule` for every module with a candidate |
 //! | Node | any holder in a file | `NodeModule` for the file, with the file's top-level names |
 //! | Go | package variable | `GoVar`, driver mode only |
 //! | Go | `container-field`, `registry-field` owner `<pkg>.<file>.<Type>.<field>` | `GoField`, driver mode only, in the package the driver is in; read by reflection from the objects the driver passes to `dlaTrack` |
@@ -358,19 +358,9 @@ fn candidates(ctx: &ToolCtx, ledger: &Ledger, rt: Runtime) -> Vec<Cand> {
 }
 
 /// Dotted module name of a Python source file (`ingest/registry.py` -> `ingest.registry`;
-/// a `src/` layout without `src/__init__.py` drops `src`).
+/// a `src/` layout without `src/__init__.py` drops `src`). See [`dla_census::model::python_module`].
 pub fn python_module(project: &Path, rel: &str) -> String {
-    let mut parts: Vec<&str> = rel.trim_end_matches(".py").split('/').collect();
-    if parts.last() == Some(&"__init__") {
-        parts.pop();
-    }
-    if parts.first() == Some(&"src")
-        && parts.len() > 1
-        && !project.join("src/__init__.py").is_file()
-    {
-        parts.remove(0);
-    }
-    parts.join(".")
+    dla_census::model::python_module(project, rel)
 }
 
 fn jvm_class_of(owner: &str) -> Option<(&str, &str)> {
@@ -422,12 +412,9 @@ fn targets_for(
             }
         }
         Runtime::Python => {
-            let m = python_module(project, file);
-            let rest = c
-                .owner
-                .strip_prefix(&format!("{m}."))
-                .unwrap_or(&c.owner)
-                .to_owned();
+            // The census owner keeps `src.` of a `src/` layout; the probe asks the interpreter
+            // for the import path, so module and qualname both come from the shared helper.
+            let (m, rest) = dla_census::model::python_import_owner(project, file, &c.owner);
             match c.kind.as_str() {
                 // A cached module-level function is read as a global: the wrapper's size is
                 // its `currsize`.
@@ -442,6 +429,21 @@ fn targets_for(
                         module: m.clone(),
                         qualname: rest,
                     });
+                }
+                // An attribute of the instances of a class (`self.x = {}`): the agent reads it
+                // from the live instances at each checkpoint. A class made inside a function
+                // (`<locals>`) has no module-level name, so no probe can find it.
+                "instance-field" | "registry-field" if !rest.contains("<locals>") => {
+                    if let Some((qualname, attr)) = rest.rsplit_once('.')
+                        && !qualname.is_empty()
+                        && !attr.is_empty()
+                    {
+                        specific.push(ProbeTarget::PyInstance {
+                            module: m.clone(),
+                            qualname: qualname.to_owned(),
+                            attr: attr.to_owned(),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -631,6 +633,7 @@ pub fn derive(
             }
         }
     }
+    settle_instance_probes(&mut specific, &asked, &mut out.notes);
     // A finding asked for with --probe that gets no target of its own is said, never dropped.
     for id in &asked {
         let Some(c) = cands.iter().find(|c| c.finding.as_ref() == Some(id)) else {
@@ -714,6 +717,46 @@ pub fn derive(
         });
     }
     Ok(out)
+}
+
+/// One column per path, and the read order of the instance probes. A class attribute (or module
+/// global) of the same path wins over the instance reading, and a note says so. The agent reads
+/// the instance probes in list order under a time limit, so the probes of the findings asked for
+/// with `--probe` and `--next` come first.
+fn settle_instance_probes(
+    specific: &mut Vec<(ProbeTarget, Option<FindingId>, Option<String>)>,
+    asked: &[FindingId],
+    notes: &mut Vec<String>,
+) {
+    let attr_paths: Vec<String> = specific
+        .iter()
+        .filter_map(|(t, _, _)| match t {
+            ProbeTarget::PyAttr { module, qualname } => Some(format!("{module}.{qualname}")),
+            ProbeTarget::PyGlobal { module, name } => Some(format!("{module}.{name}")),
+            _ => None,
+        })
+        .collect();
+    specific.retain(|(t, _, _)| match t {
+        ProbeTarget::PyInstance {
+            module,
+            qualname,
+            attr,
+        } => {
+            let path = format!("{module}.{qualname}.{attr}");
+            let dup = attr_paths.contains(&path);
+            if dup {
+                notes.push(format!(
+                    "{path} is a class attribute and an instance attribute: the class attribute is read, the instance reading is dropped (one column per path)"
+                ));
+            }
+            !dup
+        }
+        _ => true,
+    });
+    specific.sort_by_key(|(t, f, _)| {
+        matches!(t, ProbeTarget::PyInstance { .. })
+            && !f.as_ref().is_some_and(|f| asked.contains(f))
+    });
 }
 
 /// The text of `probes.json`: `{"probes": [...]}` with the scanned top-level `names` added to
@@ -1157,6 +1200,40 @@ mod tests {
                 name: "_LISTENERS".into()
             }]
         );
+        // A `src/` layout: the census owner keeps `src.`, the probe asks for the import path.
+        for (kind, owner, want) in [
+            (
+                "class-attr",
+                "src.pkg.store.Cache.items",
+                ProbeTarget::PyAttr {
+                    module: "pkg.store".into(),
+                    qualname: "Cache.items".into(),
+                },
+            ),
+            (
+                "module-global",
+                "src.pkg.store.REGISTRY",
+                ProbeTarget::PyGlobal {
+                    module: "pkg.store".into(),
+                    name: "REGISTRY".into(),
+                },
+            ),
+        ] {
+            let (sp, md) = targets_for(
+                d.path(),
+                Runtime::Python,
+                &c(kind, owner, "src/pkg/store.py:4"),
+                false,
+                None,
+            );
+            assert_eq!(sp, [want], "{owner}");
+            assert_eq!(
+                md,
+                [ProbeTarget::PyModule {
+                    module: "pkg.store".into()
+                }]
+            );
+        }
         let (sp, _) = targets_for(
             d.path(),
             Runtime::Go,
@@ -1187,6 +1264,104 @@ mod tests {
                 name: "topics".into()
             }]
         );
+    }
+
+    #[test]
+    fn python_instance_fields_get_an_instance_probe_before_the_module_probe() {
+        let d = tempfile::tempdir().unwrap();
+        let c = |kind: &str, owner: &str| Cand {
+            finding: None,
+            owner: owner.to_owned(),
+            kind: kind.to_owned(),
+            site: "src/pkg/reg.py:5".to_owned(),
+        };
+        let module = ProbeTarget::PyModule {
+            module: "pkg.reg".into(),
+        };
+        // A `src/` layout: the owner keeps `src.`; a nested class keeps its dotted name.
+        for (kind, owner, qual) in [
+            ("instance-field", "src.pkg.reg.Registry._items", "Registry"),
+            ("registry-field", "src.pkg.reg.Registry._items", "Registry"),
+            (
+                "instance-field",
+                "src.pkg.reg.Outer.Inner._items",
+                "Outer.Inner",
+            ),
+        ] {
+            let (sp, md) = targets_for(d.path(), Runtime::Python, &c(kind, owner), false, None);
+            assert_eq!(
+                sp,
+                [ProbeTarget::PyInstance {
+                    module: "pkg.reg".into(),
+                    qualname: qual.into(),
+                    attr: "_items".into()
+                }],
+                "{owner}"
+            );
+            assert_eq!(md.as_slice(), std::slice::from_ref(&module));
+        }
+        // A class made inside a function has no module-level name: no instance probe.
+        let (sp, md) = targets_for(
+            d.path(),
+            Runtime::Python,
+            &c("instance-field", "src.pkg.reg.make.<locals>.Box._items"),
+            false,
+            None,
+        );
+        assert!(sp.is_empty(), "{sp:?}");
+        assert_eq!(md, [module]);
+        // A class attribute stays a class-attribute probe.
+        let (sp, _) = targets_for(
+            d.path(),
+            Runtime::Python,
+            &c("class-attr", "src.pkg.reg.Registry._items"),
+            false,
+            None,
+        );
+        assert!(matches!(sp[..], [ProbeTarget::PyAttr { .. }]), "{sp:?}");
+    }
+
+    #[test]
+    fn one_column_per_path_and_asked_instance_probes_are_read_first() {
+        let inst = |class: &str| ProbeTarget::PyInstance {
+            module: "pkg.reg".into(),
+            qualname: class.into(),
+            attr: "_items".into(),
+        };
+        let f = |n: u32| Some(FindingId::new(n));
+        let mut specific = vec![
+            (inst("A"), f(1), None),
+            (inst("B"), f(2), None),
+            (
+                ProbeTarget::PyAttr {
+                    module: "pkg.reg".into(),
+                    qualname: "A._items".into(),
+                },
+                f(3),
+                None,
+            ),
+            (
+                ProbeTarget::PyGlobal {
+                    module: "pkg.reg".into(),
+                    name: "G".into(),
+                },
+                None,
+                None,
+            ),
+        ];
+        let mut notes = Vec::new();
+        settle_instance_probes(&mut specific, &[FindingId::new(2)], &mut notes);
+        // The instance probe of A has the same path as the class attribute: one column, said.
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("pkg.reg.A._items") && notes[0].contains("one column per path"));
+        let targets: Vec<&ProbeTarget> = specific.iter().map(|(t, _, _)| t).collect();
+        assert_eq!(targets.len(), 3, "{targets:?}");
+        assert_eq!(*targets[0], inst("B"));
+        // An instance probe nobody asked for goes after the asked one.
+        let mut specific = vec![(inst("A"), f(1), None), (inst("B"), f(2), None)];
+        settle_instance_probes(&mut specific, &[FindingId::new(2)], &mut Vec::new());
+        assert_eq!(specific[0].0, inst("B"));
+        assert_eq!(specific[1].0, inst("A"));
     }
 
     #[test]

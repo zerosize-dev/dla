@@ -503,6 +503,13 @@ fn probe_text(project: &Path, a: &Asked, probes: &[ProbeSpec]) -> Option<String>
         ProbeTarget::PyAttr { module, qualname } => {
             format!("size of {module}.{qualname} (cache_info().currsize or len)")
         }
+        ProbeTarget::PyInstance {
+            module,
+            qualname,
+            attr,
+        } => format!(
+            "attribute {attr} of the live instances of {module}.{qualname}, summed over them at each checkpoint (the probe finds the instances itself and runs no project code): keep one live instance of {qualname} until the last checkpoint, built in setup or kept in the state the units share"
+        ),
         ProbeTarget::PyModule { module } => {
             format!("size and reachable memory of the containers in module {module}")
         }
@@ -1079,10 +1086,51 @@ pub fn focus_notes(
     }
     if missed
         .values()
-        .any(|m| unwired(m) && cause_of(m) != dla_core::harness::WiringCause::Untracked)
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::NoInstance)
+    {
+        out.push(format!(
+            "Not wired: the probe of some Python targets found no live instance of the class at any checkpoint, so nothing was measured (not measured, not \"not reached\"). In the driver, {}, and feed that instance with the unit.",
+            dla_core::harness::WiringCause::NoInstance.advice()
+        ));
+    }
+    if missed.values().any(|m| {
+        unwired(m)
+            && !matches!(
+                cause_of(m),
+                dla_core::harness::WiringCause::Untracked
+                    | dla_core::harness::WiringCause::NoInstance
+                    | dla_core::harness::WiringCause::Partial
+                    | dla_core::harness::WiringCause::PathFailed
+                    | dla_core::harness::WiringCause::Unrecorded
+            )
+    }) {
+        out.push(
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Unrecorded)
+    {
+        out.push(format!(
+            "Not measured: the probe of some targets read nothing in an earlier harness and no reason was recorded. {}; do not add dlaTrack for them.",
+            dla_core::harness::WiringCause::Unrecorded.advice()
+        ));
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::PathFailed)
     {
         out.push(
-            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+            "Not measured: the tool could not resolve the holder's path of some targets in an earlier harness. Make this driver call the code of the holder's writers (named below); if the path still fails, the target settles as not measured. This is no dlaTrack fix.".to_owned(),
+        );
+    }
+    if missed
+        .values()
+        .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Partial)
+    {
+        out.push(
+            "Not measured: the probe of some targets read only part of the holder in an earlier harness. If the time limit cut the read, make this driver cheaper (fewer or smaller units per round); if objects were frozen with gc.freeze, do not freeze before the instances exist. A part that still stays unread gives growth only, where a sum is written.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {
@@ -1314,6 +1362,90 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("F1 was declared in H1 and the probe was never wired")),
             "{notes:?}"
+        );
+        // A Python target with no live instance: keep one alive, never dlaTrack.
+        let mut inst = missed.clone();
+        inst.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items found {}a.Reg",
+                    dla_core::harness::PY_NO_INSTANCE_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&inst, &asked);
+        assert!(
+            n.iter()
+                .any(|x| x.contains("keep one instance of the class alive"))
+                && !n
+                    .iter()
+                    .any(|x| x.contains("dlaTrack") || x.contains("another reading")),
+            "{n:?}"
+        );
+        // A partial read is not a dlaTrack fix either, and the general sentence says so.
+        let mut part = missed.clone();
+        part.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items {}: objects are frozen",
+                    dla_core::harness::WIRING_PARTIAL_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&part, &asked);
+        assert!(
+            n.iter()
+                .any(|x| x.contains("cheaper") && x.contains("read only part of the holder"))
+                && !n.iter().any(|x| x.contains("another reading")),
+            "{n:?}"
+        );
+        // A failed path has its own note: a driver that calls the writers, never another reading.
+        let mut pf = missed.clone();
+        pf.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items {}: no attribute",
+                    dla_core::harness::WIRING_PATH_FAILED_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&pf, &asked);
+        assert!(
+            n.iter().any(|x| x.contains("holder's path")
+                && x.contains("call the code of the holder's writers")
+                && x.contains("settles as not measured"))
+                && !n.iter().any(|x| x.contains("another reading")),
+            "{n:?}"
+        );
+        // No reason recorded has its own note, with the cause's own advice and no `another reading`.
+        let mut unrec = missed.clone();
+        unrec.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: "probe a.Reg._items read nothing and no reason was recorded".into(),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&unrec, &asked);
+        assert!(
+            n.iter().any(|x| x.contains("no reason was recorded")
+                && x.contains("read the limitations of the run"))
+                && !n.iter().any(|x| x.contains("another reading")),
+            "{n:?}"
         );
         // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.
         missed.insert(

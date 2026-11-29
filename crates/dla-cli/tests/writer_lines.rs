@@ -614,7 +614,10 @@ fn a_rust_driver_that_leaves_the_guard_open_runs_the_writer_and_reads_as_before(
     );
     let v = r.verdict("S1");
     assert_eq!(v["verdict"], "executed", "{v}");
-    assert_eq!(v["detail"], "function submit at src/lib.rs:15 was executed");
+    assert_eq!(
+        v["detail"],
+        "function submit at src/lib.rs:15 was executed; a line that adds to the holder ran"
+    );
     assert!(v.get("remedy").is_none(), "{v}");
     // The line ran at least once per unit of one step (it ran, so the coverage was not taken again).
     let rec = r.executed("H1", "S1");

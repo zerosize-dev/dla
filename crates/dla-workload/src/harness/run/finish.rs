@@ -130,6 +130,8 @@ pub(super) struct DumpWatch {
     tail: Vec<u8>,
     counts: HashMap<Option<u64>, u32>,
     reached: bool,
+    /// A checkpoint row said the process ended its series on purpose: nothing more is planned.
+    stopped: bool,
     /// Size of the last checkpoint of the process that wrote the most.
     last_x: Option<f64>,
     best: u32,
@@ -145,6 +147,7 @@ impl DumpWatch {
             tail: Vec::new(),
             counts: HashMap::new(),
             reached: false,
+            stopped: false,
             last_x: None,
             best: 0,
         }
@@ -185,6 +188,11 @@ impl DumpWatch {
                 continue;
             };
             if phase == "checkpoint" {
+                // The agent ended its series here on purpose (the time before the kill would not
+                // hold another round and the last checkpoint): this row is the last one planned.
+                if row.get("series_end").is_some_and(Value::is_object) {
+                    self.stopped = true;
+                }
                 let pid = row.get("pid").and_then(Value::as_u64);
                 let n = self.counts.entry(pid).or_insert(0);
                 *n += 1;
@@ -199,7 +207,7 @@ impl DumpWatch {
             if self.reached && phase != "tick" {
                 fed.activity = true;
             }
-            if !self.reached && self.best >= self.planned {
+            if !self.reached && (self.best >= self.planned || self.stopped) {
                 self.reached = true;
                 fed.reached_now = true;
             }

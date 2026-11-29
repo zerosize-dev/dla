@@ -433,6 +433,30 @@ impl R {
         .unwrap();
     }
 
+    /// A retention record whose walk the deadline cut: no capture.
+    fn cut_record(&self) {
+        let mut l = Ledger::load(&self.run_dir).unwrap();
+        l.add_evidence(NewEvidence {
+            source: Source::Artifact {
+                path: "harness/H1/out/p1-fresh/capture/1/heap-1.json".into(),
+                sha256: "0".into(),
+            },
+            tool: Tool {
+                name: dla_core::measured_holders::TOOL.into(),
+                version: "1".into(),
+            },
+            authority: Authority::Live,
+            kind: EvidenceKind::RetentionPath,
+            result: json!({"holders": [],
+                "walk_cut": {"why": "deadline", "not_walked": 3, "kept": 40, "bound_secs": 8.0}}),
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+    }
+
     /// The `fix` the refusal of resolving O1 names.
     fn refusal_fix(&self) -> String {
         let (_, v) = self.resolve_o1("inconclusive", "x");
@@ -449,6 +473,23 @@ fn after_a_flat_or_blind_capture_the_refusal_names_only_the_alloc_test() {
         r.stack_summary(blind);
         assert_eq!(r.refusal_fix(), "dla alloc-test H1", "blind {blind}");
     }
+}
+
+#[test]
+fn a_cut_retention_record_is_no_flat_capture_in_the_refusal_or_the_gate_text() {
+    let r = scene("3h", Verdict::Executed);
+    r.cut_record();
+    let fix = r.refusal_fix();
+    assert!(
+        fix.contains("dla harness run H1"),
+        "the capture is still to be taken: {fix}"
+    );
+    r.run(&["gate", "check", "--final"]);
+    let gate = fs::read_to_string(r.run_dir.join("gate/final.json")).unwrap();
+    assert!(
+        !gate.contains("no stack grew across it") && !gate.contains("shows a growing stack"),
+        "{gate}"
+    );
 }
 
 #[test]

@@ -226,6 +226,48 @@ pub const WIRING_NO_SIZE_MARK: &str = "could not read the field";
 /// The text a `not_wired` detail carries when no `probe <path>:` limitation said why it read nothing.
 pub const WIRING_UNRECORDED_MARK: &str = "read nothing and no reason was recorded";
 
+/// The text a Node agent writes after `probe <path>: ` for an ES module it cannot check (no
+/// `module.registerHooks`): the module may or may not have loaded. Never "not loaded", never a
+/// failed path.
+pub const NODE_ESM_UNKNOWN_MARK: &str = "could not tell whether the module loaded";
+
+/// The text a `not_wired` detail carries when the Python probe found its module loaded and the
+/// attribute path of the holder failed (the agent says it after `probe <path>: `).
+pub const WIRING_PATH_FAILED_MARK: &str = "attribute path failed";
+
+/// The text of the Python agent's status line for a module that was loaded and had no container the
+/// probe could read (`probe <module>: loaded, no container`).
+pub const PY_NO_CONTAINER_MARK: &str = "loaded, no container";
+
+/// The start of the status a Python or Node agent writes for a module the workload did not import
+/// (`probe <module>: module not loaded ...`). Any other status says the module loaded.
+pub const PY_NOT_LOADED_MARK: &str = "module not loaded";
+
+/// The text of the Python agent's status line for a probe that read a holder.
+pub const PY_PROBE_OK_MARK: &str = "ok";
+
+/// The start of the text a Python instance probe carries when no live instance of its class
+/// existed at a checkpoint (`probe <path>: no live instance of <class> ...`). The trend reads
+/// it, and the run warns on it.
+pub const PY_NO_INSTANCE_MARK: &str = "no live instance of ";
+
+/// The text a `not_wired` detail carries when a Python probe read only part of its holder: the
+/// instances it could not scan (Python: objects frozen with `gc.freeze`), a value with no
+/// readable length, a read the time limit stopped, or a walk the object cap cut (Python and
+/// Node). A rerun or a cheaper driver can change the time limit's cut, never the object cap's.
+pub const WIRING_PARTIAL_MARK: &str = "partial read";
+
+/// True when an agent's probe error says a limit (the object cap or the deadline) stopped the walk
+/// of a holder. The count it holds is then the cap or the time, never a reading of the holder.
+pub fn is_walk_cut(error: &str) -> bool {
+    error.starts_with("walk truncated") || error.starts_with("walk stopped")
+}
+
+/// The text a `not_wired` detail carries when the coverage of the same run shows the function
+/// that holds the target's writers ran. A path the tool could not resolve in such a run is the
+/// tool's fault, not a driver that never called the code, so one run settles it.
+pub const WIRING_CODE_RAN_MARK: &str = "coverage shows the code ran";
+
 /// Why a probe read nothing under the one verdict `not_wired`. Read it from the detail with
 /// [`WiringCause::of_detail`]; every text that explains the verdict takes its words from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,15 +278,31 @@ pub enum WiringCause {
     NoSize,
     /// The probe read nothing and no reason was recorded.
     Unrecorded,
+    /// Python: the module was loaded and the attribute path of the holder failed. The tool could
+    /// not resolve the path; it is no driver fault.
+    PathFailed,
+    /// Python instance probe: the class was found and no live instance of it existed at any
+    /// checkpoint. The fix is in the driver: keep one instance alive.
+    NoInstance,
+    /// Python: the probe read only part of the holder (frozen instances, a value of a kind it
+    /// cannot size, or a read the time limit cut). A sum of the part may show growth, but a flat
+    /// one says nothing. A rerun or a cheaper driver can change it.
+    Partial,
 }
 
 impl WiringCause {
     /// The cause a `not_wired` detail says. An empty or unknown detail is [`Self::Unrecorded`].
     pub fn of_detail(detail: &str) -> Self {
-        if detail.contains(WIRING_NO_SIZE_MARK) {
+        if detail.contains(WIRING_PARTIAL_MARK) {
+            Self::Partial
+        } else if detail.contains(WIRING_PATH_FAILED_MARK) {
+            Self::PathFailed
+        } else if detail.contains(WIRING_NO_SIZE_MARK) {
             Self::NoSize
         } else if detail.contains(GO_UNTRACKED_MARK) {
             Self::Untracked
+        } else if detail.contains(PY_NO_INSTANCE_MARK) {
+            Self::NoInstance
         } else {
             Self::Unrecorded
         }
@@ -256,6 +314,13 @@ impl WiringCause {
             Self::Untracked => "not measured: the probe was never wired",
             Self::NoSize => "not measured: the probe cannot read a size of that field kind",
             Self::Unrecorded => "not measured: the probe read nothing and no reason was recorded",
+            Self::PathFailed => {
+                "not measured: the module loaded and the tool could not resolve the path of the holder"
+            }
+            Self::NoInstance => "not measured: no live instance of the class existed to read",
+            Self::Partial => {
+                "not measured: the probe read only part of the holder (frozen objects, a value it cannot size, the time limit or the object cap), and a part that stays flat says nothing"
+            }
         }
     }
 
@@ -267,7 +332,57 @@ impl WiringCause {
                 "the target needs another reading (a site or a count column), not another driver"
             }
             Self::Unrecorded => "read the limitations of the run for why the probe read nothing",
+            Self::PathFailed => {
+                "the tool could not resolve the holder's path (see the failed part in the limitations); a driver that calls the code of the holder's writers is tried once, and a run whose coverage shows that code ran settles it as not measured"
+            }
+            Self::NoInstance => {
+                "keep one instance of the class alive until the last checkpoint (build it in setup or keep it in the state the units share)"
+            }
+            Self::Partial => {
+                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; when the object cap cut the walk, the holder is larger than the cap and no driver reads it all (the size of the holder is the reading); in Python, objects frozen with gc.freeze are read only by a driver that does not freeze them before the instances exist, and a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
+            }
         }
+    }
+
+    /// True when the fix is a change of the driver, so a changed driver is worth a run.
+    pub fn is_driver_fix(self) -> bool {
+        matches!(self, Self::Untracked | Self::NoInstance)
+    }
+
+    /// What the driver must hold, in a few words (for the ledger refusal text).
+    pub fn driver_needs(self) -> &'static str {
+        match self {
+            Self::NoInstance => "an instance of its class kept alive until the last checkpoint",
+            _ => "the object of its type tracked in setup",
+        }
+    }
+}
+
+/// The fix text of a probe that found nothing to read, by the probe's target: Go tracks the
+/// object, a Python instance probe needs one live instance. `type_name` is the class or type.
+pub fn not_wired_remedy(target: &ProbeTarget, type_name: &str) -> String {
+    match target {
+        ProbeTarget::PyInstance { .. } => format!(
+            "{}{PY_REMEDY_WHERE}",
+            not_wired_remedy_short(target, type_name)
+        ),
+        _ => not_wired_remedy_short(target, type_name),
+    }
+}
+
+/// The where of the Python remedy, which the short form leaves out.
+const PY_REMEDY_WHERE: &str = " (build it in setup or keep it in the state the units share)";
+
+/// [`not_wired_remedy`] without the hint of where to keep the object, for a line with no room.
+pub fn not_wired_remedy_short(target: &ProbeTarget, type_name: &str) -> String {
+    match target {
+        ProbeTarget::GoField { .. } => {
+            format!("call dlaTrack(<your {type_name}>) in setup of the driver")
+        }
+        ProbeTarget::PyInstance { .. } => {
+            format!("keep an instance of {type_name} alive until the last checkpoint")
+        }
+        _ => WiringCause::Unrecorded.advice().to_owned(),
     }
 }
 
@@ -308,6 +423,17 @@ pub enum ProbeTarget {
         module: String,
         /// Name.
         name: String,
+    },
+    /// One attribute of the live instances of a Python class (a subclass counts), read by the
+    /// agent from the objects the process holds at a checkpoint. Nothing is wired: no project
+    /// code runs and the driver tracks nothing.
+    PyInstance {
+        /// Module name.
+        module: String,
+        /// Qualified name of the class inside the module (`Outer.Inner`).
+        qualname: String,
+        /// Attribute name.
+        attr: String,
     },
     /// A Python attribute path such as `ReportBuilder.category_totals`.
     PyAttr {
@@ -1516,6 +1642,17 @@ pub struct DumpProbe {
     /// are summed over them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instances: Option<f64>,
+    /// How `size` was made: `sum` is the exact sum over the live instances that hold the
+    /// attribute (Python instance probes). Absent: `size` is one holder's own size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agg: Option<String>,
+    /// Largest single instance's size (instance probes with `agg` `sum`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// The read of the instances was cut short: no sum is written, because a partial sum would
+    /// read as flat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
     /// Why it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1681,6 +1818,35 @@ pub struct HarnessDump {
     /// Files the agent wrote for `DLA_CAPTURE` at this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captures: Option<Vec<DumpCapture>>,
+    /// True on the last checkpoint record of a series the agent ended on purpose (see
+    /// `series_end`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<bool>,
+    /// Set by the Python agent on the checkpoint it made the last one because the time before the
+    /// kill would not hold another round and the last checkpoint with its retention record. The
+    /// series is short on purpose: it is no killed run and shows no flat line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_end: Option<DumpSeriesEnd>,
+}
+
+/// Why and where a process ended its series on purpose.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Default)]
+pub struct DumpSeriesEnd {
+    /// `deadline`: the time limit left no room for more.
+    #[serde(default)]
+    pub why: String,
+    /// The checkpoint that was made the last one.
+    #[serde(default)]
+    pub round: u32,
+    /// The checkpoints the process planned (warm-up plus rounds).
+    #[serde(default)]
+    pub planned: u32,
+    /// Seconds before the kill when the agent decided.
+    #[serde(default)]
+    pub left_secs: f64,
+    /// Seconds the agent expected the last checkpoint with its captures to need.
+    #[serde(default)]
+    pub need_secs: f64,
 }
 
 /// The file of a series that holds how often the lines the harness run asked about were
@@ -1836,6 +2002,64 @@ impl HarnessDump {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_python_no_instance_cause_is_a_driver_fix_that_never_names_dla_track() {
+        let go = ProbeTarget::GoField {
+            package_dir: "pkg".into(),
+            type_name: "Cache".into(),
+            field: "items".into(),
+        };
+        let py = ProbeTarget::PyInstance {
+            module: "pkg.m".into(),
+            qualname: "Cache".into(),
+            attr: "items".into(),
+        };
+        assert!(not_wired_remedy(&go, "Cache").contains("dlaTrack(<your Cache>)"));
+        let said = not_wired_remedy(&py, "Cache");
+        assert!(
+            said.contains("keep an instance of Cache alive") && !said.contains("dlaTrack"),
+            "{said}"
+        );
+        // The short form is the same remedy without the hint of where to keep the object, and
+        // the long form is built from it (a changed text can never leave the short one stale).
+        let short = not_wired_remedy_short(&py, "Cache");
+        assert!(
+            !short.contains("(build it in setup") && said.starts_with(&short),
+            "{short} / {said}"
+        );
+        assert!(said.len() > short.len());
+        // A partial read is its own cause, even when its words also name a missing instance or
+        // a failed path; a rerun can change it, so it is no driver fix.
+        let partial = WiringCause::of_detail(
+            "probe P1 (a.C.f) partial read: no instance of the class was found, attribute path failed",
+        );
+        assert_eq!(partial, WiringCause::Partial);
+        assert!(!partial.is_driver_fix() && partial.not_measured().contains("part of the holder"));
+        // A walk the object cap cut is no driver's: the advice says so, for both agents.
+        assert!(
+            partial.advice().contains("object cap cut the walk")
+                && partial.advice().contains("no driver reads it all")
+                && partial.not_measured().contains("object cap"),
+            "{}",
+            partial.advice()
+        );
+        let cause = WiringCause::of_detail(
+            "probe P1 found no live instance of pkg.m.Cache at any checkpoint",
+        );
+        assert_eq!(cause, WiringCause::NoInstance);
+        assert!(cause.is_driver_fix() && WiringCause::Untracked.is_driver_fix());
+        assert!(!WiringCause::NoSize.is_driver_fix() && !WiringCause::PathFailed.is_driver_fix());
+        assert!(
+            !cause.advice().contains("dlaTrack") && !cause.not_measured().contains("never wired")
+        );
+        // A target made of the new kind is read back from its JSON.
+        let back: ProbeTarget = serde_json::from_value(json!({
+            "kind": "py-instance", "module": "pkg.m", "qualname": "Cache", "attr": "items"
+        }))
+        .unwrap();
+        assert_eq!(back, py);
+    }
 
     /// The set-up body of every runtime's driver template is what the model writes after the
     /// marker: a different unit does not change it, a different body does.

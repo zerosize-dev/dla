@@ -17,7 +17,10 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   `sys.getsizeof`, and probes of module-level containers, `lru_cache` wrappers (`currsize`) and
   class attributes (`PyModule`, `PyGlobal`, `PyAttr`; a module-level `lru_cache` function is a
   `PyGlobal`). A probe reads only modules the workload already imported and never imports one: a
-  module that is not in `sys.modules` at the checkpoint has no column and a limitation line. The agent
+  module that is not in `sys.modules` at the checkpoint has no column and a limitation line. A module loaded
+  as `src.` + the probe's module name (`src.pkg.store` for `pkg.store`) is the same code: the probe reads every loaded copy and
+  sums them, and a limitation says which names it read. A generated driver of a `src/` layout project appends
+  `src` to `sys.path`: import the code by its plain path (`import pkg.store`). The agent
   writes its current phase to `<dump file>.phase` for a run killed at its timeout.
   `values_pre_gc` shows cyclic garbage waiting for the collector. The interpreter's internal caches
   are emptied too (`sys._clear_internal_caches()`, else `sys._clear_type_cache()`): its attribute cache
@@ -143,7 +146,7 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   (untracked `*.so`, `*.pyd` or `*.dylib` files next to Python sources), so build first
   (`python3 -m pip install -e .`, or `python3 setup.py build_ext --inplace`) and then generate; if
   the tests import the project from somewhere else the loop stops with a `DLA-PYTEST` line that says so.
-  A run with `--capture` ends by itself within `DLA_COMMAND_SECS` (default 420 s, seven minutes): the loop is given what is left after about 10 s of start-up and the time the capture may take (`DLA_HEAP_SECS` plus 12 s), cuts its rounds (not below 3, so its allocation profiles and the retention record are taken) and then drops the slowest test files to fit, and `_attention` says what was shortened. A plain loop runs up to its limit of 1800 s (30 minutes) per key mode, or `DLA_COMMAND_SECS` when that is set, and the tool may move it to the background: wait for it. Run `dla harness run <H>` for it as a plain foreground command with the tool's longest timeout. When the tool moves the command to the background because it runs long, wait for the notice that it ended and do other read-only work meanwhile. Never start it with the shell's `&` or `nohup` and never put it under `timeout`: a shell background job is killed when the command returns, and a cut run writes no series. A command that was cut anyway leaves its process running: `dla run stop` stops it and the run goes on (the next `dla harness run` of the same harness stops it at its start too, and says so in `_attention`); `dla run abort` ends the run for good, so it is never the answer to a cut command. A run made with `--capture` after a full series exists is for the capture: it does not print `SERIES TOO SHORT`, and its `_attention` names the two `dla summarize` commands that read it.
+  A run with `--capture` ends by itself within `DLA_COMMAND_SECS` (default 420 s, seven minutes): the loop is given what is left after about 10 s of start-up and the time the capture may take (`DLA_HEAP_SECS` plus 24 s for two profiles plus 15 s), cuts its rounds (not below 3, so its allocation profiles and the retention record are taken) and then drops the slowest test files to fit, and `_attention` says what was shortened. A plain loop runs up to its limit of 1800 s (30 minutes) per key mode, or `DLA_COMMAND_SECS` when that is set, and the tool may move it to the background: wait for it. Run `dla harness run <H>` for it as a plain foreground command with the tool's longest timeout. When the tool moves the command to the background because it runs long, wait for the notice that it ended and do other read-only work meanwhile. Never start it with the shell's `&` or `nohup` and never put it under `timeout`: a shell background job is killed when the command returns, and a cut run writes no series. A command that was cut anyway leaves its process running: `dla run stop` stops it and the run goes on (the next `dla harness run` of the same harness stops it at its start too, and says so in `_attention`); `dla run abort` ends the run for good, so it is never the answer to a cut command. A run made with `--capture` after a full series exists is for the capture: it does not print `SERIES TOO SHORT`, and its `_attention` names the two `dla summarize` commands that read it.
   Read its series with `dla trend`: the columns are the `py.blocks@<file:line>` sites that grew (test files
   and the harness never count), and a site no finding is at gets the `dla ledger add ... --site ...` command; the trend and the final gate name the lines largest growth first, so the first commands are for the lines that grow most.
   A finding made that way is decided with a small driver of its own, not with an alloc-test on the loop (which
@@ -204,3 +207,41 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   site, at the line that calls into the extension (driver runs). Memory the extension takes with `malloc`
   does not: only native growth shows it (`os.rss_anon`).
 - Task and thread leaks in async code are visible only while the tasks can be enumerated.
+
+## Instance attributes
+- A holder that is an attribute of an object (`self._x = {}`; census kinds `instance-field` and `registry-field`)
+  gets a probe of its own, `py-instance`: the agent finds the live instances of the class (and its subclasses)
+  at each checkpoint itself. The driver tracks nothing and holds nothing: the object may be made by project
+  code inside the entry path, and the probe still reads it. It works in the pytest loop and in command mode.
+- The column `probe:<module>.<Class>.<attr>` is the exact sum of the sizes over the live instances that hold
+  the attribute. Its siblings are `.instances` (how many), `.max` (the largest one), `.reachable` and `.bytes`.
+  Read the growth through them: a sum that grows while `.instances` is flat is one field that grew; a sum that
+  follows `.instances` with a flat `.max` is the number of instances that grew, so look at what holds the
+  instances, not at the field.
+- A point with no sum has no value, never 0. No live instance at any checkpoint is `not_wired` (not measured; the code
+  may have run): keep one instance of the class alive until the last checkpoint, built in setup or kept in the
+  state the units share, then run the harness again. A flat sum over a changing set of instances says so in the
+  verdict; read the range of `.instances`.
+- Limits: an object frozen with `gc.freeze` is not scanned, so an instance among them is missing: the sum is
+  written with the line `partial read`, its growth counts, a flat sum is `not_wired` (not measured), and once
+  objects are frozen after instances were first read no sum is written; objects frozen with no instance
+  found say `partial read` too (do not call `gc.freeze` before the instances exist); when some instances hold a value with
+  no readable length, the sum of the others is written with `partial read` (growth counts, a flat sum is not
+  measured), and when all of them do, no sum is written and the read is "could not read the field"; a class made inside a function has no module-level name and is not found; an
+  attribute with the same name as a class attribute is read as the class attribute; an instance of a class
+  whose objects the collector does not track (a `__slots__` class with only plain values) is not in the list;
+  a property or other descriptor is not read, because a probe never runs project code; a read that takes more
+  than `DLA_INSTANCE_SECS` (default 10) writes no sum.
+
+## A capture run that ends its series early
+- A capture run is given a time before it is killed, and the Python agent measures what its checkpoints cost.
+  When the time left would not hold another round and the last checkpoint, the agent makes this checkpoint the
+  last one, takes the retention walk first, and ends the series. The run says `SERIES STOPPED EARLY` and not
+  `PROCESS CUT`: the series is short on purpose and its retention record is taken. A short series shows no flat
+  line, so do not close a target as flat from it.
+- The walk may have less than `DLA_HEAP_SECS` then: `dla summarize heap-graph` says `WALK CUT SHORT: the time
+  limit left only S s for the walk`. Give the harness more time (`timeout_secs` in `harness.json`) or use a
+  cheaper unit; do not read a kept object with no chain as a holder that does not exist.
+- A killed capture run may still list a retention file the agent wrote whole before the kill. The run says
+  "its round record was lost" for it. A torn file is never listed.
+

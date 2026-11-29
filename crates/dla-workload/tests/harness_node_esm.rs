@@ -340,9 +340,11 @@ fn es_module_probe_without_register_hooks_says_which_node_is_needed() {
     let (out, series) = run_it(&fx, &m, &["ordersById", "recentLimit", "Store"]);
     assert!(!has(&series, "probe:src/store.js:ordersById.size"));
     assert!(
-        out.limitations
-            .iter()
-            .any(|l| l.contains("22.15") && l.contains("23.5") && l.contains("registerHooks")),
+        out.limitations.iter().any(|l| l
+            .starts_with("probe src/store.js: could not tell whether the module loaded")
+            && l.contains("22.15")
+            && l.contains("23.5")
+            && l.contains("registerHooks")),
         "{:?}",
         out.limitations
     );
@@ -390,4 +392,211 @@ fn a_harness_with_the_old_js_agent_name_still_runs() {
     let (_out, series) = run_it(&fx, &m, &["ordersById", "recentLimit"]);
     assert!(passes(&series, "probe:load.js:ordersById.size"));
     assert!(passes(&series, "node.listeners@load.js:11"));
+}
+
+/// A module whose only binding the probe cannot measure (a class instance whose state is in
+/// private fields) loaded: the agent says it could not read the field (not a failed path), so the
+/// verdict is not "never loaded".
+#[test]
+fn a_loaded_module_whose_only_binding_cannot_be_measured_says_the_read_failed() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         class Priv { #m = new Map(); add(k) { this.#m.set(k, k); } }\n\
+         const p = new Priv();\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n; i += 1) p.add(i);\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![probe("P1", ProbeTarget::NodeModule { file: s("load.js") })];
+    let (out, _) = run_it(&fx, &m, &["p"]);
+    assert!(
+        out.limitations
+            .iter()
+            .any(|l| l.starts_with("probe load.js: could not read the field:")),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        !out.limitations
+            .iter()
+            .any(|l| l.contains("attribute path failed")),
+        "{:?}",
+        out.limitations
+    );
+}
+
+/// One container read to the end and another cut by the object cap: the module is a partial read,
+/// never `ok` (a flat count at the cap would settle as constant). A binding probe says it too.
+#[test]
+fn a_module_with_one_clean_and_one_cut_container_and_a_cut_binding_say_partial_read() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         const small = [];\n\
+         const big = [];\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n; i += 1) small.push({ i });\n\
+         for (let i = 0; i < n + 2100000; i += 1) big.push({ i });\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![
+        probe("P1", ProbeTarget::NodeModule { file: s("load.js") }),
+        probe(
+            "P2",
+            ProbeTarget::NodeBinding {
+                file: s("load.js"),
+                name: s("big"),
+            },
+        ),
+    ];
+    let (out, _) = run_it(&fx, &m, &["small", "big"]);
+    let said = |prefix: &str| -> Vec<&String> {
+        out.limitations
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .collect()
+    };
+    let module = said("probe load.js: ");
+    assert!(
+        module.len() == 1
+            && module[0].starts_with("probe load.js: partial read: walk truncated at"),
+        "{:?}",
+        out.limitations
+    );
+    let binding = said("probe load.js:big: ");
+    assert!(
+        binding.len() == 1
+            && binding[0].starts_with("probe load.js:big: partial read: walk truncated at"),
+        "{:?}",
+        out.limitations
+    );
+}
+
+/// A walk the object cap cut kept its size: the agent says `partial read`, never a failed path.
+#[test]
+fn a_module_probe_walk_cut_by_the_object_cap_says_partial_read() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         const big = [];\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n + 2100000; i += 1) big.push({ i });\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![probe("P1", ProbeTarget::NodeModule { file: s("load.js") })];
+    let (out, _) = run_it(&fx, &m, &["big"]);
+    assert!(
+        out.limitations
+            .iter()
+            .any(|l| l.starts_with("probe load.js: partial read: walk truncated at")),
+        "{:?}",
+        out.limitations
+    );
+    assert!(
+        !out.limitations
+            .iter()
+            .any(|l| l.contains("attribute path failed")),
+        "{:?}",
+        out.limitations
+    );
+}
+
+/// A module that loaded and holds its entries in an instance field has no binding the probe can
+/// read: the agent says so in a limitation line, so the verdict can tell it from a module that
+/// never loaded. A probe that read a holder says `ok`.
+#[test]
+fn a_loaded_module_with_no_readable_binding_says_so() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\n\
+         class Holder { constructor() { this.items = []; } }\n\
+         const ordersById = new Map();\n\
+         const h = new Holder();\n\
+         const n = Number.parseInt(process.argv[2], 10);\n\
+         for (let i = 0; i < n; i += 1) { h.items.push(i); ordersById.set(i, i); }\n",
+    );
+    let mut m = manifest(require(&fx, "dla-preload.cjs"));
+    m.probes = vec![
+        probe("P1", ProbeTarget::NodeModule { file: s("load.js") }),
+        probe("P2", ProbeTarget::NodeModule { file: s("none.js") }),
+    ];
+    let (out, _) = run_it(&fx, &m, &["Holder"]);
+    assert!(
+        out.limitations
+            .iter()
+            .any(|l| l.starts_with("probe load.js: loaded, no container")),
+        "{:?}",
+        out.limitations
+    );
+    let (out, _) = run_it(&fx, &m, &["Holder", "ordersById"]);
+    assert!(
+        out.limitations.iter().any(|l| l == "probe load.js: ok"),
+        "{:?}",
+        out.limitations
+    );
+}
+
+/// A binding probe of a module that was loaded before the agent: the agent has no accessor for it,
+/// and its status line carries the binding (`probe <file>:<name>: ...`) so the verdict reads it as
+/// a loaded module, never as "the workload never loaded that code".
+#[test]
+fn a_binding_of_a_module_loaded_before_the_agent_names_the_binding_in_its_status() {
+    if !have_node() {
+        return;
+    }
+    let fx = fixture();
+    write(&fx.work, "package.json", "{\"name\":\"shop\"}\n");
+    write(
+        &fx.work,
+        "store.js",
+        "'use strict';\nconst orders = new Map();\nmodule.exports = { orders };\n",
+    );
+    write(
+        &fx.work,
+        "load.js",
+        "'use strict';\nrequire('./store.js').orders.set(1, 1);\n",
+    );
+    let mut m = manifest(format!(
+        "--require ./store.js {}",
+        require(&fx, "dla-preload.cjs")
+    ));
+    m.probes = vec![probe(
+        "P1",
+        ProbeTarget::NodeBinding {
+            file: s("store.js"),
+            name: s("orders"),
+        },
+    )];
+    let (out, _) = run_it(&fx, &m, &[]);
+    assert!(
+        out.limitations.iter().any(|l| l
+            == "probe store.js:orders: module has no probe accessor (loaded before the agent)"),
+        "{:?}",
+        out.limitations
+    );
 }

@@ -1189,6 +1189,115 @@ fn a_walk_the_bound_cut_short_is_counted_and_the_attention_says_what_gives_it_ti
 }
 
 #[test]
+fn a_walk_the_time_limit_cut_short_names_the_time_limit_and_what_gives_it_time() {
+    let p = Project::new();
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":5,"not_walked":35,"deadline_cut":35,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "limitations":["the time limit left 10 s for the walk (the bound is 60 s)"]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    let v = summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let line = v["_attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .find(|a| a.starts_with("WALK CUT SHORT"))
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(
+        line.contains("the time limit left only 10 s for the walk")
+            && line.ends_with("more time (timeout_secs) or a smaller driver for pkg/a.py:4"),
+        "{line}"
+    );
+    assert!(line.len() <= 160, "{line}");
+    // The record carries the cut for the gate: more than half of the kept objects were not walked.
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert_eq!(r["result"]["walk_cut"]["not_walked"], 35, "{r}");
+    assert_eq!(r["result"]["walk_cut"]["why"], "deadline", "{r}");
+}
+
+fn walk_cut_line(p: &Project, name: &str, walk: &str) -> Option<String> {
+    let doc = format!(
+        r#"{{"dla_pyretain":1,"frames":1,"sites":[
+ {{"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{{"count":5,"root":{{"kind":"module-global","module":"pkg.a","key":"_reg"}},"steps":[{{"type":"int"}}]}}]}}],
+ "walk":{walk},"limitations":[]}}"#
+    );
+    let f = p.put(name, doc.as_bytes());
+    let v = summarize(p, "heap-graph", "py-retain", &[f], &[]);
+    v["_attention"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|a| a.as_str())
+                .find(|a| a.starts_with("WALK CUT SHORT"))
+        })
+        .map(str::to_owned)
+}
+
+#[test]
+fn the_walk_text_blames_the_time_limit_only_for_objects_the_time_bound_stopped() {
+    let p = Project::new();
+    // The node cap left every object out: the time limit is not the cause, whatever bound_why says.
+    let cap = r#"{"kept":40,"walked":5,"not_walked":35,"deadline_cut":0,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"}"#;
+    let line = walk_cut_line(&p, "in/py-1.retain.json", cap).unwrap();
+    assert!(!line.contains("time limit left only"), "{line}");
+    // An older record has no split: the text says so and keeps the time hint.
+    let old = r#"{"kept":40,"walked":5,"not_walked":35,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"}"#;
+    let line = walk_cut_line(&p, "in/py-2.retain.json", old).unwrap();
+    assert!(
+        line.contains("does not say whether the time limit or the node cap"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_walk_the_time_limit_cut_is_a_cut_record_for_the_gate_whatever_share_it_missed() {
+    let p = Project::new();
+    // Two of the 40 kept objects were not walked: a small share, and still no complete record.
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":38,"not_walked":2,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":38,"not_walked":2,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "limitations":[]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert_eq!(r["result"]["walk_cut"]["not_walked"], 2, "{r}");
+}
+
+#[test]
+fn objects_a_node_cap_left_out_are_not_a_time_limit_cut_even_under_a_short_deadline() {
+    let p = Project::new();
+    // The run deadline shortened the bound, but the 35 objects not walked were stopped by the
+    // search cap (`deadline_cut` 0): more time would not change them.
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":5,"not_walked":35,"deadline_cut":0,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "limitations":[]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert!(r["result"].get("walk_cut").is_none(), "{r}");
+}
+
+#[test]
+fn a_walk_cut_by_the_agents_own_bound_is_no_walk_cut_record_for_the_gate() {
+    let p = Project::new();
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":5,"not_walked":35,"scanned":100,"of":200,"bound_secs":10.0},
+ "limitations":[]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert!(r["result"].get("walk_cut").is_none(), "{r}");
+}
+
+#[test]
 fn the_record_lists_the_types_a_holder_keeps_and_its_minor_sites() {
     let p = Project::new();
     let f = p.put("in/py-1.retain.json", RETAIN.as_bytes());

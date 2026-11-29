@@ -1532,6 +1532,28 @@ fn node_module_note(work: &Path, cwd: &str, w: Option<&Workload>) -> Option<Stri
     }
 }
 
+/// The `src` directory of a `src/` layout Python project that is not installed: `src` without
+/// `src/__init__.py` that holds a package or a module. The same rule as
+/// [`dla_census::model::python_module`], which drops `src` from the import path.
+fn python_src_layout(work: &Path) -> Option<String> {
+    let src = work.join("src");
+    if !src.is_dir() || src.join("__init__.py").is_file() {
+        return None;
+    }
+    let holds = fs::read_dir(&src).ok()?.flatten().any(|e| {
+        let p = e.path();
+        (p.is_dir() && p.join("__init__.py").is_file()) || p.extension().is_some_and(|x| x == "py")
+    });
+    holds.then(|| "src".to_owned())
+}
+
+/// The block line for a `src/` layout driver.
+fn python_src_note(dir: &str) -> String {
+    format!(
+        "This project has a `{dir}/` layout. The driver adds `{dir}` to the end of sys.path, so import the code by its import path without `{dir}.` (`import pkg.store`, not `import {dir}.pkg.store`), as the probes do. Do not edit sys.path in the hooks."
+    )
+}
+
 /// Writes the driver template of the runtime and returns what the caller needs.
 fn build_driver(d: &DriverCtx<'_>) -> Result<DriverBuild, Refusal> {
     let rt = d.opts.lang;
@@ -1663,6 +1685,11 @@ fn build_driver(d: &DriverCtx<'_>) -> Result<DriverBuild, Refusal> {
             }
         }
         Runtime::Python => {
+            let src = python_src_layout(d.work);
+            vars.push(("SRC_DIR".into(), src.clone().unwrap_or_default()));
+            if let Some(dir) = src {
+                out.block_notes.push(python_src_note(&dir));
+            }
             let text = fill_with(templates::PY_DRIVER, &vars)?;
             write(&d.driver.join("dla_harness.py"), &text)?;
             out.hooks = templates::hooks(&text);

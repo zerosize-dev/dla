@@ -90,6 +90,18 @@ missing. Without any `gc` the dump says so in `limitations` and `gc_forced` is f
     1 that would read as a flat line.
   - The breakdown reports each own object-valued property of the binding (not of arrays, maps, sets),
     capped at 64, each walked on its own; a truncated walk sets `error`.
+  - Status lines. For every module or binding probe whose module loaded, the agent writes one
+    limitation line `probe <path>: <status>` outside the column cap, so the trend can tell a read it
+    could not make from a module that never loaded. `<path>` is the file, or `file:name` for a binding.
+    `partial read: <why>` when the object cap or the time budget cut the walk of any container (the
+    count at the cut is the cap, so a flat count is not a reading; the harness leaves the cut count out
+    of the column and growth of the rest still counts). Otherwise `ok` when a container was read;
+    `loaded, no container` when the module holds nothing the probe reads (a class field is not a
+    binding); `could not read the field: <why>` when every record is a read the probe could not make
+    (a function, an opaque value, private state). A binding that is missing at the top level has the
+    error record `binding not found`, which the trend reads as a failed path. A module that was not
+    loaded writes `module not loaded` and is the only one read as not loaded; an ES module the agent
+    cannot check writes `could not tell whether the module loaded`.
 - `purge`: `DLA_PURGE=gc` records `node.heap_used`, `node.heap_total`, `node.external`,
   `node.array_buffers` and `os.rss`. `before` is the last point's own `values` (collected when
   `gc` is available, otherwise as read), the same measurement each column's series holds there;

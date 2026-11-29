@@ -613,7 +613,8 @@ fn capture_entry(ctx: &Ctx, id: &str) -> Option<(String, String)> {
     let view = dla_core::RunView::load_for(&ctx.run_dir, ctx.worker.as_deref()).ok()?;
     let u = dla_core::gate::uncaptured_residuals(&view)
         .into_iter()
-        .find(|u| u.series.iter().any(|s| s == id))?;
+        .find(|u| u.series.iter().any(|s| s == id))
+        .filter(|u| u.parked.is_none())?;
     // The capture was taken and not summarized: the `dla summarize` command whose records clear
     // the item (allocation stacks, or the heap summary: `measured_holders` counts retention paths
     // and allocation stacks only), not the capture again and not a histogram or non-heap command
@@ -803,31 +804,17 @@ fn test_loop_entry(ctx: &Ctx, series: &dla_core::SeriesFile) -> Option<String> {
     q.test_loop_line()
 }
 
-/// The first `next` entry of a hook-driver series of the measurement queue that missed some
-/// of its declared targets: their ids (at most 8, then a count) and the batch command that
-/// gives them a harness of their own. `None` for other series, or when the queue is off.
-fn missed_targets_entry(
-    ctx: &Ctx,
-    series: &dla_core::SeriesFile,
-    verdicts: &[dla_core::trend::TargetVerdict],
-) -> Option<String> {
-    let h = series.source.run_harness()?;
-    let m = dla_core::HarnessManifest::load(&ctx.run_dir, h).ok()?;
-    if !m.is_hook_driver() || m.is_entry_path() {
-        return None;
-    }
-    let missed: Vec<String> = verdicts
-        .iter()
-        .filter(|v| v.declared && dla_core::queue::is_miss(v.verdict))
-        .map(|v| v.finding.to_string())
-        .collect();
-    // A probe that read nothing measured nothing: that comes first, with the fix of its cause
-    // (only the untracked cause is a dlaTrack fix).
+/// The note for targets whose probe read nothing in `harness`: one part per cause, with the fix of
+/// that cause (only the untracked and no-instance causes are driver fixes, and say "run again").
+fn unwired_note(verdicts: &[dla_core::trend::TargetVerdict], h: &str) -> String {
     let mut unwired_note = String::new();
     for cause in [
         dla_core::harness::WiringCause::Untracked,
         dla_core::harness::WiringCause::NoSize,
         dla_core::harness::WiringCause::Unrecorded,
+        dla_core::harness::WiringCause::PathFailed,
+        dla_core::harness::WiringCause::NoInstance,
+        dla_core::harness::WiringCause::Partial,
     ] {
         let unwired: Vec<String> = verdicts
             .iter()
@@ -856,13 +843,35 @@ fn missed_targets_entry(
                 String::new()
             },
             cause.advice(),
-            if cause == dla_core::harness::WiringCause::Untracked {
+            if cause.is_driver_fix() {
                 format!(", run {h} again")
             } else {
                 String::new()
             }
         ));
     }
+    unwired_note
+}
+
+/// The first `next` entry of a hook-driver series of the measurement queue that missed some
+/// of its declared targets: their ids (at most 8, then a count) and the batch command that
+/// gives them a harness of their own. `None` for other series, or when the queue is off.
+fn missed_targets_entry(
+    ctx: &Ctx,
+    series: &dla_core::SeriesFile,
+    verdicts: &[dla_core::trend::TargetVerdict],
+) -> Option<String> {
+    let h = series.source.run_harness()?;
+    let m = dla_core::HarnessManifest::load(&ctx.run_dir, h).ok()?;
+    if !m.is_hook_driver() || m.is_entry_path() {
+        return None;
+    }
+    let missed: Vec<String> = verdicts
+        .iter()
+        .filter(|v| v.declared && dla_core::queue::is_miss(v.verdict))
+        .map(|v| v.finding.to_string())
+        .collect();
+    let unwired_note = unwired_note(verdicts, h);
     if missed.is_empty() {
         return (!unwired_note.is_empty()).then(|| unwired_note.trim_end().to_owned());
     }
@@ -950,7 +959,7 @@ fn entry_path_triggers(ctx: &Ctx, series: &dla_core::SeriesFile, out: &mut Map<S
         )
     } else if !unread.is_empty() {
         format!(
-            "{} was not measured here (its verdict is not constant): give the harness a size reading (a probe of the holder; for Go track the object, see the driver's hook comment), run it again, dla trend; a flat holder is shown only by a size reading",
+            "{} was not measured here (its verdict is not constant): give the harness a size reading (a probe of the holder; a Python instance attribute is read by itself while an instance is alive at the checkpoints; for Go track the object, see the driver's hook comment), run it again, dla trend; a flat holder is shown only by a size reading",
             unread.join(", ")
         )
     } else if !unchecked.is_empty() {
@@ -1311,4 +1320,40 @@ fn suggestions(
     }
     next.truncate(MAX_NEXT);
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verdict(detail: &str) -> dla_core::trend::TargetVerdict {
+        dla_core::trend::TargetVerdict {
+            finding: "F1".parse().unwrap(),
+            verdict: dla_core::trend::Verdict::NotWired,
+            column: None,
+            detail: detail.into(),
+            declared: true,
+            writers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_partial_read_target_gets_its_own_note_and_no_run_again() {
+        let v = [verdict(&format!(
+            "probe P1 (a.Reg._items) {}: objects are frozen",
+            dla_core::harness::WIRING_PARTIAL_MARK
+        ))];
+        let note = unwired_note(&v, "H1");
+        assert!(
+            note.contains(dla_core::harness::WiringCause::Partial.not_measured())
+                && note.contains("for F1")
+                && !note.contains(", run H1 again"),
+            "{note}"
+        );
+        // A cause that is a driver fix says to run again.
+        let v = [verdict(
+            "probe P1 (a.Reg._items) found no live instance of a.Reg",
+        )];
+        assert!(unwired_note(&v, "H1").contains(", run H1 again"));
+    }
 }

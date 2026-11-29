@@ -77,6 +77,10 @@ pub struct Scan {
     pub tests_only: BTreeSet<String>,
     /// Harnesses (`H3`) some retention record was read from.
     pub harnesses: BTreeSet<String>,
+    /// Harnesses (`H3`) whose newest retention record is a walk the time limit cut with some
+    /// of the kept objects not walked: the record is no holder reading, and the capture item
+    /// of the harness stays open. The text says how much was walked.
+    pub walk_cut: std::collections::BTreeMap<String, String>,
     /// Harnesses (`H3`) with a summarized capture of any tool: a retention record or an
     /// allocation-stack record (when the newest allocation-stack summary of the harness is not
     /// blind) whose source lies under `harness/<H>/`, or an allocation-stack
@@ -232,6 +236,9 @@ pub fn scan_in(ledger: &Ledger, run_dir: Option<&Path>) -> Scan {
     let mut out = Scan::default();
     let own = run_dir.map(crate::measurement::Measurement::of_run);
     let mut stacks: BTreeMap<String, Vec<StackSummary>> = BTreeMap::new();
+    // The newest retention record of each harness decides its walk cut, whatever the scan order.
+    let mut cut_at: BTreeMap<String, Option<crate::ledger::RecordOrder>> = BTreeMap::new();
+    let mut tests_by_harness: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for rec in ledger.evidence() {
         if matches!(
             rec.kind,
@@ -297,6 +304,29 @@ pub fn scan_in(ledger: &Ledger, run_dir: Option<&Path>) -> Scan {
             out.harnesses.insert(h.to_owned());
             harness = Some(h.to_owned());
         }
+        if let Some(h) = &harness {
+            let at = ledger.evidence_order(&rec.evidence_id);
+            if cut_at.get(h).is_none_or(|seen| at >= *seen) {
+                cut_at.insert(h.clone(), at);
+                match rec.result.get("walk_cut") {
+                    Some(w) => {
+                        let n = |k: &str| w.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        out.walk_cut.insert(
+                            h.clone(),
+                            format!(
+                                "{} of {} kept objects were not walked: the time limit left {} s for the walk",
+                                n("not_walked"),
+                                n("kept"),
+                                w.get("bound_secs").and_then(Value::as_f64).unwrap_or(0.0)
+                            ),
+                        );
+                    }
+                    None => {
+                        out.walk_cut.remove(h);
+                    }
+                }
+            }
+        }
         let entries = holders_of(run_dir, rec);
         let mut tests: BTreeSet<String> = BTreeSet::new();
         let mut others: BTreeSet<String> = BTreeSet::new();
@@ -358,7 +388,23 @@ pub fn scan_in(ledger: &Ledger, run_dir: Option<&Path>) -> Scan {
                 _ => others.extend(lines),
             }
         }
-        out.tests_only.extend(tests.difference(&others).cloned());
+        let only: BTreeSet<String> = tests.difference(&others).cloned().collect();
+        if let Some(h) = &harness {
+            tests_by_harness
+                .entry(h.clone())
+                .or_default()
+                .extend(only.iter().cloned());
+        }
+        out.tests_only.extend(only);
+    }
+    // A harness whose newest record is a cut walk has no holder reading: its "only the tests"
+    // lines are no reading either, so the capture is still to be taken.
+    for h in out.walk_cut.keys() {
+        if let Some(lines) = tests_by_harness.get(h) {
+            for l in lines {
+                out.tests_only.remove(l);
+            }
+        }
     }
     // The newest allocation-stack summary of a harness decides. A blind one leaves the harness
     // with no allocation-stack summary at all. A missing order counts as the oldest.
@@ -396,6 +442,12 @@ pub fn scan_in(ledger: &Ledger, run_dir: Option<&Path>) -> Scan {
 }
 
 impl Scan {
+    /// Whether `harness` has a capture a reader may trust: summarized, and not a record whose walk
+    /// the time limit cut (a cut record is no holder reading, so the capture is still to be taken).
+    pub fn captured(&self, harness: &str) -> bool {
+        self.summarized.contains(harness) && !self.walk_cut.contains_key(harness)
+    }
+
     /// The holders of the project that no finding covers, in the order the records name them.
     pub fn uncovered(&self, ledger: &Ledger) -> Vec<&ProjectHolder> {
         self.project
@@ -581,6 +633,99 @@ mod tests {
         .unwrap();
     }
 
+    /// Records a retention record of harness H4; `cut` adds the deadline-cut walk mark.
+    fn add_retention(l: &mut Ledger, cut: bool) {
+        let mut result = json!({"holders": []});
+        if cut {
+            result["walk_cut"] =
+                json!({"why": "deadline", "not_walked": 30, "kept": 40, "bound_secs": 8.0});
+        }
+        l.add_evidence(NewEvidence {
+            source: Source::Artifact {
+                path: "harness/H4/out/p1/py-1.retain.json".into(),
+                sha256: "0".into(),
+            },
+            tool: Tool {
+                name: TOOL.into(),
+                version: "1".into(),
+            },
+            authority: Authority::Live,
+            kind: EvidenceKind::RetentionPath,
+            result,
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_newest_retention_record_decides_whether_the_walk_was_cut_by_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc())
+            .unwrap()
+            .save(dir.path())
+            .unwrap();
+        let mut l = Ledger::create(dir.path()).unwrap();
+        add_retention(&mut l, true);
+        let s = scan_in(&l, Some(dir.path()));
+        assert!(s.harnesses.contains("H4"));
+        let text = s.walk_cut.get("H4").unwrap();
+        assert!(
+            text.starts_with("30 of 40 kept objects were not walked"),
+            "{text}"
+        );
+        tick();
+        add_retention(&mut l, false);
+        let s = scan_in(&l, Some(dir.path()));
+        assert!(s.harnesses.contains("H4") && s.walk_cut.is_empty());
+    }
+
+    #[test]
+    fn a_cut_walk_that_reached_only_test_holders_leaves_no_tests_only_line() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc())
+            .unwrap()
+            .save(dir.path())
+            .unwrap();
+        let mut l = Ledger::create(dir.path()).unwrap();
+        let put = |l: &mut Ledger, cut: bool| {
+            let mut result = json!({"holders": [{"key": "static:tests.t._seen", "owner": "tests.t._seen",
+                "of": "tests", "sites": [{"site": "t.py:3", "first": 0, "last": 5}]}]});
+            if cut {
+                result["walk_cut"] =
+                    json!({"why": "deadline", "not_walked": 30, "kept": 40, "bound_secs": 8.0});
+            }
+            l.add_evidence(NewEvidence {
+                source: Source::Artifact {
+                    path: "harness/H4/out/p1/py-1.retain.json".into(),
+                    sha256: "0".into(),
+                },
+                tool: Tool {
+                    name: TOOL.into(),
+                    version: "1".into(),
+                },
+                authority: Authority::Live,
+                kind: EvidenceKind::RetentionPath,
+                result,
+                raw: None,
+                coverage: EvidenceCoverage::default(),
+                limitations: vec![],
+                unknowns: vec![],
+            })
+            .unwrap();
+        };
+        put(&mut l, true);
+        let s = scan_in(&l, Some(dir.path()));
+        assert!(s.walk_cut.contains_key("H4"));
+        assert!(s.tests_only.is_empty(), "{:?}", s.tests_only);
+        tick();
+        put(&mut l, false);
+        let s = scan_in(&l, Some(dir.path()));
+        assert!(s.tests_only.contains("t.py:3"), "{:?}", s.tests_only);
+    }
+
     fn tick() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -634,6 +779,35 @@ mod tests {
             assert!(s.summarized_at.contains_key("H4"));
             assert!(s.grew.contains("H4"));
             assert!(s.blind.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_newer_cut_record_stays_cut_whatever_the_id_order() {
+        for older_in_worker in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc())
+                .unwrap()
+                .save(dir.path())
+                .unwrap();
+            let mut main = Ledger::create(dir.path()).unwrap();
+            let mut w = Ledger::load_for(dir.path(), Some("w")).unwrap();
+            // The older record is complete, the newer one is cut.
+            if older_in_worker {
+                add_retention(&mut w, false);
+                tick();
+                add_retention(&mut main, true);
+            } else {
+                add_retention(&mut main, false);
+                tick();
+                add_retention(&mut w, true);
+            }
+            w.finish_slice().unwrap();
+            crate::merge::merge(dir.path()).unwrap();
+            let l = Ledger::load(dir.path()).unwrap();
+            let s = scan_in(&l, Some(dir.path()));
+            assert!(s.walk_cut.contains_key("H4"), "{older_in_worker}");
+            assert!(!s.captured("H4"), "{older_in_worker}");
         }
     }
 }

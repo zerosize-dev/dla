@@ -30,12 +30,14 @@ pub const BLOCKER_KINDS: [&str; 6] = [
 const MIN_REASON_WORDS: usize = 3;
 
 /// Final-gate items other than `queue` and `growth` whose fix is a measurement.
-const MEASUREMENT_KINDS: [&str; 5] = [
+const MEASUREMENT_KINDS: [&str; 7] = [
     "harness_not_run",
     "series",
     "trend_column",
     "budget_left_unrevisited",
     "trigger",
+    gate::CAPTURE_KIND,
+    gate::RESIDUAL_CAPTURE_KIND,
 ];
 
 /// Words that say a thing is in the way; a reason with one of them names a blocker even when
@@ -382,6 +384,20 @@ fn with_article(kind: &str) -> String {
     format!("{} {kind}", if an { "an" } else { "a" })
 }
 
+/// What a refusal says when harness `h` has a capture item the tool failed at twice: it is left
+/// open and does not hold the run, and it is no reason to end it while `next` can be run.
+fn parked_note(view: &RunView, h: &str, next: &str) -> String {
+    gate::parked_items(view)
+        .into_iter()
+        .find(|(ph, _)| ph == h)
+        .map_or_else(String::new, |(_, m)| {
+            format!(
+                "; {} wrote no complete capture file in two runs. It is left open and does not hold the run, but it is no reason to end it: {next} can still be measured",
+                m.id
+            )
+        })
+}
+
 /// The fix of a `blocker-not-recorded` refusal: the next command of the open work, or the abort
 /// with the evidence of a failure that was recorded.
 pub fn evidence_refusal_fix(first: &str) -> String {
@@ -410,7 +426,8 @@ pub fn check_evidence(
                     "{e} was generated and never run, so it recorded no attempt: run dla harness run {e} first"
                 )),
                 None => Some(format!(
-                    "{e} recorded no failure of a tool, a build, the environment or a privilege: its latest attempt or run record shows none (an attempt refused for time, left with unfilled hooks or interrupted is no such failure, and neither is one bad exit among good ones)"
+                    "{e} recorded no failure of a tool, a build, the environment or a privilege: its latest attempt or run record shows none (an attempt refused for time, left with unfilled hooks or interrupted is no such failure, and neither is one bad exit among good ones){}",
+                    parked_note(view, e, &open.first)
                 )),
             }
         }
@@ -506,7 +523,9 @@ fn first_command(m: &Missing) -> String {
         m.fix.split(", ").next().unwrap_or(&m.fix)
     } else {
         let f = m.fix.split("   then   ").next().unwrap_or(&m.fix);
-        f.split("   (").next().unwrap_or(f).trim()
+        let f = f.split("   (").next().unwrap_or(f);
+        // A capture item: the command, without the summaries it prints.
+        f.split(", then ").next().unwrap_or(f).trim()
     };
     let mut out = first.to_owned();
     if out.len() > 240 {

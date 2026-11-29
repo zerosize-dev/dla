@@ -132,6 +132,13 @@
         }
       ]
     },
+    "last": {
+      "description": "True on the last checkpoint record of a series the agent ended on purpose (see\n`series_end`).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "limitations": {
       "description": "Known limits of this dump.",
       "type": [
@@ -198,6 +205,17 @@
       "type": [
         "string",
         "null"
+      ]
+    },
+    "series_end": {
+      "description": "Set by the Python agent on the checkpoint it made the last one because the time before the\nkill would not hold another round and the last checkpoint with its retention record. The\nseries is short on purpose: it is no killed run and shows no flat line.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DumpSeriesEnd"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
     "shim": {
@@ -541,6 +559,13 @@
       "description": "One probe reading.",
       "type": "object",
       "properties": {
+        "agg": {
+          "description": "How `size` was made: `sum` is the exact sum over the live instances that hold the\nattribute (Python instance probes). Absent: `size` is one holder's own size.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "bytes": {
           "description": "Estimated bytes.",
           "type": [
@@ -579,10 +604,25 @@
           ],
           "format": "double"
         },
+        "max": {
+          "description": "Largest single instance's size (instance probes with `agg` `sum`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "name": {
           "description": "Short name.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "partial": {
+          "description": "The read of the instances was cut short: no sum is written, because a partial sum would\nread as flat.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -645,6 +685,43 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "DumpSeriesEnd": {
+      "description": "Why and where a process ended its series on purpose.",
+      "type": "object",
+      "properties": {
+        "left_secs": {
+          "description": "Seconds before the kill when the agent decided.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "need_secs": {
+          "description": "Seconds the agent expected the last checkpoint with its captures to need.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "planned": {
+          "description": "The checkpoints the process planned (warm-up plus rounds).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "round": {
+          "description": "The checkpoint that was made the last one.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "why": {
+          "description": "`deadline`: the time limit left no room for more.",
+          "type": "string",
+          "default": ""
         }
       }
     },

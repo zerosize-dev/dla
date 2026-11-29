@@ -34,6 +34,9 @@ pub const START_UP_SECS: u64 = 10;
 pub const PROFILE_SECS: u64 = 12;
 /// Time bound of the retention capture when `DLA_HEAP_SECS` is not set (the agent's default).
 pub const HEAP_SECS_DEFAULT: f64 = 60.0;
+/// Seconds more that a Python capture run keeps back for the last checkpoint: the block count
+/// every checkpoint takes, the probes and the write of the records.
+pub const PYTHON_CAPTURE_EXTRA_SECS: u64 = 15;
 /// The loop never gets less than this share of the process (a third), so a large capture
 /// allowance cannot leave it nothing.
 const LOOP_SHARE_MIN: u64 = 3;
@@ -143,17 +146,52 @@ impl Plan {
         }
         let mut secs = 0.0;
         if python {
+            // A first guess only: the agent measures its own checkpoints and may end the series
+            // early to fit the record. The last checkpoint takes a block count, the retention
+            // walk, an allocation profile and the other captures, and each of them is dearer
+            // than one profile of a small project (22 s per snapshot was measured on a large one).
             if set.heap {
                 secs += heap;
             }
             if set.alloc || set.histogram || set.nonheap {
-                secs += PROFILE_SECS as f64;
+                secs += (2 * PROFILE_SECS) as f64;
             }
+            secs += PYTHON_CAPTURE_EXTRA_SECS as f64;
         } else {
             // A JVM loop does not measure its checkpoints: every dump point is kept back.
             secs += (PROFILE_SECS * u64::from(dumps.max(1))) as f64;
         }
         secs.ceil() as u64
+    }
+
+    /// Seconds a capture driver (not a test loop) fits its rounds into (`DLA_TIME_LIMIT_SECS`): its
+    /// process time less what the capture of its last checkpoint may take, never under a third of
+    /// the process. Only the limit the process is told is lowered; the kill time stays.
+    pub fn driver_loop_secs(
+        process: Duration,
+        capture: &CaptureSet,
+        dumps: u32,
+        python: bool,
+        heap: f64,
+    ) -> u64 {
+        let process = process.as_secs().max(1);
+        process
+            .saturating_sub(Self::capture_secs(capture, dumps, python, heap))
+            .max(process / LOOP_SHARE_MIN)
+            .max(1)
+    }
+
+    /// The limitation line that says what a capture run keeps back for its last checkpoint.
+    pub fn capture_reserve_note(process: u64, reserve: u64, python: bool) -> String {
+        if python {
+            format!(
+                "capture reserve: this capture run has {process} s; {reserve} s are kept back for the last checkpoint (first guess; with a kill time the agent fits its units to its own forecast, not to the loop limit, and may end the series early to fit the record)"
+            )
+        } else {
+            format!(
+                "capture reserve: this capture run has {process} s; {reserve} s are kept back for the last dump"
+            )
+        }
     }
 
     /// The sentence of a plain loop, which keeps the limit of its manifest.
@@ -309,8 +347,8 @@ mod tests {
     fn a_capture_keeps_back_the_retention_bound_and_the_last_profile() {
         let c = set(true, true);
         let p = Plan::compute(420, 60.0, 0, 1, (&c, 4, true), Duration::from_secs(1800));
-        assert_eq!(p.capture, 72, "{p:?}");
-        assert_eq!((p.process, p.loop_secs), (410, 338));
+        assert_eq!(p.capture, 99, "{p:?}");
+        assert_eq!((p.process, p.loop_secs), (410, 311));
         // `DLA_HEAP_SECS` moves it; heap alone has no profile in it.
         let p = Plan::compute(
             420,
@@ -320,7 +358,7 @@ mod tests {
             (&set(true, false), 4, true),
             Duration::from_secs(1800),
         );
-        assert_eq!((p.capture, p.loop_secs), (10, 400));
+        assert_eq!((p.capture, p.loop_secs), (25, 385));
         // A bound larger than the process leaves the loop a third of it.
         let p = Plan::compute(40, 60.0, 0, 1, (&c, 4, true), Duration::from_secs(1800));
         assert_eq!((p.process, p.loop_secs), (30, 10));
@@ -334,6 +372,24 @@ mod tests {
             Duration::from_secs(1800),
         );
         assert_eq!(p.capture, 48);
+    }
+
+    #[test]
+    fn a_python_capture_reserve_counts_two_profiles_and_the_walk_and_a_driver_gets_the_rest() {
+        let c = set(true, true);
+        // heap 60 + two profiles 24 + 15 = 99; 300 - 99 = 201.
+        assert_eq!(Plan::capture_secs(&c, 4, true, 60.0), 99);
+        let limit = Plan::driver_loop_secs(Duration::from_secs(300), &c, 4, true, 60.0);
+        assert_eq!(limit, 201);
+        // A tiny timeout is never given less than a third.
+        let limit = Plan::driver_loop_secs(Duration::from_secs(90), &c, 4, true, 60.0);
+        assert_eq!(limit, 30);
+        // No capture: the whole process.
+        let none = CaptureSet::default();
+        assert_eq!(
+            Plan::driver_loop_secs(Duration::from_secs(300), &none, 4, true, 60.0),
+            300
+        );
     }
 
     #[test]
@@ -395,7 +451,7 @@ mod tests {
         ];
         let text = p.attention(&l).unwrap();
         assert!(
-            text.starts_with("SHORTENED TO FIT 420 s: the loop got 338 s (10 s start-up and 72 s capture kept back): rounds 9 to 3, step 2 to 1, 1 slowest test file(s) dropped"),
+            text.starts_with("SHORTENED TO FIT 420 s: the loop got 311 s (10 s start-up and 99 s capture kept back): rounds 9 to 3, step 2 to 1, 1 slowest test file(s) dropped"),
             "{text}"
         );
         assert!(

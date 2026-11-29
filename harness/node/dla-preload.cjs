@@ -970,10 +970,37 @@ function reportBinding(out, spec, name, value, deadline, explicit) {
   out.push(...breakdown(spec.id, name, pathName, value, deadline));
 }
 
+// Whether a record's error says a limit (the object cap or the time budget) stopped its walk.
+function isCutError(error) {
+  return typeof error === 'string' && (error.startsWith('walk truncated at') || error.startsWith('walk stopped at') || error === 'probe time budget exhausted');
+}
+
+// What a loaded module's probe saw, as a limitation line `probe <path>: <status>` (outside the
+// column cap): `partial read` when a limit (the object cap or the deadline) cut the walk of any
+// container, so a count at the cut is never read as the holder; else `ok` when it read a holder;
+// `loaded, no container` when the module loaded and holds no container the probe reads (a class
+// field is not a binding); `could not read the field` when every record is a read the probe could
+// not make. A missing top-level binding has its own error record (`binding not found`), so it needs
+// no line here.
+function noteProbeStatus(limitations, spec, out, before) {
+  const mine = out.slice(before);
+  const path = spec.kind === 'nodebinding' ? `${spec.file}:${spec.name}` : spec.file;
+  const cut = mine.find((r) => isCutError(r.error));
+  let line = null;
+  if (cut !== undefined) {
+    // A walk the object cap or the deadline cut kept its size: a partial read, not a failed path.
+    line = `probe ${path}: partial read: ${String(cut.error).slice(0, 120)}, so the holder was not read to the end`;
+  } else if (mine.some((r) => !r.error)) line = `probe ${path}: ok`;
+  else if (mine.length > 0 && spec.kind !== 'nodebinding') line = `probe ${path}: could not read the field: ${String(mine[0].error).slice(0, 120)}`;
+  else if (mine.length === 0 && spec.kind !== 'nodebinding') line = `probe ${path}: loaded, no container (the module holds no container the probe reads)`;
+  if (line !== null && !limitations.includes(line)) limitations.push(line);
+}
+
 function runProbes(limitations) {
   const out = [];
   const deadline = Date.now() + PROBE_DEADLINE_MS;
   for (const spec of probeSpecs) {
+    const before = out.length;
     try {
       const esm = esmReaders.get(spec.abs);
       if (esm !== undefined) {
@@ -996,21 +1023,26 @@ function runProbes(limitations) {
           }
           reportBinding(out, spec, name, value, deadline, spec.kind === 'nodebinding');
         }
+        noteProbeStatus(limitations, spec, out, before);
         continue;
       }
       const mod = Module._cache[spec.abs];
       if (mod === undefined && !hasRegisterHooks() && isEsmFile(spec.abs)) {
         const note = `module-level bindings of ES modules need Node 22.15+ or 23.5+ (module.registerHooks); this is Node ${process.versions.node}`;
         out.push({ id: spec.id, name: spec.name || spec.file, path: spec.file, size: null, reachable: null, bytes: null, error: note });
-        if (!limitations.includes(note)) limitations.push(note);
+        const probePath = spec.kind === 'nodebinding' ? `${spec.file}:${spec.name}` : spec.file;
+        const line = `probe ${probePath}: could not tell whether the module loaded: ${note}`;
+        if (!limitations.includes(line)) limitations.push(line);
         continue;
       }
+      // The status line of a binding probe is `probe <file>:<name>: ...`: the record's path says it.
+      const statusPath = spec.kind === 'nodebinding' ? `${spec.file}:${spec.name}` : spec.file;
       if (mod === undefined) {
-        out.push({ id: spec.id, name: spec.name || spec.file, path: spec.file, size: null, reachable: null, bytes: null, error: 'module not loaded' });
+        out.push({ id: spec.id, name: spec.name || spec.file, path: statusPath, size: null, reachable: null, bytes: null, error: 'module not loaded' });
         continue;
       }
       if (typeof mod.__dlaProbe !== 'function') {
-        out.push({ id: spec.id, name: spec.name || spec.file, path: spec.file, size: null, reachable: null, bytes: null, error: 'module has no probe accessor (loaded before the agent)' });
+        out.push({ id: spec.id, name: spec.name || spec.file, path: statusPath, size: null, reachable: null, bytes: null, error: 'module has no probe accessor (loaded before the agent)' });
         continue;
       }
       const names = spec.kind === 'nodebinding' ? [spec.name] : [...probeFiles.get(spec.abs).names];
@@ -1032,6 +1064,7 @@ function runProbes(limitations) {
         }
         reportBinding(out, spec, name, value, deadline, spec.kind === 'nodebinding');
       }
+      noteProbeStatus(limitations, spec, out, before);
     } catch (err) {
       out.push({ id: spec.id, name: spec.name || null, path: spec.file, size: null, reachable: null, bytes: null, error: String(err && err.message) });
     }

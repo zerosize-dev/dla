@@ -93,6 +93,14 @@ class _Stop(Exception):
         self.text = text
 
 
+def _kill_left():
+    """Seconds to the kill the runner announced to the agent, or None."""
+    try:
+        return dla.kill_left()
+    except BaseException:
+        return None
+
+
 def _say(text):
     sys.stderr.write("DLA-PYTEST " + text + "\n")
     sys.stderr.flush()
@@ -388,6 +396,12 @@ def main(counts):
         per = max(per_unit(), 1e-6)
         ckpt = checkpoint_secs()
         budget = LIMIT_SECS * 0.85 - 5 - (time.monotonic() - _T0)
+        kill = _kill_left()
+        if kill is not None:
+            # A capture run with a kill time: the agent's forecast of a checkpoint and of the last one
+            # (with the retention record) replaces the mean and the margin.
+            ckpt = dla.ckpt_secs()
+            budget = kill - dla.reserve_secs(1)
         runs = per * (step - in_round + step * left)
         need = runs + ckpt * left
         if need <= budget:
@@ -573,9 +587,14 @@ def main(counts):
                 f"(run {', '.join(str(r) for r in cut_runs)}) after {counts['repeats']} repeat(s) in the loop"
             )
         t_ckpt = time.monotonic()
-        dla.checkpoint(done, last=round_no == total)
+        stop = dla.checkpoint(done, last=round_no == total)
         state["ckpt_secs"] += time.monotonic() - t_ckpt
         state["ckpts"] += 1
+        if stop and round_no < total:
+            # The agent took the last checkpoint and the retention record here: the time left would
+            # not hold another round and them.
+            _say(f"the series stopped at round {round_no} of {total}: the time limit left no room for another round and the retention record")
+            break
         if round_no < total:
             fit(round_no + 1, 0)
     counts["files"] = len(active)

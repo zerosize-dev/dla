@@ -24,6 +24,7 @@ use dla_workload::harness::{
     r#gen::{GenOptions, generate},
     run::{RunOptions, run_points},
 };
+use serde_json::Value;
 use tempfile::TempDir;
 
 const STORE: &str = "\
@@ -865,6 +866,72 @@ fn the_step_is_never_below_one_and_a_step_too_long_for_the_limit_is_lowered() {
         s.points.last().map(|p| p.x).unwrap() < 27.0,
         "fewer runs than 9 rounds of 3"
     );
+}
+
+/// The loop run by hand, as a capture run with a kill time and a first guess of 100 s for one block
+/// count: the agent's forecast leaves no room after the second checkpoint.
+fn run_loop_with_kill(fx: &Fx, kill_in_secs: u64) -> (Vec<Value>, String) {
+    let driver = fx.ctx.run_dir.join("harness/H1/driver");
+    let out = fx.ctx.run_dir.join("by-hand.jsonl");
+    let cap = fx.ctx.run_dir.join("by-hand-cap");
+    let kill_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + kill_in_secs;
+    let o = Command::new("python3")
+        .arg(driver.join("dla_pytest_loop.py"))
+        .current_dir(&fx.ctx.project)
+        .env(
+            "PYTHONPATH",
+            format!(
+                "{}:{}",
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../harness/python")
+                    .display(),
+                fx.ctx.project.display()
+            ),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("DLA_HARNESS_OUT", &out)
+        .env("DLA_PROJECT", &fx.ctx.project)
+        .env("DLA_CAPTURE", "heap")
+        .env("DLA_CAPTURE_DIR", &cap)
+        .env("DLA_CAPTURE_DUMPS", "4")
+        .env("DLA_KILL_AT", kill_at.to_string())
+        .env("DLA_PROBE_PRIOR_SECS", "100")
+        .env("DLA_TIME_LIMIT_SECS", "1000")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{err}");
+    let text = fs::read_to_string(&out).unwrap();
+    let rows = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["phase"] == "checkpoint")
+        .collect();
+    (rows, err)
+}
+
+#[test]
+fn a_capture_loop_with_a_kill_time_stops_at_the_checkpoint_that_took_the_record() {
+    let _g = lock();
+    if !have_pytest() {
+        return;
+    }
+    let fx = project_with(&leak_project(&[]), true);
+    gen_ok(&fx, &opts());
+    let (rows, err) = run_loop_with_kill(&fx, 120);
+    // The loop plans three rounds at least (a capture needs them); the second checkpoint is the last,
+    // with the series end, and the loop makes no third round.
+    assert_eq!(rows.len(), 2, "{err}");
+    assert!(rows[0].get("series_end").is_none(), "{}", rows[0]);
+    assert!(rows[1]["series_end"].is_object(), "{}", rows[1]);
+    assert_eq!(rows[1]["series_end"]["round"], 2, "{}", rows[1]);
+    assert!(err.contains("the series stopped at round 2 of 3"), "{err}");
+    // The 1000 s limit alone would keep all nine rounds: the forecast of the agent cut them.
+    assert!(err.contains("cut its rounds from 9 to 3"), "{err}");
 }
 
 // ---------------------------------------------------------------------------------------

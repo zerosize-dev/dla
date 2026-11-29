@@ -281,6 +281,11 @@ pub fn select_points(total: u32, warmup: u32, want: u32) -> BTreeSet<u32> {
     set
 }
 
+/// True for the half-written file of the Python agent (`py-<n>.<what>.json.tmp`).
+fn is_agent_tmp(name: &str) -> bool {
+    name.starts_with("py-") && name.ends_with(".json.tmp")
+}
+
 /// What a file in a capture directory is: kind, sequence number and role.
 pub fn classify(name: &str) -> Option<(CaptureKind, u32, &'static str)> {
     let seq_of = |prefix: &str, suffix: &str| -> Option<u32> {
@@ -475,6 +480,20 @@ fn prune(base: &Path, keep: Option<u32>) -> Vec<PathBuf> {
     kept
 }
 
+/// What the role of a retention file says when its round record was lost to the kill.
+pub const LOST_ROW_ROLE: &str = "written whole; its round record was lost to the kill";
+
+/// Whether the file is a Python retention record that was written whole: it parses as JSON and
+/// holds the marker and the walk.
+fn whole_retention_file(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .is_some_and(|v| v.get("dla_pyretain").is_some() && v.get("walk").is_some())
+}
+
 /// Lists the capture files of one point after its process ended. `label_dir` is
 /// `out/<label>`, `run_rel` the run-relative path of that directory. Directories of other
 /// processes than `pid` are deleted when `pid` is known.
@@ -505,6 +524,12 @@ pub fn gather(
         files.sort_by_key(|e| e.file_name());
         for e in files {
             let name = e.file_name().to_string_lossy().into_owned();
+            // The Python agent writes `<file>.tmp` and renames it: a process killed between the
+            // two leaves the half file, which no reader lists and no size count sees.
+            if is_agent_tmp(&name) {
+                let _ = fs::remove_file(e.path());
+                continue;
+            }
             let Some((kind, seq, role)) = classify(&name) else {
                 continue;
             };
@@ -514,13 +539,28 @@ pub fn gather(
                 continue;
             }
             let note = notes.find(&name);
-            let confirmed = match kind {
+            let mut confirmed = match kind {
                 CaptureKind::Heap | CaptureKind::Histogram | CaptureKind::Alloc => {
                     note.is_some_and(|(_, c)| c.error.is_none())
                 }
                 CaptureKind::Jfr => !killed,
                 _ => true,
             };
+            // The Python agent writes a retention file whole or not at all, and it takes the
+            // walk before the rest of its last record. A process killed after the walk has the
+            // file but not the row that names it: the file is listed when it parses and holds
+            // the walk.
+            let mut lost_row = false;
+            if !confirmed
+                && note.is_none()
+                && killed
+                && kind == CaptureKind::Heap
+                && name.ends_with(".retain.json")
+                && whole_retention_file(&e.path())
+            {
+                confirmed = true;
+                lost_row = true;
+            }
             if !confirmed {
                 left_out.push(format!("{pid_name}/{name}"));
                 continue;
@@ -531,10 +571,12 @@ pub fn gather(
                 label: label.to_owned(),
                 seq,
                 x: note.and_then(|(x, _)| x).or(x_default),
-                role: Some(
+                role: Some(if lost_row {
+                    format!("{role}; {LOST_ROW_ROLE}")
+                } else {
                     note.and_then(|(_, c)| c.role.clone())
-                        .unwrap_or_else(|| role.to_owned()),
-                ),
+                        .unwrap_or_else(|| role.to_owned())
+                }),
                 bytes: md.len(),
                 ms: note.and_then(|(_, c)| c.ms),
                 captured_at: rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
@@ -1315,6 +1357,30 @@ mod tests {
         );
         assert_eq!((heap.ms, heap.x, heap.bytes), (Some(42), Some(2000.0), 5));
         assert!(!label_dir.join(DIR).join("200").exists());
+    }
+
+    #[test]
+    fn gather_removes_the_half_file_a_killed_python_agent_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let label_dir = dir.path().join("p1-fresh");
+        let pid_dir = label_dir.join(DIR).join("100");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(pid_dir.join("py-3.retain.json.tmp"), b"{\"half").unwrap();
+        fs::write(pid_dir.join("py-3.alloc.json"), b"{}").unwrap();
+        let notes = AgentNotes { records: vec![] };
+        let (files, _) = gather(
+            &label_dir,
+            "h/out/p1-fresh",
+            "p1-fresh",
+            Some(100),
+            &notes,
+            None,
+            true,
+        );
+        assert!(files.iter().all(|f| !f.path.ends_with(".tmp")), "{files:?}");
+        assert!(!pid_dir.join("py-3.retain.json.tmp").exists());
+        // The finished file next to it stays.
+        assert!(pid_dir.join("py-3.alloc.json").exists());
     }
 
     #[test]

@@ -89,12 +89,19 @@ struct WalkIn {
     walked: u64,
     #[serde(default)]
     not_walked: u64,
+    /// Of `not_walked`, the objects the time bound stopped. An agent that does not write it
+    /// leaves `None`: all of `not_walked` is read as the time bound's then.
+    #[serde(default)]
+    deadline_cut: Option<u64>,
     #[serde(default)]
     scanned: u64,
     #[serde(default)]
     of: u64,
     #[serde(default)]
     bound_secs: f64,
+    /// `deadline` when the time limit of the run, not the agent's bound, made the walk short.
+    #[serde(default)]
+    bound_why: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -972,13 +979,35 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
                 "the walk was cut short: {} of {} kept objects walked, {} not{scan} (bound {} s)",
                 w.walked, w.kept, w.not_walked, w.bound_secs
             ));
+            // Only objects the time bound stopped are the time limit's; a node cap leaves the
+            // rest. An older record has no split: say that it does not tell which.
+            let by_deadline = w.bound_why.as_deref() == Some("deadline")
+                && w.deadline_cut.unwrap_or(w.not_walked) > 0;
+            let split_unknown = by_deadline && w.deadline_cut.is_none();
             attention.push(clip(
-                &format!(
-                    "WALK CUT SHORT: {} of {} kept objects walked{scan}; a smaller driver for one of {} gives the walk time",
-                    w.walked,
-                    w.kept,
-                    named.join(", ")
-                ),
+                &if split_unknown {
+                    format!(
+                        "WALK CUT SHORT: some of the {} kept objects were not walked ({} walked; this record does not say whether the time limit or the node cap left them out); more time (timeout_secs) or a smaller driver for {}",
+                        w.kept,
+                        w.walked,
+                        named.join(", ")
+                    )
+                } else if by_deadline {
+                    format!(
+                        "WALK CUT SHORT: the time limit left only {} s for the walk; {} of {} kept objects walked; more time (timeout_secs) or a smaller driver for {}",
+                        w.bound_secs,
+                        w.walked,
+                        w.kept,
+                        named.join(", ")
+                    )
+                } else {
+                    format!(
+                        "WALK CUT SHORT: {} of {} kept objects walked{scan}; a smaller driver for one of {} gives the walk time",
+                        w.walked,
+                        w.kept,
+                        named.join(", ")
+                    )
+                },
                 160,
             ));
         }
@@ -1044,41 +1073,57 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
                 std::cmp::Reverse(holders[k].kept),
             )
         });
-        let build =
-            |n: usize, sites: usize, steps: usize, types: usize, with_ties: bool| -> Value {
-                let mut base = Map::new();
-                base.insert("file".into(), json!(clip(i.shown(), 80)));
-                base.insert("sites".into(), json!(f.sites.len()));
+        let build = |n: usize,
+                     sites: usize,
+                     steps: usize,
+                     types: usize,
+                     with_ties: bool|
+         -> Value {
+            let mut base = Map::new();
+            base.insert("file".into(), json!(clip(i.shown(), 80)));
+            base.insert("sites".into(), json!(f.sites.len()));
+            base.insert(
+                "kept".into(),
+                json!(holders.iter().map(|h| h.kept).sum::<u64>()),
+            );
+            base.insert(
+                "holders".into(),
+                json!(
+                    order
+                        .iter()
+                        .take(n)
+                        .map(|&k| record_entry(&holders[k], sites, steps, types))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            if holders.len() > n {
+                base.insert("more".into(), json!(holders.len() - n));
+            }
+            // A walk the time limit cut, with any kept object it stopped, is no complete record:
+            // the gate keeps the capture item open for it. Objects a node cap left out are not
+            // the time limit's.
+            if let Some((w, lost)) = f.walk.as_ref().and_then(|w| {
+                let lost = w.deadline_cut.unwrap_or(w.not_walked);
+                (w.bound_why.as_deref() == Some("deadline") && lost > 0).then_some((w, lost))
+            }) {
                 base.insert(
-                    "kept".into(),
-                    json!(holders.iter().map(|h| h.kept).sum::<u64>()),
-                );
-                base.insert(
-                    "holders".into(),
-                    json!(
-                        order
-                            .iter()
-                            .take(n)
-                            .map(|&k| record_entry(&holders[k], sites, steps, types))
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                if holders.len() > n {
-                    base.insert("more".into(), json!(holders.len() - n));
-                }
-                if no_chain > 0 {
-                    base.insert(
-                        "no_chain".into(),
-                        json!({"sites": no_chain, "why": clip(&no_chain_why, 100)}),
+                        "walk_cut".into(),
+                        json!({"why": "deadline", "not_walked": lost, "kept": w.kept, "bound_secs": w.bound_secs}),
                     );
-                }
-                if with_ties && !stated.is_empty() {
-                    base.insert("finding".into(), json!(cited[0]));
-                    base.insert("candidates".into(), json!(cited));
-                    base.insert("ties".into(), json!(stated));
-                }
-                Value::Object(base)
-            };
+            }
+            if no_chain > 0 {
+                base.insert(
+                    "no_chain".into(),
+                    json!({"sites": no_chain, "why": clip(&no_chain_why, 100)}),
+                );
+            }
+            if with_ties && !stated.is_empty() {
+                base.insert("finding".into(), json!(cited[0]));
+                base.insert("candidates".into(), json!(cited));
+                base.insert("ties".into(), json!(stated));
+            }
+            Value::Object(base)
+        };
         let (mut n, mut sites, mut steps, mut types, mut with_ties) = (
             holders.len(),
             RECORD_SITES,

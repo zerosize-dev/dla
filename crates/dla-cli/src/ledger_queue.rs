@@ -200,7 +200,7 @@ pub fn list(ctx: &Ctx, a: ListArgs) -> Res<String> {
                 cause.not_measured(),
                 m.harness,
                 cause.advice(),
-                if cause == dla_core::harness::WiringCause::Untracked {
+                if cause.is_driver_fix() {
                     format!(" and run {} again", m.harness)
                 } else {
                     String::new()
@@ -287,12 +287,28 @@ enum HolderMeasured {
 /// a site or holder column (of a harness series or of a capture summary) at its site or at one of
 /// its writer lines. Whole-process columns are no measure of a holder.
 fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
-    let column = view.trends.iter().flat_map(|t| &t.columns).any(|c| {
-        c.finding.as_ref() == Some(&f.id)
-            || c.candidates.contains(&f.id)
-            || dla_core::grown::column_site(c)
-                .is_some_and(|site| dla_core::grown::finding_is_at_site(&view.ledger, f, site))
-    });
+    // A trend that read the finding `not_wired` (a partial sum, a cut walk, a series ended on
+    // purpose) has no flat reading of the holder: its columns are no measure of it.
+    let column = view
+        .trends
+        .iter()
+        .filter(|t| {
+            !t.targets
+                .iter()
+                .any(|v| v.finding == f.id && v.verdict == Verdict::NotWired)
+        })
+        .flat_map(|t| {
+            let partial = partial_probe_paths(t);
+            t.columns
+                .iter()
+                .filter(move |c| !partial.iter().any(|p| column_is_of_probe(&c.name, p)))
+        })
+        .any(|c| {
+            c.finding.as_ref() == Some(&f.id)
+                || c.candidates.contains(&f.id)
+                || dla_core::grown::column_site(c)
+                    .is_some_and(|site| dla_core::grown::finding_is_at_site(&view.ledger, f, site))
+        });
     if column {
         return HolderMeasured::Column;
     }
@@ -301,7 +317,7 @@ fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
         .targeted_in(&f.id)
         .into_iter()
         .map(|(h, _)| h)
-        .filter(|h| scan.summarized.contains(h))
+        .filter(|h| scan.captured(h))
         .collect();
     if !captured.is_empty() {
         return HolderMeasured::CapturesOnly(captured);
@@ -316,6 +332,34 @@ fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
     } else {
         HolderMeasured::Blind(blind)
     }
+}
+
+/// The paths of the probes a trend read only in part (a `not_wired` target with the partial
+/// cause, for any finding): `probe <id> (<path>) partial read: ...`.
+fn partial_probe_paths(t: &dla_core::trend::TrendReport) -> Vec<String> {
+    t.targets
+        .iter()
+        .filter(|v| {
+            v.verdict == Verdict::NotWired
+                && dla_core::harness::WiringCause::of_detail(&v.detail)
+                    == dla_core::harness::WiringCause::Partial
+        })
+        .filter_map(|v| {
+            let rest = v.detail.strip_prefix("probe ")?;
+            let (_, rest) = rest.split_once(" (")?;
+            rest.split_once(')').map(|(path, _)| path.to_owned())
+        })
+        .collect()
+}
+
+/// True when the probe column `name` is the probe of `path` or one of its side columns
+/// (`probe:<path>.max`, `probe:<path>:instances`, `probe:<path>@site`).
+fn column_is_of_probe(name: &str, path: &str) -> bool {
+    name.strip_prefix("probe:").is_some_and(|n| {
+        n == path
+            || n.strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(['.', ':', '@']))
+    })
 }
 
 /// What `Executed` says once it is known whether a run measured the holder: its code ran, and
@@ -563,9 +607,17 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
                 .unwrap_or_default();
             // A probe that was never wired is not measured: say so, with the fix.
             let unwired = match (ix.missed_in(&f.id), ix.wiring_miss(&f.id)) {
+                (None, Some(m)) if m.wiring_cause().is_driver_fix() => format!(
+                    "{} in {}, {} and run it again. Then: ",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
+                ),
                 (None, Some(m)) => format!(
-                    "not measured: the probe was never wired in {}, call dlaTrack(<your T>) in setup of the driver and run it again. Then: ",
-                    m.harness
+                    "{} in {}: {}. Then: ",
+                    m.wiring_cause().not_measured(),
+                    m.harness,
+                    m.wiring_cause().advice()
                 ),
                 _ => String::new(),
             };
