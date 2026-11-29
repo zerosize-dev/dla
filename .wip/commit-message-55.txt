@@ -1,0 +1,15 @@
+The descriptor count and its kinds add up, and Python points start without address randomization
+
+Two Linux CI tests failed again and again on the hosted runner. The sampler listed a process's
+descriptors once for `os.fds` and read each link in a second pass, so a descriptor closed in
+between (the close-on-exec pipe a child holds until its exec, on a loaded runner) was counted in
+`os.fds` and in no kind. The `os.rss_file` column of a flat Python alloc-test rose across its
+points by chance: each point is a fresh process, and how many pages of each mapped library are
+resident depends on where the loader put it, so the same program read up to about 120 KB apart.
+
+- `os.fds` is now taken from the same pass as the `fd.<kind>` columns: links read plus links that
+  could not be read (a limitation says so). A descriptor that vanished between the listing and
+  the read is in neither.
+- On Linux a Python point of a harness run starts with address-space randomization off
+  (`personality(ADDR_NO_RANDOMIZE)`, ignored when the kernel refuses), so the file-backed pages of
+  its points no longer scatter with the load address. A file-backed column still never votes leak.
