@@ -4315,3 +4315,10 @@ unattended run at a time and no builder beside it.
   line count > 0, else a second driver). Review r1: 10 (all fixed), r2: 16 (5 serious fixed, unreviewed; 11 minor open
   in u187/ac-round2-minor.md). Mutation check 6/6 caught. Result u187/ac-fix-result.json.
 - Fix pass 2 from u187/ac-fix2.js: minors, then review rounds 3-5 until no problem, then 8-test mutation check.
+
+## 2026-11-29 round AC status
+- Fix pass 2 (wf_e96c6a3b-3fc) done: rounds 3-5 each found majors; refix 5 fixed 11; mutation 8/8 caught, all gate commands green.
+- Last review of refix 5 (wf_c77a9f1c-43f): 11 minors, 0 serious -> u187/ac-last-minor.json (L1-L11).
+- Last minors fix + check workflow wf_c70cb0fa-3cd (task w6k2y1sz2) running.
+- Commit message draft: wip-notes/commit-message-54.txt.
+- After it: verify myself (diff skim, fmt, clippy --workspace, lib tests, touched integration targets, pytest harness/python, schema --check, skill_text, synthetic src-layout end-to-end), snapshot WITH CI, main, preview.21, b2-mcp blind rerun.

@@ -110,9 +110,14 @@ struct Seen {
 
 /// True when the capture file at the run-relative `rel` is a retention record whose walk the time
 /// limit cut (an agent record with `walk.bound_why` `deadline` that lost objects to the time
-/// bound). A file that cannot be read, or that is large, is not read as cut.
+/// bound). Only a Python retention record (`*.retain.json`, the name the capture code uses) is
+/// read; any other file, one that cannot be read, or a large one, is not read as cut. The gate and
+/// the stop hook call this, so the byte cap is small.
 fn is_cut_walk(run_dir: &Path, rel: &str) -> bool {
-    const MAX_BYTES: u64 = 64 << 20;
+    const MAX_BYTES: u64 = 4 << 20;
+    if !rel.ends_with(".retain.json") {
+        return false;
+    }
     let path = run_dir.join(rel);
     if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_BYTES) {
         return false;
@@ -154,26 +159,29 @@ fn read_record(run_dir: &Path, path: &Path, needs: &[&str]) -> Option<Seen> {
             .filter(|c| c.get("kind").and_then(Value::as_str) == Some(k))
             .collect::<Vec<_>>()
     };
-    let cut_only = |k: &str| {
-        let files = kind_files(k);
-        !files.is_empty()
-            && files.iter().all(|c| {
-                c.get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| is_cut_walk(run_dir, p))
-            })
-    };
-    let walk_cut = needs.iter().any(|k| cut_only(k));
-    let no_file = needs
+    // Each kind is read once: its files are parsed at most once per call.
+    let kinds: Vec<(&str, bool, bool)> = needs
         .iter()
-        .filter(|k| {
+        .map(|k| {
+            let files = kind_files(k);
+            let cut = !files.is_empty()
+                && files.iter().all(|c| {
+                    c.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| is_cut_walk(run_dir, p))
+                });
+            (*k, !files.is_empty(), cut)
+        })
+        .collect();
+    let walk_cut = kinds.iter().any(|(_, _, cut)| *cut);
+    let no_file = kinds
+        .iter()
+        .filter(|(k, _, cut)| {
             let line = capture_no_file_line(k);
-            lines.iter().any(|l| *l == line) || cut_only(k)
+            lines.iter().any(|l| *l == line) || *cut
         })
         .count();
-    let wrote = needs
-        .iter()
-        .any(|k| !kind_files(k).is_empty() && !cut_only(k));
+    let wrote = kinds.iter().any(|(_, any, cut)| *any && !*cut);
     // The key modes the run measured (`fresh`, `repeated`); `mode` is the kind of harness.
     let modes: Vec<String> = doc
         .get("modes")
