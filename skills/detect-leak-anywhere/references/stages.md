@@ -772,7 +772,7 @@ detail says the cause, and each cause has its own fix (the same text as `referen
 - Partial read (`partial read`): the probe read part of the holder (frozen objects, also when no instance
   was found among the rest, a value with no length, a walk the object cap or the deadline cut). Growth of the
   part counts; a flat part is not a reading. A cheaper driver may read all of it when the time limit cut the
-  read; frozen objects are read only by a driver that does not call `gc.freeze` before the instances exist.
+  read, never when the object cap cut the walk; in Python, frozen objects are read only by a driver that does not call `gc.freeze` before the instances exist.
 
 A pending not-wired target goes to a focus batch. Two runs of different drivers that both read it
 `not_wired` settle it as unresolved, not measured, with its cause (one run for the path cases above).

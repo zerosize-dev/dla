@@ -280,11 +280,9 @@ fn a_retention_record_whose_walk_was_cut_is_no_capture_for_the_remedy() {
     );
 }
 
-#[test]
-fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_holder() {
-    // H1 read the holder through a partial sum (a flat column, verdict `not_wired`); H2 only ran
-    // the function (`executed`). The column of H1 is no flat reading, so H2's `executed` may not
-    // say the holder showed no growth.
+/// H1 has one flat column; `h1_verdict` is what its trend read for a finding (with `detail`);
+/// H2 only ran the function of F1 (`executed`). The remedy of F1 must not say it showed no growth.
+fn holder_not_measured_by(h1_finding: Option<&str>, detail: &str) -> String {
     let (r, f1) = run_with(None);
     let id: FindingId = f1.parse().unwrap();
     let verdict = |v: Verdict| TargetVerdict {
@@ -295,6 +293,11 @@ fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_hold
         declared: true,
         writers: vec![],
     };
+    let other = h1_finding.map(|g| TargetVerdict {
+        finding: g.parse().unwrap(),
+        detail: detail.into(),
+        ..verdict(Verdict::NotWired)
+    });
     TrendReport {
         schema_version: 1,
         id: "T1".into(),
@@ -305,7 +308,7 @@ fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_hold
             Some("F1"),
             Some("shop/cache.py:4"),
         )],
-        targets: vec![verdict(Verdict::NotWired)],
+        targets: vec![other.unwrap_or_else(|| verdict(Verdict::NotWired))],
     }
     .save(&r.run_dir)
     .unwrap();
@@ -360,7 +363,29 @@ fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_hold
     .save(&r.run_dir)
     .unwrap();
     r.ok(&["ledger", "close-rest"]);
-    let remedy = r.remedy_of(&f1);
+    r.remedy_of(&f1)
+}
+
+#[test]
+fn a_column_of_a_trend_that_read_the_finding_not_wired_is_no_measure_of_the_holder() {
+    // H1 read the holder through a partial sum (a flat column, verdict `not_wired`); H2 only ran
+    // the function (`executed`). The column of H1 is no flat reading, so H2's `executed` may not
+    // say the holder showed no growth.
+    let remedy = holder_not_measured_by(None, "x");
+    assert!(
+        remedy.contains("its holder was not measured") && !remedy.contains("showed no growth"),
+        "{remedy}"
+    );
+}
+
+#[test]
+fn a_partial_probe_column_is_no_measure_of_a_finding_that_only_shares_its_site() {
+    // The partial verdict is another finding's (F99, a declared sibling): F1 is tied to the column
+    // by its site only, and the column was read in part.
+    let remedy = holder_not_measured_by(
+        Some("F99"),
+        "probe P1 (price_for.cache) partial read: walk truncated at 100 objects",
+    );
     assert!(
         remedy.contains("its holder was not measured") && !remedy.contains("showed no growth"),
         "{remedy}"

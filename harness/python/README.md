@@ -149,7 +149,8 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     (gc.freeze) ...` says so for every record. A module probe whose walk hit its deadline says `partial read`, never
     `attribute path failed`, even when it read a container before the cut. A global or class attribute whose
     walk hit the object cap says `partial read` too (never `ok`): the count at the cap is no reading of the
-    holder, so the series leaves it out of the column. A class that is not at module level (made inside a
+    holder, so the series leaves the reachable count out of the column at every point of that probe and writes the
+    size of the holder instead (one measure for the whole column). A class that is not at module level (made inside a
     function, or bound later by code a driver did not call) says `attribute path failed: class ... cannot be found
     at module level`: it settles after one run only when the coverage of that run shows the holder's writer lines
     ran; otherwise a changed driver is asked once.

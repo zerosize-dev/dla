@@ -61,23 +61,20 @@ impl Failed {
 
     fn what_was_seen(&self, harness: &str) -> String {
         let seen = self.cause();
+        let kinds = self.kinds.join(",");
+        let runs = self.runs;
+        let same = "with the same driver, mode and timeout_secs";
         if self.cut_runs == 0 {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} that {seen}",
-                self.kinds.join(","),
-                self.runs
+                "the capture of {kinds} wrote no complete file in {runs} runs of {harness} that {seen} (a walk the time limit cut counts as none)"
             )
         } else if self.cut_runs >= self.runs {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen}: a driver pace problem the model can fix, or a larger timeout_secs)",
-                self.kinds.join(","),
-                self.runs
+                "the capture of {kinds} wrote no complete file in {runs} runs of {harness} {same} ({seen}: a driver pace problem the model can fix, or a larger timeout_secs; a walk the time limit cut counts as none)"
             )
         } else {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen})",
-                self.kinds.join(","),
-                self.runs
+                "the capture of {kinds} wrote no complete file in {runs} runs of {harness} {same} ({seen}; a larger timeout_secs may let the cut ones finish)"
             )
         }
     }
@@ -389,6 +386,12 @@ mod tests {
         assert_eq!((f.runs, f.cut_runs), (2, 1));
         assert!(f.text("H1").contains("some cut at the time limit"), "{f:?}");
         assert!(!f.text("H1").contains("pace problem"), "{f:?}");
+        assert!(
+            f.text("H1").contains("wrote no complete file")
+                && f.text("H1")
+                    .contains("a larger timeout_secs may let the cut ones finish"),
+            "{f:?}"
+        );
         // Both runs ended by themselves: the cause says so.
         let mut second = rec(dir.path(), 2, &BOTH);
         second.cut = false;
@@ -577,7 +580,7 @@ mod tests {
         let mut r = rec(dir, n, &[]);
         r.files = &["heap"];
         let path = write(dir, &r);
-        let rel = format!("harness/H1/out/heap-{n}.json");
+        let rel = format!("harness/H1/out/py-{n}.retain.json");
         std::fs::create_dir_all(dir.join("harness/H1/out")).unwrap();
         std::fs::write(dir.join(&rel), json!({"walk": walk}).to_string()).unwrap();
         let mut doc: Value =
@@ -602,6 +605,24 @@ mod tests {
             json!({"bound_why": "deadline", "not_walked": 4, "deadline_cut": 0}),
         );
         assert_eq!(capture_failure(dir.path(), "H1", "fresh", &["heap"]), None);
+    }
+
+    #[test]
+    fn only_a_retention_record_of_a_small_size_is_read_as_a_cut_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = json!({"walk": {"bound_why": "deadline", "not_walked": 2, "deadline_cut": 2}});
+        let put = |name: &str, pad: usize| {
+            let mut doc = cut.clone();
+            doc["pad"] = json!("x".repeat(pad));
+            std::fs::write(dir.path().join(name), doc.to_string()).unwrap();
+        };
+        put("py-1.retain.json", 0);
+        put("py-2.retain.json", 5 << 20);
+        put("heap-3.json", 0);
+        assert!(is_cut_walk(dir.path(), "py-1.retain.json"));
+        // Large, or not a retention record: never opened as one.
+        assert!(!is_cut_walk(dir.path(), "py-2.retain.json"));
+        assert!(!is_cut_walk(dir.path(), "heap-3.json"));
     }
 
     #[test]

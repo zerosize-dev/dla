@@ -4322,3 +4322,6 @@ unattended run at a time and no builder beside it.
 - Last minors fix + check workflow wf_c70cb0fa-3cd (task w6k2y1sz2) running.
 - Commit message draft: wip-notes/commit-message-54.txt.
 - After it: verify myself (diff skim, fmt, clippy --workspace, lib tests, touched integration targets, pytest harness/python, schema --check, skill_text, synthetic src-layout end-to-end), snapshot WITH CI, main, preview.21, b2-mcp blind rerun.
+- Last minors L1-L11 fixed (wf_c70cb0fa-3cd), check clean. My checks all green (fmt, clippy ws, lib tests, touched targets, pytest 39, schema).
+- My e2e on synthetic src layout (u188/e2e) found 3 holes -> u188/ac-e2e-brief.md: E1 module alias src.pkg.store read as not loaded (R5), E2 driver cannot import src layout w/o install, E3 probe column tied to sibling holders in the same body (F4 flat read as grew; pre-existing, all runtimes).
+- E1-E3 workflow wf_360dd348-c4a (task whq7lc21w) running. After it: rerun e2e myself, then CI snapshot -> main -> preview.21 -> b2-mcp blind rerun.

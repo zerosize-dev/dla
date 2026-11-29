@@ -452,8 +452,12 @@ def walk(root, *more, deadline=None):
     stack = [root, *more]
     count = 0
     total = 0
+    pops = 0  # the clock is read every 256th pop, skipped objects included
     while stack:
         obj = stack.pop()
+        if deadline is not None and not pops & 255 and time.monotonic() > deadline:
+            return count, total, True
+        pops += 1
         ident = id(obj)
         if ident in seen:
             continue
@@ -463,8 +467,6 @@ def walk(root, *more, deadline=None):
         if isinstance(obj, _SKIP_TYPES):
             continue
         if count >= _MAX_OBJECTS:
-            return count, total, True
-        if deadline is not None and not count & 255 and time.monotonic() > deadline:
             return count, total, True
         count += 1
         try:
@@ -893,6 +895,7 @@ def _probes(limitations, instances=None):
     deadline = time.monotonic() + _PROBE_DEADLINE_S
     instance_deadline = time.monotonic() + _instance_deadline_s()
     instance_walk_deadline = instance_deadline + _instance_deadline_s()  # the reads, then the walks, of all instance probes
+    instance_secs = 0.0  # what all the instance probes of this checkpoint took together
     for spec in specs:
         path = None
         try:
@@ -948,8 +951,11 @@ def _probes(limitations, instances=None):
                     out.append(_record(probe_id, path, path, None, "instance index not built at this point: nothing measured"))
                 else:
                     t_inst = time.monotonic()
-                    out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations, instance_walk_deadline))
-                    _deadline_note("instance", time.monotonic() - t_inst)
+                    try:
+                        out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations, instance_walk_deadline))
+                    finally:
+                        # A probe that raised took its time too.
+                        instance_secs += time.monotonic() - t_inst
         except _PathFailed as exc:
             statuses.append(f"probe {path}: attribute path failed at {exc.part!r}: {type(exc.cause).__name__}: {str(exc.cause)[:120]}")
         except BaseException as exc:
@@ -962,6 +968,8 @@ def _probes(limitations, instances=None):
                     statuses.append(f"probe {path}: could not read the field: {type(exc).__name__}: {str(exc)[:120]}")
             else:
                 out.append({"id": spec.get("id") if isinstance(spec, dict) else None, "name": None, "path": None, "size": None, "reachable": None, "bytes": None, "error": repr(exc)})
+    if instance_secs > 0.0:
+        _deadline_note("instance", instance_secs)
     for line in statuses:
         if line not in limitations:
             limitations.append(line)

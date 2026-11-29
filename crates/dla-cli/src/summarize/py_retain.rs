@@ -979,9 +979,20 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
                 "the walk was cut short: {} of {} kept objects walked, {} not{scan} (bound {} s)",
                 w.walked, w.kept, w.not_walked, w.bound_secs
             ));
-            let by_deadline = w.bound_why.as_deref() == Some("deadline");
+            // Only objects the time bound stopped are the time limit's; a node cap leaves the
+            // rest. An older record has no split: say that it does not tell which.
+            let by_deadline = w.bound_why.as_deref() == Some("deadline")
+                && w.deadline_cut.unwrap_or(w.not_walked) > 0;
+            let split_unknown = by_deadline && w.deadline_cut.is_none();
             attention.push(clip(
-                &if by_deadline {
+                &if split_unknown {
+                    format!(
+                        "WALK CUT SHORT: some of the {} kept objects were not walked ({} walked; this record does not say whether the time limit or the node cap left them out); more time (timeout_secs) or a smaller driver for {}",
+                        w.kept,
+                        w.walked,
+                        named.join(", ")
+                    )
+                } else if by_deadline {
                     format!(
                         "WALK CUT SHORT: the time limit left only {} s for the walk; {} of {} kept objects walked; more time (timeout_secs) or a smaller driver for {}",
                         w.bound_secs,

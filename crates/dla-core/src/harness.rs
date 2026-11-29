@@ -252,8 +252,9 @@ pub const PY_PROBE_OK_MARK: &str = "ok";
 pub const PY_NO_INSTANCE_MARK: &str = "no live instance of ";
 
 /// The text a `not_wired` detail carries when a Python probe read only part of its holder: the
-/// instances it could not scan (objects frozen with `gc.freeze`), a value with no readable
-/// length, or a read the time limit stopped. A rerun or a cheaper driver can change it.
+/// instances it could not scan (Python: objects frozen with `gc.freeze`), a value with no
+/// readable length, a read the time limit stopped, or a walk the object cap cut (Python and
+/// Node). A rerun or a cheaper driver can change the time limit's cut, never the object cap's.
 pub const WIRING_PARTIAL_MARK: &str = "partial read";
 
 /// True when an agent's probe error says a limit (the object cap or the deadline) stopped the walk
@@ -318,7 +319,7 @@ impl WiringCause {
             }
             Self::NoInstance => "not measured: no live instance of the class existed to read",
             Self::Partial => {
-                "not measured: the probe read only part of the holder (frozen objects, a value it cannot size, or the time limit), and a part that stays flat says nothing"
+                "not measured: the probe read only part of the holder (frozen objects, a value it cannot size, the time limit or the object cap), and a part that stays flat says nothing"
             }
         }
     }
@@ -338,7 +339,7 @@ impl WiringCause {
                 "keep one instance of the class alive until the last checkpoint (build it in setup or keep it in the state the units share)"
             }
             Self::Partial => {
-                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; objects frozen with gc.freeze are read only by a driver that does not freeze them before the instances exist; a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
+                "when the time limit cut the read, a rerun with a cheaper driver may read all of it; when the object cap cut the walk, the holder is larger than the cap and no driver reads it all (the size of the holder is the reading); in Python, objects frozen with gc.freeze are read only by a driver that does not freeze them before the instances exist, and a value with no length stays unread; where a sum is written, growth is the only reading the probe can give"
             }
         }
     }
@@ -2035,6 +2036,14 @@ mod tests {
         );
         assert_eq!(partial, WiringCause::Partial);
         assert!(!partial.is_driver_fix() && partial.not_measured().contains("part of the holder"));
+        // A walk the object cap cut is no driver's: the advice says so, for both agents.
+        assert!(
+            partial.advice().contains("object cap cut the walk")
+                && partial.advice().contains("no driver reads it all")
+                && partial.not_measured().contains("object cap"),
+            "{}",
+            partial.advice()
+        );
         let cause = WiringCause::of_detail(
             "probe P1 found no live instance of pkg.m.Cache at any checkpoint",
         );

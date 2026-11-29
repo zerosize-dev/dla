@@ -1194,7 +1194,7 @@ fn a_walk_the_time_limit_cut_short_names_the_time_limit_and_what_gives_it_time()
     let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
  {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
   "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
- "walk":{"kept":40,"walked":5,"not_walked":35,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "walk":{"kept":40,"walked":5,"not_walked":35,"deadline_cut":35,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
  "limitations":["the time limit left 10 s for the walk (the bound is 60 s)"]}"#;
     let f = p.put("in/py-1.retain.json", cut.as_bytes());
     let v = summarize(&p, "heap-graph", "py-retain", &[f], &[]);
@@ -1215,6 +1215,41 @@ fn a_walk_the_time_limit_cut_short_names_the_time_limit_and_what_gives_it_time()
     let r = p.evidence("retention-path").pop().unwrap();
     assert_eq!(r["result"]["walk_cut"]["not_walked"], 35, "{r}");
     assert_eq!(r["result"]["walk_cut"]["why"], "deadline", "{r}");
+}
+
+fn walk_cut_line(p: &Project, name: &str, walk: &str) -> Option<String> {
+    let doc = format!(
+        r#"{{"dla_pyretain":1,"frames":1,"sites":[
+ {{"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":5,"not_walked":35,
+  "chains":[{{"count":5,"root":{{"kind":"module-global","module":"pkg.a","key":"_reg"}},"steps":[{{"type":"int"}}]}}]}}],
+ "walk":{walk},"limitations":[]}}"#
+    );
+    let f = p.put(name, doc.as_bytes());
+    let v = summarize(p, "heap-graph", "py-retain", &[f], &[]);
+    v["_attention"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|a| a.as_str())
+                .find(|a| a.starts_with("WALK CUT SHORT"))
+        })
+        .map(str::to_owned)
+}
+
+#[test]
+fn the_walk_text_blames_the_time_limit_only_for_objects_the_time_bound_stopped() {
+    let p = Project::new();
+    // The node cap left every object out: the time limit is not the cause, whatever bound_why says.
+    let cap = r#"{"kept":40,"walked":5,"not_walked":35,"deadline_cut":0,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"}"#;
+    let line = walk_cut_line(&p, "in/py-1.retain.json", cap).unwrap();
+    assert!(!line.contains("time limit left only"), "{line}");
+    // An older record has no split: the text says so and keeps the time hint.
+    let old = r#"{"kept":40,"walked":5,"not_walked":35,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"}"#;
+    let line = walk_cut_line(&p, "in/py-2.retain.json", old).unwrap();
+    assert!(
+        line.contains("does not say whether the time limit or the node cap"),
+        "{line}"
+    );
 }
 
 #[test]

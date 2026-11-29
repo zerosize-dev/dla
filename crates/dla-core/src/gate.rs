@@ -4673,7 +4673,7 @@ mod measured_holder_tests {
         assert!(
             items[0]
                 .description
-                .contains("wrote no file in 2 runs of H1"),
+                .contains("wrote no complete file in 2 runs of H1"),
             "{}",
             items[0].description
         );
@@ -4850,7 +4850,7 @@ mod measured_holder_tests {
                 .unwrap_err();
         assert!(
             message.contains(
-                "S1:capture failed twice. It is left open and does not hold the run, but it is no reason to end it: dla harness gen --lang python --driver --next can still be measured"
+                "S1:capture wrote no complete capture file in two runs. It is left open and does not hold the run, but it is no reason to end it: dla harness gen --lang python --driver --next can still be measured"
             ),
             "{message}"
         );

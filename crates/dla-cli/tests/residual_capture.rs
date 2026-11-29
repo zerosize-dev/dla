@@ -580,7 +580,7 @@ fn a_capture_the_tool_failed_at_twice_is_parked_not_asked_again_and_stays_in_the
     let said = parked[0]["description"].as_str().unwrap();
     assert!(
         said.contains(
-            "wrote no file in 2 runs of H1 with the same driver, mode and timeout_secs (some cut at the time limit"
+            "wrote no complete file in 2 runs of H1 with the same driver, mode and timeout_secs (some cut at the time limit"
         ),
         "{said}"
     );

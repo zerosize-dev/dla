@@ -106,6 +106,52 @@ class Holder(unittest.TestCase):
         count, _bytes, cut = agent.walk(big, deadline=time.monotonic() + 60)
         self.assertFalse(cut)
 
+    def test_the_clock_of_the_walk_is_read_for_skipped_objects_too(self):
+        # One list held 5000 times: after the first visit every pop is a skipped, seen object.
+        agent = self.agent
+        shared = []
+        root = [shared] * 5000
+        real = time.monotonic
+        calls = []
+
+        def counting():
+            calls.append(1)
+            return real()
+
+        agent.time = types.SimpleNamespace(monotonic=counting)
+        count, _bytes, cut = agent.walk(root, deadline=real() + 60)
+        self.assertFalse(cut)
+        self.assertLess(count, 10)
+        self.assertGreaterEqual(len(calls), 10, "the clock was read only %d times" % len(calls))
+
+    def test_the_instance_step_of_a_checkpoint_is_the_sum_of_all_its_probes(self):
+        import json
+        import tempfile
+
+        agent = self.agent
+        agent._deadline_on = lambda: True
+
+        def slow(probe_id, *args, **kwargs):
+            time.sleep(0.05)
+            if probe_id == "P3":
+                raise RuntimeError("boom")  # a probe that raised took its time too
+            return {"id": probe_id, "size": 1.0, "error": None}
+
+        agent._instance_record = slow
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "probes.json")
+            specs = [
+                {"id": f"P{i}", "target": {"kind": "py-instance", "module": "synth_pkg", "qualname": "Cache", "attr": "items"}}
+                for i in (1, 2, 3)
+            ]
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(specs, fh)
+            os.environ["DLA_HARNESS_PROBES"] = path
+            self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+            agent._probes([], instances={})
+        # The dearest single read is 0.05 s; the step is all three together.
+        self.assertGreaterEqual(agent._deadline["instance"], 0.14)
+
     def test_a_module_walk_stopped_at_the_deadline_is_a_partial_read_not_a_failed_path(self):
         import json
         import tempfile

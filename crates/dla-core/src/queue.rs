@@ -1878,8 +1878,13 @@ impl ReportFacts {
                     if self.index.standing(id) == Standing::Settled(Why::NotWired)
                         && m.wiring_cause() == crate::harness::WiringCause::PathFailed =>
                 {
+                    let proof = if m.detail.contains(crate::harness::WIRING_CODE_RAN_MARK) {
+                        "the coverage shows the code ran"
+                    } else {
+                        "two drivers read the same"
+                    };
                     format!(
-                        "; {} ({}); settled as not measured, no driver fix",
+                        "; {} ({}); settled as not measured, no driver fix ({proof})",
                         m.wiring_cause().not_measured(),
                         m.harness
                     )
@@ -2899,7 +2904,9 @@ mod tests {
         let text = ReportFacts::of(&view).unwrap().targeted(&f1).unwrap();
         assert!(
             text.contains("the module loaded and the tool could not resolve the path")
-                && text.contains("settled as not measured, no driver fix")
+                && text.contains(
+                    "settled as not measured, no driver fix (the coverage shows the code ran)"
+                )
                 && !text.contains("is tried once")
                 && !text.contains("by two drivers"),
             "{text}"

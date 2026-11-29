@@ -272,7 +272,8 @@ driver's: the agent says in the limitations why (`probe <path>: ...`).
 - "partial read": the probe read only part of a holder (instances frozen with gc.freeze, a value
   with no length, or an instance or module walk the deadline cut). Growth of the part counts as growth; a
   flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more when the time
-  limit cut the read; for frozen objects (also with no instance found) do not call `gc.freeze` before the instances exist.
+  limit cut the read; a walk the object cap cut (Python and Node) means the holder is larger than the cap, and
+  no driver reads it all; for frozen Python objects (also with no instance found) do not call `gc.freeze` before the instances exist.
 
 Only "module not loaded" is `not_loaded`: the workload did not import that module.
 
@@ -292,11 +293,12 @@ alive. The run record lists the label as `hung_at_exit`.
   itself be a leak: say so in the finding.
 - Set `DLA_EXIT_GRACE_SECS` only to wait longer for a slow exit; it never moves the timeout.
 
-## When the tool failed twice at a capture
+## When a capture wrote no complete file in two runs
 
 An item of kind `tool_failed` (`S1:capture`, `H2:residual-capture`) means the last two capture runs of
-that harness, with the driver as it is now, wrote no capture file. The runs were cut at the time
-limit or ended by themselves; the item says which.
+that harness, with the driver as it is now, wrote no complete capture file: no file at all, or a
+Python retention record whose walk the time limit cut (that file counts as none). The runs were cut at
+the time limit or ended by themselves; the item says which.
 
 - Do not run the capture a third time. The stop hook does not ask for it and does not count it.
 - The item stays in the final gate and in the report as not measured. The growth it was meant to

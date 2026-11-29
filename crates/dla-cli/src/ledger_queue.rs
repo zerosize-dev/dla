@@ -297,7 +297,12 @@ fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
                 .iter()
                 .any(|v| v.finding == f.id && v.verdict == Verdict::NotWired)
         })
-        .flat_map(|t| &t.columns)
+        .flat_map(|t| {
+            let partial = partial_probe_paths(t);
+            t.columns
+                .iter()
+                .filter(move |c| !partial.iter().any(|p| column_is_of_probe(&c.name, p)))
+        })
         .any(|c| {
             c.finding.as_ref() == Some(&f.id)
                 || c.candidates.contains(&f.id)
@@ -327,6 +332,34 @@ fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
     } else {
         HolderMeasured::Blind(blind)
     }
+}
+
+/// The paths of the probes a trend read only in part (a `not_wired` target with the partial
+/// cause, for any finding): `probe <id> (<path>) partial read: ...`.
+fn partial_probe_paths(t: &dla_core::trend::TrendReport) -> Vec<String> {
+    t.targets
+        .iter()
+        .filter(|v| {
+            v.verdict == Verdict::NotWired
+                && dla_core::harness::WiringCause::of_detail(&v.detail)
+                    == dla_core::harness::WiringCause::Partial
+        })
+        .filter_map(|v| {
+            let rest = v.detail.strip_prefix("probe ")?;
+            let (_, rest) = rest.split_once(" (")?;
+            rest.split_once(')').map(|(path, _)| path.to_owned())
+        })
+        .collect()
+}
+
+/// True when the probe column `name` is the probe of `path` or one of its side columns
+/// (`probe:<path>.max`, `probe:<path>:instances`, `probe:<path>@site`).
+fn column_is_of_probe(name: &str, path: &str) -> bool {
+    name.strip_prefix("probe:").is_some_and(|n| {
+        n == path
+            || n.strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(['.', ':', '@']))
+    })
 }
 
 /// What `Executed` says once it is known whether a run measured the holder: its code ran, and

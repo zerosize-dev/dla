@@ -930,7 +930,7 @@ fn split_parked(missing: &[Missing]) -> (Vec<Missing>, Vec<Missing>) {
 fn parked_line(parked: &[Missing]) -> String {
     let ids: Vec<&str> = parked.iter().take(5).map(|m| m.id.as_str()).collect();
     format!(
-        "{} item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each ({}{}). They stay in the report as not measured. Spend the time on the items below.",
+        "{} item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each ({}{}). They stay in the report as not measured (a changed driver or a larger timeout_secs asks for them again). Spend the time on the items below.",
         parked.len(),
         ids.join(", "),
         if parked.len() > ids.len() {

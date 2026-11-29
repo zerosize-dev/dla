@@ -392,7 +392,7 @@ fn parked_note(view: &RunView, h: &str, next: &str) -> String {
         .find(|(ph, _)| ph == h)
         .map_or_else(String::new, |(_, m)| {
             format!(
-                "; {} failed twice. It is left open and does not hold the run, but it is no reason to end it: {next} can still be measured",
+                "; {} wrote no complete capture file in two runs. It is left open and does not hold the run, but it is no reason to end it: {next} can still be measured",
                 m.id
             )
         })
