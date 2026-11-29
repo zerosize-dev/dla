@@ -690,6 +690,12 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // A Python point is a fresh process whose resident file-backed pages vary with where the
+    // loader put its libraries; a fixed layout keeps that column from scattering across the
+    // points of a series (see `dla_sample::proc::without_address_randomization`).
+    if spec.runtime == Some(dla_core::runtime::Runtime::Python) {
+        dla_sample::proc::without_address_randomization(&mut cmd);
+    }
     // The stop handler sweeps the live list under this lock: a process is spawned and
     // registered while the handler cannot sweep, so the sweep sees it with its record, or the
     // handler has already run and no process is started.

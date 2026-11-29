@@ -123,9 +123,46 @@ pub fn signal_usr1(pid: u32) -> Result<(), String> {
     imp::signal_usr1(pid)
 }
 
+/// Asks that `cmd`'s process starts with address-space randomization off (Linux; elsewhere,
+/// and when the kernel refuses, nothing changes).
+///
+/// Why a measured process wants it: the resident file-backed pages (`os.rss_file`) of a fresh
+/// process depend on where the loader put each mapped library. The kernel maps a window of
+/// pages already in the page cache around a faulting address, and the window is aligned in
+/// virtual addresses, so a library that lands at another offset has a different number of its
+/// pages resident. With randomization on, the same program run twice reads up to about
+/// 120 KB apart on this column; with it off, within one page. Points of a series are
+/// separate processes, so that scatter can pass for a rise across the series.
+pub fn without_address_randomization(cmd: &mut std::process::Command) {
+    imp::without_address_randomization(cmd);
+}
+
 #[cfg(unix)]
 mod imp {
     #![allow(unsafe_code)]
+
+    #[cfg(target_os = "linux")]
+    pub fn without_address_randomization(cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs between fork and exec and makes two personality(2) calls,
+        // which take plain integers, allocate nothing and take no lock. A refusal is
+        // ignored: the process then runs with randomization as before.
+        unsafe {
+            cmd.pre_exec(|| {
+                // 0xffff_ffff only asks for the current persona.
+                let current = libc::personality(0xffff_ffff);
+                if current != -1 {
+                    libc::personality(
+                        (current as libc::c_ulong) | (libc::ADDR_NO_RANDOMIZE as libc::c_ulong),
+                    );
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn without_address_randomization(_cmd: &mut std::process::Command) {}
 
     #[cfg(target_os = "macos")]
     pub fn exe_path(pid: u32) -> Option<std::path::PathBuf> {
@@ -154,6 +191,8 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
+    pub fn without_address_randomization(_cmd: &mut std::process::Command) {}
+
     pub fn signal_usr1(_pid: u32) -> Result<(), String> {
         Err("SIGUSR1 does not exist on this operating system".to_owned())
     }
@@ -162,6 +201,26 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child started through `without_address_randomization` has the persona flag set (read
+    /// from its own `/proc/self/personality`); a plain child does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_can_be_started_with_randomization_off() {
+        let read = |off: bool| {
+            let mut cmd = std::process::Command::new("cat");
+            cmd.arg("/proc/self/personality");
+            if off {
+                without_address_randomization(&mut cmd);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success());
+            u32::from_str_radix(String::from_utf8(out.stdout).unwrap().trim(), 16).unwrap()
+        };
+        const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
+        assert_eq!(read(false) & ADDR_NO_RANDOMIZE, 0);
+        assert_eq!(read(true) & ADDR_NO_RANDOMIZE, ADDR_NO_RANDOMIZE);
+    }
 
     #[test]
     fn exe_names() {

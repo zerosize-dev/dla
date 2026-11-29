@@ -123,7 +123,6 @@ fn fds(pid: u32, out: &mut OsSample) {
     match fs::read_dir(proc_path(pid, "fd")) {
         Ok(dir) => {
             let entries: Vec<_> = dir.filter_map(Result::ok).collect();
-            out.put("os.fds", entries.len() as u64);
             super::fd::record(out, pid, entries.iter().map(|e| fs::read_link(e.path())));
         }
         Err(e) => out.limit(format!("os.fds: /proc/{pid}/fd unreadable ({e})")),
