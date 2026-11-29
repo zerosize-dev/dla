@@ -15,8 +15,10 @@
 //!
 //! The fixed kinds in [`BASE_KINDS`] are always reported (as 0 when none is open) so a series
 //! has a value at every sample; other kinds appear when a descriptor of that kind exists. The
-//! columns add up to `os.fds`, less descriptors closed or unreadable while the directory was
-//! read. The classification itself is `dla_parsers::native::fd::classify`.
+//! columns add up to `os.fds`. Both come from the one listing: `os.fds` is the number of
+//! entries whose link was read, plus those that were unreadable (a limitation says so). An entry
+//! that vanished between the listing and the read (a close-on-exec pipe closed at exec, say)
+//! is left out of both. The classification itself is `dla_parsers::native::fd::classify`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -41,7 +43,7 @@ pub(super) fn classify(target: &str) -> String {
     dla_parsers::native::fd::classify(target)
 }
 
-/// Records the `fd.<kind>` columns from the results of reading each descriptor link of `pid`.
+/// Records `os.fds` and the `fd.<kind>` columns from the results of reading each descriptor link of `pid`.
 /// A link that vanished (the descriptor was closed meanwhile) is skipped; when links exist but
 /// none can be read the columns are left out and the loss is explained.
 pub(super) fn record(
@@ -67,6 +69,7 @@ pub(super) fn record(
             }
         }
     }
+    out.put("os.fds", read + denied);
     if read == 0 && denied > 0 {
         let why = first_error.map(|e| e.to_string()).unwrap_or_default();
         out.limit(format!(
@@ -118,6 +121,32 @@ mod tests {
         }
     }
 
+    // An entry that vanishes between the listing and the read is in neither os.fds nor a kind.
+    #[test]
+    fn os_fds_is_the_sum_of_the_kinds_when_an_entry_vanishes() {
+        let ok = |s: &str| Ok(PathBuf::from(s));
+        let mut out = OsSample::default();
+        record(
+            &mut out,
+            1,
+            [
+                ok("pipe:[1]"),
+                Err(io::ErrorKind::NotFound.into()),
+                ok("socket:[2]"),
+                Err(io::ErrorKind::NotFound.into()),
+                ok("/dev/null"),
+            ],
+        );
+        let sum: f64 = out
+            .values
+            .iter()
+            .filter(|(k, _)| k.starts_with("fd."))
+            .map(|(_, v)| v)
+            .sum();
+        assert_eq!(out.values["os.fds"], 3.0);
+        assert_eq!(sum, out.values["os.fds"]);
+    }
+
     #[test]
     fn record_counts_and_explains_losses() {
         let ok = |s: &str| Ok(PathBuf::from(s));
@@ -136,6 +165,7 @@ mod tests {
         assert_eq!(out.values["fd.file"], 1.0);
         assert_eq!(out.values["fd.pipe"], 0.0);
         assert!(out.limitations.is_empty());
+        assert_eq!(out.values["os.fds"], 3.0);
 
         let mut out = OsSample::default();
         record(
@@ -154,6 +184,8 @@ mod tests {
         record(&mut out, 7, [Err(io::ErrorKind::PermissionDenied.into())]);
         assert!(out.values.is_empty());
         assert!(out.limitations[0].contains("unreadable"));
+
+        assert_eq!(out.values["os.fds"], 2.0);
 
         // A process with no descriptors still reports zeros.
         let mut out = OsSample::default();

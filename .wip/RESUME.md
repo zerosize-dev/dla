@@ -4328,3 +4328,6 @@ unattended run at a time and no builder beside it.
 - E1-E3 done and checked by me (e2e both imports: F1-F3 grew, F4 constant; all checks green). Commit msg 54 updated.
 - CI ae3f252 run 46250957622: 14/15; ubuntu clippy+test hit the known alloc_test os.rss_file flake (4th time, task 110). Re-ran failed jobs. When green: commit-snapshot-tree.sh ae3f252... msg 54 -> main, push main + dev, then Version preview.21, release, rig, b2-mcp-2 blind run.
 - Deleted /root/dla-real/b2-mcp (old run dir; keep copy stays). 2.4 GB free.
+- Re-run 1 of 46250957622: alloc_test passed, but dla-sample tests/os_fd.rs a_child_with_a_socket_a_pipe_and_dev_null failed (os.fds 6 vs 5, fd.pipe 3; crate untouched by AC). Task 110: second flake. Re-run 2 queued.
+- Flake fix workflow wf_fe9a3728-023 (task wi31lcxpo, brief u188/flake-brief.md: alloc_test os.rss_file + dla-sample os_fd sum race) running in the working tree; NOT part of the AC commit (AC goes to main from snapshot ae3f252's tree). Must finish before b2-mcp-2 starts (no builder beside a run).
+- CI re-run 2 waiter bytcibsgs.
