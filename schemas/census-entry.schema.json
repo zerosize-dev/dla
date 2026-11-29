@@ -4,6 +4,10 @@
   "description": "A process-lifetime holder: something that can keep objects, threads or handles\nalive for as long as the process runs.",
   "type": "object",
   "properties": {
+    "aliased": {
+      "description": "Something outside the writer sites holds the holder's value under another name: it is\nread as a bare right-hand side, passed as a call argument or returned. A whole-value\nreplacement can then still grow the object the other name points to.",
+      "type": "boolean"
+    },
     "bound": {
       "description": "How its size is limited.",
       "anyOf": [
@@ -52,6 +56,17 @@
     "literal": {
       "description": "The holder is a literal or immutable table that is only read.",
       "type": "boolean"
+    },
+    "other_os": {
+      "description": "The code runs only on another operating system than the one the census ran on.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OtherOs"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "owner": {
       "description": "Qualified name of the owning field or container.",
@@ -105,6 +120,20 @@
       "description": "Heuristic `file:line` sites that remove from it.",
       "type": "array",
       "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "replacing_sites": {
+      "description": "The writer sites (`file:line`, a subset of `writers`) that replace the whole value of\nthe holder without reading the old one: a fresh empty value, or a value built apart\nfrom the holder and bound to it once, in a function that names the holder nowhere else.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scoped_sites": {
+      "description": "The writer sites (`file:line`, a subset of `writers`) that set a scoped value (a context\nvariable set with a token that a `finally` resets, a thread-local set that a `finally`\nremoves), so that the value is gone when the scope ends.",
+      "type": "array",
       "items": {
         "type": "string"
       }
@@ -258,6 +287,32 @@
           "type": "string",
           "const": "unit"
         }
+      ]
+    },
+    "OtherOs": {
+      "description": "Code that runs only on another operating system than the census ran on.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "The system the census ran on: the mark is read against it.",
+          "type": "string"
+        },
+        "only_on": {
+          "description": "The systems the code can run on (`windows`, `linux`, `macos`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "signal": {
+          "description": "The line that shows it, for example `imports msvcrt at its top level in src/pkg/con.py`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "only_on",
+        "host",
+        "signal"
       ]
     },
     "OwnerCreation": {

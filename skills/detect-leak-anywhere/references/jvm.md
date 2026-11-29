@@ -69,7 +69,9 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   is not running, also in `@BeforeAll`) show as `aborted=n`, `@Disabled` or conditionally disabled
   ones as `skipped=n`, and a class that fails before its tests (`@BeforeAll` throwing
   `ConnectException`, Testcontainers without Docker) is named by the cause line and `first_failure=`.
-  Record `env_unavailable` for the service cases: the code under test never ran. A Kotlin
+  Record `env_unavailable` for the service cases after the run of the harness failed with the connection or
+  startup error (the ledger accepts it on a finding only after a failed run of a harness that declared it): the
+  code under test never ran. A Kotlin
   backtick test is selected with its spaces: `--tests 'pkg.GetTest#publishes to the broker'`.
   The run measures `java` from `PATH`, not the Gradle `test` task's JVM: `jvmArgs`, `systemProperty`
   and `environment` of the task are not applied (set the profile or property the test needs before

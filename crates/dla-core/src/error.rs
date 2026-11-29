@@ -161,6 +161,9 @@ pub mod codes {
     /// A candidate ranked for measurement was closed as not exercised while its runtime's
     /// queue is open.
     pub const TARGET_PENDING: &str = "target-pending";
+    /// A ranked candidate was closed with `env_unavailable` although no run of a harness that
+    /// declared it failed.
+    pub const ENV_NOT_SHOWN: &str = "env-not-shown";
     /// A harness was asked to declare more targets than the limit.
     pub const TOO_MANY_TARGETS: &str = "too-many-targets";
     /// A leak-side finding was confirmed although the only growth measured comes from a unit that

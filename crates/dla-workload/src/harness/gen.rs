@@ -2064,7 +2064,7 @@ fn resolve_targets(ctx: &ToolCtx, opts: &GenOptions) -> Result<DeclaredTargets, 
                 )
             } else {
                 format!(
-                    "focus batch: the best-ranked pending candidate {first} was declared in an earlier harness and its code did not run there, so this harness holds it and at most {} more candidates that a harness missed, alone (no siblings, no fresh candidates).{cap}",
+                    "focus batch: the best-ranked pending candidate {first} was declared in an earlier harness and its code did not run there, so this harness holds it and at most {} more missed ones of its owner, file or directory, alone (no siblings, no fresh ones).{cap}",
                     dla_core::queue::FOCUS_MAX - 1
                 )
             });

@@ -167,6 +167,14 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   figures). Run the `dla summarize` commands the harness prints. A run with `alloc` or `heap` is for
   attribution, not for the trend: tracemalloc with several frames, memray and the chain search slow the
   points that take them.
+- A capture run of a test loop runs the warm-up untraced, then traces three rounds of a smaller set of files (one
+  per directory first, then the cheapest). The summary says `ran M of K test files`; when M is less than K, growth in the files it left out is
+  not seen, and files dropped before tracing are counted separately. The first traced round is the base, so a cache that fills in it is not growth. The alloc files and
+  `py.traced` count blocks made after tracing started. With fewer than three traced rounds the loop says so and
+  no verdict is drawn.
+- An unclosed object in the detector pass is sited at the line that made it: a warning before exit means the
+  collector freed it (a missing close, not retained memory); a warning marked alive at exit means something held
+  it until shutdown. A warning with no project frame has no site and leads nowhere.
 
 A holder kept per thread (a `threading.local`, or a container filled in the `__init__` of a `threading.local` subclass) shows its growth only with units from several threads: the driver block says so for such a target, and the units must run on a `ThreadPoolExecutor` and on a new thread per unit that ends, not only on the caller's thread (a first pass on one thread leaves such a target pending for its second look).
 
@@ -213,6 +221,12 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   gets a probe of its own, `py-instance`: the agent finds the live instances of the class (and its subclasses)
   at each checkpoint itself. The driver tracks nothing and holds nothing: the object may be made by project
   code inside the entry path, and the probe still reads it. It works in the pytest loop and in command mode.
+- A class-body name that the class does not hold as a value (a field its base class or a decorator moved to the
+  instances, or an annotation with a default factory) is read from the live instances: a dotted `py-attr` probe
+  whose class holds no value under the name takes the same read, with the same columns. A text or bytes field is
+  read by its length. Fields that are a number, a flag or an enum are not listed: they hold one value. If the
+  class later gets the name as a value (or loses it), the series changes its source and the sum reads
+  `partial read` from then on.
 - The column `probe:<module>.<Class>.<attr>` is the exact sum of the sizes over the live instances that hold
   the attribute. Its siblings are `.instances` (how many), `.max` (the largest one), `.reachable` and `.bytes`.
   Read the growth through them: a sum that grows while `.instances` is flat is one field that grew; a sum that
@@ -220,18 +234,69 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   instances, not at the field.
 - A point with no sum has no value, never 0. No live instance at any checkpoint is `not_wired` (not measured; the code
   may have run): keep one instance of the class alive until the last checkpoint, built in setup or kept in the
-  state the units share, then run the harness again. A flat sum over a changing set of instances says so in the
+  state the units share, then run the harness again; when the instance is one end of a connection, see
+  "Connected pairs" below. A flat sum over a changing set of instances says so in the
   verdict; read the range of `.instances`.
-- Limits: an object frozen with `gc.freeze` is not scanned, so an instance among them is missing: the sum is
-  written with the line `partial read`, its growth counts, a flat sum is `not_wired` (not measured), and once
-  objects are frozen after instances were first read no sum is written; objects frozen with no instance
-  found say `partial read` too (do not call `gc.freeze` before the instances exist); when some instances hold a value with
+- Limits: an object frozen with `gc.freeze` is not scanned, so an instance among them is missing. Objects frozen
+  before any instance of the class existed hide nothing; a freeze while an instance was alive (or while another
+  thread of the program was running) makes the read partial: when the freeze came before the first read, the sum is
+  written with the line `partial read`, its growth counts, a flat sum is `not_wired` (not measured); when objects
+  were frozen after instances were first read, no sum is written (a partial sum would hide growth); objects frozen with no instance found say
+  `partial read` too (do not call `gc.freeze` after the driver builds instances); when some instances hold a value with
   no readable length, the sum of the others is written with `partial read` (growth counts, a flat sum is not
   measured), and when all of them do, no sum is written and the read is "could not read the field"; a class made inside a function has no module-level name and is not found; an
   attribute with the same name as a class attribute is read as the class attribute; an instance of a class
   whose objects the collector does not track (a `__slots__` class with only plain values) is not in the list;
   a property or other descriptor is not read, because a probe never runs project code; a read that takes more
   than `DLA_INSTANCE_SECS` (default 10) writes no sum.
+
+## Connected pairs (holders on a session or connection object)
+A holder on a session, connection or transport object (a dict of pending responses, a table of stream writers, a
+manager of server instances, a per-request context variable) is reached only while two ends are connected. A
+driver that calls registration methods directly never makes the object, so the target reads `not executed`.
+1. Find how the project's own tests connect both ends: search `tests/` and `conftest.py` for a fixture or helper
+   that makes a client and a server over in-memory streams. Read it and use it; do not write a transport.
+2. In `setup`, build the pair once, do its start-up handshake, keep it in `_state` and keep it open to the last
+   checkpoint (an instance probe needs the live object). Do not call `gc.freeze` after the pair is built: the
+   thread that runs the pair is alive at that call, so the read turns partial (a freeze after instances were first read writes no sum).
+3. In `unit(i, key)`, send one request through the pair; derive the id, name or payload from `key`.
+4. Vary the connection with `dla_choice`: the long-lived pair, a short pair that is closed, a short pair that is
+   dropped without a close. A holder that is added at connect and removed at close shows a miss only in the second
+   and the third.
+5. Async code: start ONE thread in `setup` with `daemon=True` that owns an event loop (`loop.run_forever`). Make one
+   coroutine that enters the helper's `async with`, sets a ready event, then waits on a stop event (enter and exit
+   stay in one task, which task groups and cancel scopes need). Each unit calls
+   `asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)` and catches `concurrent.futures.TimeoutError` (the builtin `TimeoutError` only from Python 3.11) (a request the server
+   never answers is the point: it leaves its entry). A thread that is not a daemon keeps the process alive after
+   the run, and the run is killed. Do not use `asyncio.run` per unit: the pair dies in every unit and the holder
+   shows no growth.
+6. A sync client or helper needs none of this.
+7. A context variable is reached by a request that runs through the handler on the pair, not by calling the
+   function that sets it.
+
+```python
+def setup():
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()   # one daemon thread owns the loop
+    ready = threading.Event()
+
+    async def hold():
+        async with pkg.connected() as session:          # enter and exit in one task
+            _state["session"] = session
+            _state["stop"] = asyncio.Event()
+            ready.set()
+            await _state["stop"].wait()                 # open to the last checkpoint
+
+    _state["loop"] = loop
+    _state["holder"] = asyncio.run_coroutine_threadsafe(hold(), loop)
+    ready.wait(10)
+
+def unit(i, key):
+    try:
+        asyncio.run_coroutine_threadsafe(_state["session"].request(key), _state["loop"]).result(0.01)
+    except concurrent.futures.TimeoutError:
+        pass                                             # the server never replies: the entry stays
+```
 
 ## A capture run that ends its series early
 - A capture run is given a time before it is killed, and the Python agent measures what its checkpoints cost.

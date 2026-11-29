@@ -665,7 +665,74 @@ fn new_fn() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"^(?:New|new|Default|default|Must)[A-Z_]?\w*$").expect("static"))
 }
 
+/// True when `line` uses the holder `name` as a value: read as a bare right-hand side,
+/// passed as a call argument other than to `len`, `isinstance`, `str`, `bool` or `id`,
+/// returned, or stored as a dict value, a list item, a spread or an operand of `or`, `and`
+/// or a conditional expression. Member access, an index, a call on it and a plain assignment to it are not.
+fn uses_as_value(line: &str, name: &str) -> bool {
+    let b = line.as_bytes();
+    line.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        if (at > 0 && is_word_byte(b[at - 1]) && b[at - 1] != b'.')
+            || (end < b.len() && is_word_byte(b[end]))
+        {
+            return false;
+        }
+        // The receiver chain in front of the name (`self.`, `pkg.Class.`).
+        let mut s = at;
+        while s > 0 && (is_word_byte(b[s - 1]) || b[s - 1] == b'.') {
+            s -= 1;
+        }
+        let before = line[..s].trim_end();
+        let after = line[end..].trim_start();
+        if after.starts_with(['.', '[', '(', ':'])
+            || (after.starts_with('=') && !after.starts_with("=="))
+            || (after.len() > 1
+                && after.as_bytes()[1] == b'='
+                && matches!(after.as_bytes()[0], b'+' | b'-' | b'*' | b'|' | b'&'))
+        {
+            return false;
+        }
+        if let Some(pre) = before.strip_suffix('=') {
+            return !pre.ends_with(['=', '!', '<', '>']);
+        }
+        // A list or dict item, a dict value, a lambda body, a spread (`*x`, `**x`).
+        if before.ends_with(['[', '{', ',', ':', '*']) {
+            return true;
+        }
+        if let Some(open) = before.strip_suffix('(') {
+            let callee: String = open
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return !matches!(
+                callee.as_str(),
+                "len" | "isinstance" | "str" | "bool" | "id"
+            );
+        }
+        before
+            .rsplit(|c: char| !is_word_byte(c as u8) || !c.is_ascii())
+            .next()
+            .is_some_and(|w| matches!(w, "return" | "yield" | "await" | "or" | "and" | "else"))
+    })
+}
+
 impl<'a> Project<'a> {
+    /// True when some non-test file of the family uses the holder `name` as a value (see
+    /// [`uses_as_value`]): its object may then be reached, and grown, under another name.
+    /// The text rule errs toward true.
+    fn aliased(&self, fam: Fam, name: &str) -> bool {
+        self.files.iter().filter(|f| f.fam == fam).any(|f| {
+            f.code
+                .iter()
+                .any(|l| l.contains(name) && uses_as_value(l, name))
+        })
+    }
+
     fn build(sources: &'a [SourceFile]) -> Self {
         let mut files = Vec::new();
         let mut by_rel = HashMap::new();
@@ -1470,6 +1537,10 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
     }
     let mut writers: Vec<SiteFact> = Vec::new();
     let mut removers: Vec<SiteFact> = Vec::new();
+    let mut replacing: Vec<String> = Vec::new();
+    let mut scoped: Vec<String> = Vec::new();
+    // A census site the credibility rule drops: it may still write or read the holder.
+    let mut dropped = false;
     for site in census_sites {
         let Some((rel, line)) = site_parts(site) else {
             continue;
@@ -1478,6 +1549,7 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         let stmt = sfc.statement(line);
         let chain = sfc.chain(line);
         if !credible(&chain, &stmt, sfc) {
+            dropped = true;
             continue;
         }
         let evs = events(&stmt, &name);
@@ -1533,11 +1605,30 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         let reass = evs.iter().any(|e| e.kind == Ev::Reassign);
         if let Some(g) = grow.iter().min_by_key(|e| e.depth) {
             writers.push(mk(SiteKind::Insert, g.depth, Some(g)));
+            if g.depth == 0
+                && g.verb == "set"
+                && in_writers
+                && is_scoped(sfc, &chain, line, &stmt, &name)
+            {
+                scoped.push(site.clone());
+            }
         } else if reass && wraps_itself_through_a_local(sfc, &chain, line, &evs, &name) {
             // `context = new Context(.., head); head = context;`: the head holds the old head.
             writers.push(mk(SiteKind::Insert, 0, None));
         } else if reass || (rst && in_writers) {
             writers.push(mk(SiteKind::Reassign, 0, None));
+            let owner_name = owner_ty.as_deref().unwrap_or("");
+            if evs
+                .iter()
+                .filter(|e| matches!(e.kind, Ev::Reset | Ev::Reassign))
+                .all(|e| {
+                    e.kind == Ev::Reset
+                        || (!e.compound
+                            && replaces_whole(sfc, &chain, &stmt, &name, owner_name, &e.rhs))
+                })
+            {
+                replacing.push(site.clone());
+            }
         }
         // An empty value assigned where the owner is built is its initial value.
         let rst = rst && (!rem.is_empty() || !init);
@@ -1625,6 +1716,20 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         facts.owner_creation = owner_creation(proj, fc, ty);
     }
     let removers_out: Vec<String> = removers.iter().map(|r| r.site.clone()).collect();
+    // Whole-value replacement counts only when nothing else holds the old value under
+    // another name; the project is read for that only when every writer replaces.
+    if !replacing.is_empty() && writers.iter().all(|w| replacing.contains(&w.site)) {
+        facts.aliased = proj.aliased(fam, &name);
+    }
+    // A dropped site may grow the old value: whole-value replacement is then not certain.
+    facts.aliased |= dropped && !replacing.is_empty();
+    let listed = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .filter(|s| writers.iter().any(|w| &w.site == s))
+            .collect()
+    };
+    facts.replacing_sites = listed(replacing);
+    facts.scoped_sites = listed(scoped);
     facts.writer_sites = writers;
     facts.remover_sites = removers;
     Some(Analysis {
@@ -1632,6 +1737,179 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         removers: removers_out,
         facts,
     })
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// How many times `name` stands as a whole word in `text`.
+fn word_count(text: &str, name: &str) -> usize {
+    let b = text.as_bytes();
+    text.match_indices(name)
+        .filter(|(at, _)| {
+            let end = at + name.len();
+            !(*at > 0 && is_word_byte(b[at - 1])) && !(end < b.len() && is_word_byte(b[end]))
+        })
+        .count()
+}
+
+/// True when the assignment of `rhs` to the holder replaces its whole value with something
+/// built apart from it: the right-hand side names neither the holder, nor the object that
+/// owns it (`self`, `cls`, `this`, a receiver, the owner type), nor a parameter of the
+/// function (the caller keeps the object it passed), and the enclosing function names the
+/// holder nowhere else, so nothing in it reads the old value or fills the new one. Module
+/// level is never a replacement of this kind.
+fn replaces_whole(
+    fc: &FileCtx,
+    chain: &[&Frame],
+    stmt: &str,
+    name: &str,
+    owner_type: &str,
+    rhs: &str,
+) -> bool {
+    let Some(f) = chain.iter().rev().find(|f| !f.lit) else {
+        return false;
+    };
+    let names = |w: &str| word_count(rhs, w) > 0;
+    let names_owner = ["self", "cls", "this", name].iter().any(|w| names(w))
+        || (!owner_type.is_empty() && names(owner_type))
+        || f.recv.as_deref().is_some_and(names)
+        || chain.iter().any(|c| c.params.iter().any(|p| names(p)));
+    if names_owner {
+        return false;
+    }
+    let body: usize = (f.start..=f.end)
+        .map(|l| word_count(fc.line(l), name))
+        .sum();
+    body == word_count(stmt, name)
+}
+
+fn indent_of(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+fn control_word(l: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"\b(?:return|raise|throw|break|continue)\b").expect("static"))
+        .is_match(l)
+}
+
+/// True when the statement at `line` sets a scoped value of the holder: Python
+/// `tok = var.set(..)` whose `var.reset(tok)` stands in the `finally` of a `try` that the
+/// set lies in or directly precedes (no `return`, `raise`, `break` or `continue` between
+/// them); Java `tl.set(..)` with `tl.remove()` in the `finally` of such a `try`.
+fn is_scoped(fc: &FileCtx, chain: &[&Frame], line: u32, stmt: &str, name: &str) -> bool {
+    let Some(f) = chain.iter().find(|f| !f.lit) else {
+        return false;
+    };
+    let n = regex::escape(name);
+    match fc.fam {
+        Fam::Python => {
+            static TOK: OnceLock<Regex> = OnceLock::new();
+            let tok = TOK.get_or_init(|| Regex::new(r"^\s*(\w+)\s*=[^=]").expect("static"));
+            let Some(m) = tok.captures(stmt) else {
+                return false;
+            };
+            let tok = regex::escape(&m[1]);
+            let binds = Regex::new(&format!(
+                r"^\s*{tok}\s*=\s*(?:[\w.]*\.)?{n}\s*\.\s*set\s*\("
+            ));
+            let reset = Regex::new(&format!(r"\b{n}\s*\.\s*reset\s*\(\s*{tok}\s*\)"));
+            let (Ok(binds), Ok(reset)) = (binds, reset) else {
+                return false;
+            };
+            if !binds.is_match(stmt) {
+                return false;
+            }
+            let at = indent_of(fc.line(line));
+            (line + 1..=f.end).any(|fin| {
+                let l = fc.line(fin);
+                if l.trim() != "finally:" {
+                    return false;
+                }
+                let fi = indent_of(l);
+                let mut resets = false;
+                for k in fin + 1..=f.end {
+                    let b = fc.line(k);
+                    if b.trim().is_empty() {
+                        continue;
+                    }
+                    if indent_of(b) <= fi {
+                        break;
+                    }
+                    resets |= reset.is_match(b);
+                }
+                if !resets {
+                    return false;
+                }
+                // The `try:` that this `finally` closes: the nearest one above at its indent.
+                let Some(t) = (f.start..fin).rev().find(|k| {
+                    let b = fc.line(*k);
+                    indent_of(b) == fi
+                        && b.trim_start().starts_with("try")
+                        && b.trim_end().ends_with(':')
+                }) else {
+                    return false;
+                };
+                if t < line {
+                    at > fi
+                } else {
+                    at == fi && !(line + 1..t).any(|k| control_word(fc.line(k)))
+                }
+            })
+        }
+        Fam::Java => {
+            let Ok(remove) = Regex::new(&format!(r"\b{n}\s*\.\s*remove\s*\(\s*\)")) else {
+                return false;
+            };
+            static FIN: OnceLock<Regex> = OnceLock::new();
+            let fin_re = FIN.get_or_init(|| Regex::new(r"\bfinally\s*\{").expect("static"));
+            let braces = |t: &str| -> i32 {
+                t.bytes()
+                    .map(|b| match b {
+                        b'{' => 1,
+                        b'}' => -1,
+                        _ => 0,
+                    })
+                    .sum()
+            };
+            (line + 1..=f.end).any(|fin| {
+                let l = fc.line(fin);
+                let Some(m) = fin_re.find(l) else {
+                    return false;
+                };
+                // The body of the finally block.
+                let mut depth = braces(&l[m.start()..]);
+                let mut resets = remove.is_match(&l[m.end()..]);
+                let mut k = fin;
+                while depth > 0 && k < f.end {
+                    k += 1;
+                    let b = fc.line(k);
+                    resets |= remove.is_match(b);
+                    depth += braces(b);
+                }
+                if !resets {
+                    return false;
+                }
+                // The line that opens the `try` block closed just before `finally`.
+                let mut open = -braces(&l[..m.start()]);
+                if open <= 0 {
+                    return false;
+                }
+                let mut t = fin;
+                while open > 0 && t > f.start {
+                    t -= 1;
+                    open += -braces(fc.line(t));
+                }
+                if open > 0 || !fc.line(t).contains("try") {
+                    return false;
+                }
+                t < line || !(line + 1..t).any(|k| control_word(fc.line(k)))
+            })
+        }
+        _ => false,
+    }
 }
 
 /// True when the holder is assigned a local variable that the function made hold the holder's

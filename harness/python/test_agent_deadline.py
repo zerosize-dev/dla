@@ -239,6 +239,98 @@ class ForcedFinal(unittest.TestCase):
         self.assertEqual(len(retention(files2)), 1)
 
 
+class ProbeStepNearTheKill(unittest.TestCase):
+    """The probe step of a checkpoint cannot take the row with it: the instance index (one C-level
+    pass that cannot be stopped) is skipped when no time is left, and an instance read stops before the
+    kill instead of running to its own deadline."""
+
+    TARGET = {"kind": "py-instance", "module": "synth_kill", "qualname": "Box", "attr": "items"}
+
+    def setUp(self):
+        self.agent = load_agent()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        path = os.path.join(self.tmp.name, "probes.json")
+        spec = {"id": "P1", "target": self.TARGET}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([spec], fh)
+        os.environ["DLA_HARNESS_PROBES"] = path
+        self.addCleanup(os.environ.pop, "DLA_HARNESS_PROBES", None)
+        import types
+
+        self.mod = types.ModuleType("synth_kill")
+        exec("class Box:\n    def __init__(self):\n        self.items = {}\n", self.mod.__dict__)
+        sys.modules["synth_kill"] = self.mod
+        self.addCleanup(sys.modules.pop, "synth_kill", None)
+        self.agent._deadline_on = lambda: True
+
+    def test_the_last_checkpoint_skips_the_index_when_no_time_is_left(self):
+        agent = self.agent
+        agent.kill_left = lambda: 3.0  # the instance step needs 25 s at least
+        agent._traced = lambda: None
+        built = []
+        real = agent._instance_index
+        agent._instance_index = lambda *a, **k: (built.append(1), real(*a, **k))[1]
+        box = self.mod.Box()
+        rec = agent._build("checkpoint", 1, True)
+        self.assertEqual(built, [], "the index was built with no time for it")
+        self.assertTrue(any(x.startswith("instance probes were not read at this checkpoint") for x in rec["limitations"]), rec["limitations"])
+        probe = rec["probes"][0]
+        self.assertTrue(probe["error"].startswith("instance index not built at this point"), probe)
+        self.assertIn("phase", rec, "the row is written")
+        del box
+
+    def test_the_index_is_built_when_the_time_left_holds_the_probe_step(self):
+        agent = self.agent
+        agent.kill_left = lambda: 3000.0
+        agent._traced = lambda: None
+        box = self.mod.Box()
+        box.items[1] = 1
+        rec = agent._build("checkpoint", 1, True)
+        self.assertEqual(rec["probes"][0]["size"], 1.0, rec["probes"])
+        self.assertFalse([x for x in rec["limitations"] if "were not read at this checkpoint" in x])
+        del box
+
+    def test_the_instance_read_stops_before_the_kill(self):
+        agent = self.agent
+        agent.kill_left = lambda: agent._DEADLINE_SLACK + 0.2  # 0.2 s before the stop point
+        agent._INSTANCE_CHUNK = 1
+        real = agent._read_instance_attr
+
+        def slow(obj, names):
+            time.sleep(0.02)
+            return real(obj, names)
+
+        agent._read_instance_attr = slow
+        boxes = [self.mod.Box() for _ in range(40)]  # 0.8 s to read them all
+        lims = []
+        index = agent._instance_index(__import__("gc").get_objects(), lims)
+        out = agent._probes(lims, index)
+        rec = out[0]
+        self.assertIsNone(rec["size"], "a partial sum is never written")
+        self.assertTrue(rec["partial"])
+        self.assertTrue(rec["error"].startswith("partial read: instance read stopped"), rec["error"])
+        self.assertLess(int(rec["error"].split(": ")[2].split(" of ")[0]), 40, rec["error"])
+        del boxes
+
+
+class FallbackProbeStepNearTheKill(ProbeStepNearTheKill):
+    """The same guards when the only instance probe is a dotted py-attr path (`Box.items`) that is read
+    from the live instances because the class holds no value for it: it needs the instance index too."""
+
+    TARGET = {"kind": "py-attr", "module": "synth_kill", "qualname": "Box.items"}
+
+    def test_the_spec_is_a_fallback_one(self):
+        self.assertEqual(self.agent._instance_specs(), [])
+        self.assertEqual(len(self.agent._probed_fallbacks()), 1)
+
+    def test_the_forecast_of_the_last_checkpoint_holds_the_instance_step(self):
+        agent = self.agent
+        os.environ["DLA_INSTANCE_SECS"] = "10"
+        self.addCleanup(os.environ.pop, "DLA_INSTANCE_SECS", None)
+        self.assertAlmostEqual(agent._probe_need(), 20.0 * agent._DEADLINE_MARGIN)
+
+
 class AtomicWrite(unittest.TestCase):
     def test_a_write_that_does_not_finish_leaves_no_file_with_the_name(self):
         agent = load_agent()

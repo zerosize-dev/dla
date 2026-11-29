@@ -501,14 +501,22 @@ fn probe_text(project: &Path, a: &Asked, probes: &[ProbeSpec]) -> Option<String>
             format!("size of {module}.{name} (cache_info().currsize or len)")
         }
         ProbeTarget::PyAttr { module, qualname } => {
-            format!("size of {module}.{qualname} (cache_info().currsize or len)")
+            let mut text = format!("size of {module}.{qualname} (cache_info().currsize or len)");
+            // A dotted name may be a field the class does not hold as a value: say what is read then.
+            if let Some((_, class, _)) = own.target.instance_shape() {
+                let short = class.rsplit('.').next().unwrap_or(class);
+                text.push_str(&format!(
+                    "; when the class does not hold that name as a value (a field its base class or decorator moved to the instances), the probe reads the field from the live instances of the class instead: keep one live instance of {short} until the last checkpoint"
+                ));
+            }
+            text
         }
         ProbeTarget::PyInstance {
             module,
             qualname,
             attr,
         } => format!(
-            "attribute {attr} of the live instances of {module}.{qualname}, summed over them at each checkpoint (the probe finds the instances itself and runs no project code): keep one live instance of {qualname} until the last checkpoint, built in setup or kept in the state the units share"
+            "attribute {attr} of the live instances of {module}.{qualname}, summed over them at each checkpoint (the probe finds the instances itself and runs no project code): keep one live instance of {qualname} until the last checkpoint, built in setup or kept in the state the units share; if the project's tests make this object by connecting two ends, build the pair the same way in setup and send requests through it (references/python.md, Connected pairs)"
         ),
         ProbeTarget::PyModule { module } => {
             format!("size and reachable memory of the containers in module {module}")
@@ -1130,12 +1138,12 @@ pub fn focus_notes(
         .any(|m| unwired(m) && cause_of(m) == dla_core::harness::WiringCause::Partial)
     {
         out.push(
-            "Not measured: the probe of some targets read only part of the holder in an earlier harness. If the time limit cut the read, make this driver cheaper (fewer or smaller units per round); if objects were frozen with gc.freeze, do not freeze before the instances exist. A part that still stays unread gives growth only, where a sum is written.".to_owned(),
+            "Not measured: the probe of some targets read only part of the holder in an earlier harness. If the time limit cut the read, make this driver cheaper (fewer or smaller units per round); if objects were frozen with gc.freeze while an instance of the class was alive, do not freeze after the driver builds instances (a freeze before any instance existed hides nothing). A part that still stays unread gives growth only, where a sum is written.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {
         out.push(
-        "Focus harness: these targets were declared in an earlier harness and their code did not run there. This harness exists for them alone. Call the writer function of each (named below) with a new key per unit. A target that no driver can reach here (it needs a container, a peer, another platform) is not left silently: after the run, dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\".".to_owned(),
+        "Focus harness: these targets were declared in an earlier harness and their code did not run there. This harness exists for them alone. Call the writer function of each (named below) with a new key per unit. Build both ends of a connection in the driver the way the project's own tests do. env_unavailable on a finding is accepted only after a run of a harness that declared it failed (dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\"); a target your unit ran and whose code did not run is settled as not reached after this harness.".to_owned(),
         );
     }
     for a in asked {
@@ -1329,6 +1337,127 @@ pub fn write_block_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_of(target: ProbeTarget) -> Vec<ProbeSpec> {
+        vec![ProbeSpec {
+            id: "P1".into(),
+            finding: Some("F1".parse().unwrap()),
+            target,
+            site: None,
+        }]
+    }
+
+    fn asked_f1() -> Asked {
+        Asked {
+            id: "F1".parse().unwrap(),
+            owner: "pkg.Model.rows".into(),
+            kind: "field".into(),
+            site: "pkg/m.py:3".into(),
+        }
+    }
+
+    // What the probe of a target says it reads: a dotted `py-attr` says that a field its class
+    // does not hold as a value is read from the live instances, and what that needs of the
+    // driver; a plain global says nothing of the kind; an instance probe names the connected pair.
+    #[test]
+    fn the_probe_line_of_a_dotted_attribute_says_it_may_read_the_live_instances() {
+        let dir = Path::new(".");
+        let attr = probe_of(ProbeTarget::PyAttr {
+            module: "pkg.m".into(),
+            qualname: "Model.rows".into(),
+        });
+        let t = probe_text(dir, &asked_f1(), &attr).unwrap();
+        assert!(
+            t.starts_with("size of pkg.m.Model.rows (cache_info().currsize or len)")
+                && t.contains("does not hold that name as a value")
+                && t.contains("reads the field from the live instances of the class")
+                && t.contains("keep one live instance of Model until the last checkpoint"),
+            "{t}"
+        );
+        // A class attribute needs no instance: the plain line stays plain.
+        let global = probe_of(ProbeTarget::PyGlobal {
+            module: "pkg.m".into(),
+            name: "CACHE".into(),
+        });
+        let t = probe_text(dir, &asked_f1(), &global).unwrap();
+        assert!(!t.contains("live instance"), "{t}");
+        let flat = probe_of(ProbeTarget::PyAttr {
+            module: "pkg.m".into(),
+            qualname: "CACHE".into(),
+        });
+        let t = probe_text(dir, &asked_f1(), &flat).unwrap();
+        assert!(!t.contains("live instance"), "{t}");
+        // The instance probe line teaches the connected pair, for Python only.
+        let inst = probe_of(ProbeTarget::PyInstance {
+            module: "pkg.m".into(),
+            qualname: "Session".into(),
+            attr: "pending".into(),
+        });
+        let t = probe_text(dir, &asked_f1(), &inst).unwrap();
+        assert!(
+            t.contains("connecting two ends")
+                && t.contains("build the pair the same way in setup")
+                && t.contains("Connected pairs"),
+            "{t}"
+        );
+        let jvm = probe_of(ProbeTarget::JvmInstance {
+            class: "org.acme.Session".into(),
+            field: "pending".into(),
+        });
+        let t = probe_text(dir, &asked_f1(), &jvm).unwrap();
+        assert!(
+            !t.contains("python.md") && !t.contains("Connected pairs"),
+            "{t}"
+        );
+    }
+
+    // The focus note is shared by every runtime. It no longer sends a target "that needs a peer"
+    // to `env_unavailable`: it says to build both ends, and that the reason on a finding is
+    // accepted only after a failed run. The partial-read note names the freeze rule exactly.
+    #[test]
+    fn the_focus_notes_do_not_offer_env_unavailable_for_a_peer_and_name_the_freeze_rule() {
+        let mut missed = std::collections::BTreeMap::new();
+        missed.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::Constant,
+                detail: "the unit never reached it".into(),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&missed, &[asked_f1()]);
+        let all = n.join("\n");
+        assert!(!all.contains("a peer"), "{all}");
+        assert!(
+            all.contains(
+                "env_unavailable on a finding is accepted only after a run of a harness that declared it failed"
+            ) && all.contains("Build both ends of a connection in the driver"),
+            "{all}"
+        );
+        assert!(!all.contains("python.md"), "{all}");
+        // The partial-read note: a freeze before any instance existed hides nothing.
+        let mut part = std::collections::BTreeMap::new();
+        part.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items {}: objects are frozen",
+                    dla_core::harness::WIRING_PARTIAL_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let all = focus_notes(&part, &[asked_f1()]).join("\n");
+        assert!(
+            all.contains("while an instance of the class was alive")
+                && all.contains("a freeze before any instance existed hides nothing")
+                && !all.contains("do not freeze before the instances exist"),
+            "{all}"
+        );
+    }
 
     #[test]
     fn a_target_whose_probe_was_never_wired_gets_the_wiring_note_not_the_focus_note() {

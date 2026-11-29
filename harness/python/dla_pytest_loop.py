@@ -14,6 +14,17 @@ when it would not fit, lowers the step, then cuts the number of rounds (only wit
 CAPTURE_MIN_ROUNDS: its allocation profiles), then drops the slowest test files (a limitation says which).
 The time of the checkpoints so far counts too: a checkpoint of a capture is not free.
 
+A run with a capture runs the warm-up untraced and does not change the file set after tracing starts.
+The agent starts tracemalloc and memray when the loop tells it (`dla.start_tracing()`, after the
+warm-up round's checkpoint; the runner sets DLA_TRACE_AFTER=1 for this), because a traced run is
+many times slower (DLA_TRACE_SLOWDOWN, default 10, is the guess the loop plans with). At that point
+the loop chooses the test files once: the cheapest file of each directory first, then the cheapest
+of the rest, as many as three traced rounds fit in the time left (at least one). The same files run
+at every later round, so the traced points compare the same work. A note and the capture's own note
+say how many files ran; growth in the files left out is not seen. If the first traced unit shows that
+fewer than three traced rounds fit, the rounds are cut (down to two) and a note says so; files are
+never dropped after tracing starts.
+
 A run that pytest ends early is not a unit. From the second run on, when the exit code of
 `pytest.main` is neither 0 (all passed) nor 1 (some tests failed), or the run executed no test (an
 error while collecting, an error in a plugin or a conftest.py), the run is not counted: a note says
@@ -57,6 +68,19 @@ _T0 = time.monotonic()
 # capture never cuts its rounds: it drops test files, or stops when one file alone does not fit.
 CAPTURING = bool((os.environ.get("DLA_CAPTURE") or "").strip())
 CAPTURE_MIN_ROUNDS = 3
+
+# A capture run of a slow test loop starts tracing after its warm-up (the runner sets DLA_TRACE_AFTER=1:
+# see the module text). The warm-up is `max(WARMUP, 1)` rounds and runs untraced; the traced rounds
+# follow. `TRACE_SLOWDOWN` is how many times slower a traced run is assumed to be, until one is measured.
+_KINDS = {k.strip().lower() for k in (os.environ.get("DLA_CAPTURE") or "").split(",") if k.strip()}
+# The agent starts late only for a capture of allocations without the non-heap capture, and so does the loop.
+TRACE_AFTER = (os.environ.get("DLA_TRACE_AFTER") or "") == "1" and "alloc" in _KINDS and "nonheap" not in _KINDS
+PRE_ROUNDS = max(WARMUP, 1) if TRACE_AFTER else WARMUP
+TRACE_MARGIN = 1.3  # the planned time of traced runs is this much above the plain time times the slowdown
+try:
+    TRACE_SLOWDOWN = max(1.0, float(os.environ.get("DLA_TRACE_SLOWDOWN") or "10"))
+except ValueError:
+    TRACE_SLOWDOWN = 10.0
 
 # Bounds of what a unit may write to the harness log: the first unit, and the first later unit that
 # has a failure.
@@ -306,6 +330,39 @@ def _run_pytest(files, tally):
     return code, took, head, size
 
 
+def _pick_files(file_secs, budget, slow, traced_rounds, ckpt, step=1):
+    """The test files a capture run traces, chosen once: the cheapest file of each directory first
+    (so every area of the project is in), then the cheapest of the rest, while `step` runs of the
+    chosen files in each of `traced_rounds` rounds, `slow` times slower when traced and with a 30
+    percent margin, plus `ckpt` seconds per round, fit `budget` seconds. A file that does not fit is
+    skipped (a cheaper one may). At least one file is always kept: the cheapest. `file_secs` maps a
+    file to the seconds one plain run of it took. Pure: the files are returned in name order."""
+    if not file_secs:
+        return []
+    order = sorted(file_secs, key=lambda f: (file_secs[f], f))
+    firsts = []
+    seen = set()
+    for f in order:
+        folder = os.path.dirname(f.replace("\\", "/"))
+        if folder not in seen:
+            seen.add(folder)
+            firsts.append(f)
+    first_set = set(firsts)
+    rest = [f for f in order if f not in first_set]
+    per_file = slow * TRACE_MARGIN * max(1, step) * max(1, traced_rounds)
+    room = budget - ckpt * max(1, traced_rounds)
+    kept = []
+    used = 0.0
+    for f in firsts + rest:
+        cost = file_secs[f] * per_file
+        if used + cost <= room:
+            kept.append(f)
+            used += cost
+    if not kept:
+        kept = [order[0]]
+    return sorted(kept)
+
+
 def _record_files(active, dropped):
     """Writes the test files the loop runs (and those it dropped) next to the dump, so the bundle
     of a finding can list them. Never raises."""
@@ -336,9 +393,14 @@ def main(counts):
         raise _Stop(3, f"pytest does not import in {sys.executable}: {exc!r}")
     roots = _set_up_paths()
     total = WARMUP + ROUNDS
+    if TRACE_AFTER:
+        # The agent numbers its dump points over the traced rounds only: tell it how many there are.
+        os.environ["DLA_ROUNDS"] = str(max(0, total - PRE_ROUNDS))
     active = list(TESTS)  # after the first unit: the test files that had results
     step = STEP
     done = 0
+    frozen = False  # tracing has started: the file set never changes again
+    traced_from = None  # the number of runs done when tracing started
     dropped = []
     first_failure_noted = False
     shown_later = False
@@ -375,12 +437,17 @@ def main(counts):
             return False
         was = total
         total = fits
-        os.environ["DLA_ROUNDS"] = str(max(0, total - WARMUP))
+        os.environ["DLA_ROUNDS"] = str(max(0, total - (PRE_ROUNDS if TRACE_AFTER else WARMUP)))
         why = (
             f"the test loop cut its rounds from {was} to {total}: one run takes {per:.1f} s and the "
             f"{LIMIT_SECS:g} s time limit would cut the process"
             + (" (the run is for the capture: its profiles and the retention record need 3 rounds)" if CAPTURING else "")
         )
+        if TRACE_AFTER and total - PRE_ROUNDS < CAPTURE_MIN_ROUNDS:
+            why += (
+                f"; only {total - PRE_ROUNDS} traced rounds fit: the capture rule needs {CAPTURE_MIN_ROUNDS}, "
+                "so the allocation profiles give no growth verdict"
+            )
         dla.note(why)
         _say(why)
         return True
@@ -417,12 +484,22 @@ def main(counts):
             step = lowered
         runs = per * (step - in_round + step * left)
         changed = False
-        if CAPTURING and runs + ckpt * left > budget and total > max(round_no, CAPTURE_MIN_ROUNDS):
+        # The fewest rounds a capture run is cut to. With a late start the warm-up rounds come first,
+        # then three traced rounds; once tracing runs, two are accepted (and said) rather than a file
+        # dropped: the file set never changes after tracing starts. Two only once the first traced
+        # round's checkpoint was timed (a fit for round PRE_ROUNDS + 2 or later): before it, the
+        # forecast of a traced checkpoint is the agent's first guess, far above a small project's.
+        if TRACE_AFTER:
+            timed = frozen and round_no >= PRE_ROUNDS + 2
+            floor = PRE_ROUNDS + (2 if timed else CAPTURE_MIN_ROUNDS)
+        else:
+            floor = CAPTURE_MIN_ROUNDS
+        if CAPTURING and runs + ckpt * left > budget and total > max(round_no, floor):
             # A run for the capture needs its profiles, not a long series: the rounds go first.
-            if cut_rounds(round_no, in_round, per, ckpt, budget, max(round_no, CAPTURE_MIN_ROUNDS)):
+            if cut_rounds(round_no, in_round, per, ckpt, budget, max(round_no, floor)):
                 left = total - round_no
                 runs = per * (step - in_round + step * left)
-        if runs + ckpt * left > budget and len(active) > 1:
+        if runs + ckpt * left > budget and len(active) > 1 and not frozen:
             every = sum(file_secs.get(f, 0.0) for f in active)
             share = 1.0
             while runs + ckpt * left > budget and len(active) > 1 and every > 0:
@@ -465,6 +542,51 @@ def main(counts):
                 "taken with the rounds that are left (the process limit has the margin)"
             )
         return changed
+
+    def start_traced(round_no):
+        """The warm-up is over: choose the test files for the traced rounds, once, and tell the agent
+        to start tracing. The files are never changed again (`frozen`)."""
+        nonlocal frozen, traced_from
+        traced_rounds = total - round_no
+        kill = _kill_left()
+        if kill is not None:
+            # The agent's forecast of a checkpoint and of the last one (its readings from the untraced
+            # warm-up are not kept: these are its first guesses, for traced work).
+            ckpt = dla.ckpt_secs()
+            budget = kill - dla.reserve_secs(1)
+        elif LIMIT_SECS > 0:
+            ckpt = checkpoint_secs()
+            budget = LIMIT_SECS * 0.85 - 5 - (time.monotonic() - _T0)
+        else:
+            ckpt = 0.0
+            budget = float("inf")
+        every = list(active)
+        earlier = len(dropped)  # files dropped before tracing: each has its own note
+        kept = _pick_files({f: file_secs.get(f, 0.0) for f in every}, budget, TRACE_SLOWDOWN, min(traced_rounds, CAPTURE_MIN_ROUNDS), ckpt, step)
+        left_out = [f for f in every if f not in kept]
+        active[:] = kept
+        dropped.extend(left_out)
+        _record_files(active, dropped)
+        plain = sum(file_secs.get(f, 0.0) for f in kept)
+        state["estimate"] = max(1e-6, plain * TRACE_SLOWDOWN)
+        state["since_secs"] = 0.0
+        state["since_units"] = 0
+        state["ckpt_secs"] = 0.0
+        state["ckpts"] = 0
+        how = "one per directory first, then the cheapest" if len(kept) < len(every) else "all of them"
+        tail = "; growth in the files it left out is not seen" if len(kept) < len(every) else ""
+        if earlier:
+            tail += f"; {earlier} more test file(s) were dropped before tracing (see the dropped notes)"
+        dla.scope(f"the capture ran {len(kept)} of {len(every)} test files ({how}){tail}")
+        text = (
+            f"the capture run ran the warm-up untraced, then traced {len(kept)} of {len(every)} test files for "
+            f"up to {traced_rounds} round(s): {how}; {TRACE_SLOWDOWN:g} times slower when traced (assumed)"
+        )
+        dla.note(text)
+        _say(text)
+        dla.start_tracing()
+        frozen = True
+        traced_from = done
 
     round_no = 0
     while round_no < total:
@@ -579,7 +701,17 @@ def main(counts):
             cut_now = bool(cut_runs) and cut_runs[-1] == done
             if passed == 0 or cut_now:
                 counts["dead_units"] += 1
-            if done <= 2:
+            if traced_from is not None and done == traced_from + 1:
+                # The first traced unit: how much slower it was than the plain runs of the same files.
+                plain = sum(file_secs.get(f, 0.0) for f in active)
+                if plain >= 1.0:  # a shorter plain time is mostly pytest's own start-up: no ratio is told
+                    text = (
+                        f"the first traced run took {took:.1f} s, {took / plain:.1f} times the plain time of the same "
+                        f"files ({TRACE_SLOWDOWN:g} was assumed)"
+                    )
+                    dla.note(text)
+                    _say(text)
+            if done <= 2 or (traced_from is not None and done == traced_from + 1):
                 fit(round_no, n)
         if round_no == total and cut_runs:
             dla.note(
@@ -595,6 +727,8 @@ def main(counts):
             # not hold another round and them.
             _say(f"the series stopped at round {round_no} of {total}: the time limit left no room for another round and the retention record")
             break
+        if TRACE_AFTER and not frozen and round_no == PRE_ROUNDS and round_no < total:
+            start_traced(round_no)
         if round_no < total:
             fit(round_no + 1, 0)
     counts["files"] = len(active)

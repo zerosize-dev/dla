@@ -138,7 +138,7 @@ other workers do not count as a change).
   or open items still undispositioned, it opens the item "worker <w> stalled: ..." instead. The worker's
   open findings block the report either way. Resolve the worker's open findings yourself: `dla ledger close-rest` for the candidates its queue has finished with (a pending one in an open queue is measured first, as for the core's own), else with reasons and remedies
   (`--as unresolved --reason not_exercised` when nothing measured it, the reason `dla run status` prints; `inconclusive` when
-  the worker measured it; `env_unavailable` only when an environment failure stopped it), and tell the user a new run scoped to that
+  the worker measured it; `env_unavailable` only when an environment failure stopped it, and on a finding in an open queue only after a failed run of a harness that declared it), and tell the user a new run scoped to that
   runtime would cover it. A stalled worker is not restarted in the same run.
 - Record: `dla ledger resolve <O> --as unresolved --reason ... --remedy "start a new run for the <runtime> runtime"`.
 
@@ -183,10 +183,12 @@ rank, the minutes left and the fix.
   the first pass is over: run the batch command, write a different unit (see the block), a `VARIES.txt` line per
   target, run, trend. The unit hook is a skeleton of five slot variables (six for a holder kept per thread: the sixth, `threads`, cannot be given up) taken from the key with the driver's helper: use each (or give one up in the form `slot <name>: not applicable: <reason>`, two at most); the run refuses an unused slot, naming it and what it means. Closing it is refused the same way until a different driver has looked.
 - A target a harness missed (`constant`, `not_loaded`, `not_executed`, `unknown`) is refused too, until a
-  focus harness (at most 3 targets) missed it as well with a different driver: the fix names the focus
-  batch (`--next` when it is the best-ranked pending candidate). Call the writer function the block names
-  with a new key; a target no driver can reach is given up with `--as unresolved --reason env_unavailable
-  --remedy "<what it needs>"` (a reason that says what blocks it is accepted as before).
+  focus harness (up to 3 targets of one owner, file or directory) missed it as well with a different driver: the
+  fix names the focus batch (`--next` when it is the best-ranked pending candidate). Call the writer function the
+  block names with a new key. `--as unresolved --reason env_unavailable --remedy "<what it needs>"` on a finding is
+  accepted after a run of a harness that declared it failed (setup, or every unit, raised); with no such run it is
+  refused with `env-not-shown`, and the fix names the harness to run (`tool_missing`, `build_fails` and
+  `privilege_declined` are accepted as before).
 - When the queue is empty or closed, `dla ledger close-rest` closes the rest (`inconclusive` for a candidate a declared harness measured with verdict `constant`, `changed` or `executed`, else `not_exercised`, or `time_budget` at the floor). `dla ledger list` shows each
   candidate's queue status (`pending`, `settled`, `not-eligible`); never read `ledger.jsonl` by hand.
 - When no driver can be built or run for the runtime (no toolchain, the build fails, a privilege was
@@ -273,7 +275,7 @@ driver's: the agent says in the limitations why (`probe <path>: ...`).
   with no length, or an instance or module walk the deadline cut). Growth of the part counts as growth; a
   flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more when the time
   limit cut the read; a walk the object cap cut (Python and Node) means the holder is larger than the cap, and
-  no driver reads it all; for frozen Python objects (also with no instance found) do not call `gc.freeze` before the instances exist.
+  no driver reads it all; for Python objects frozen while an instance of the class was alive (also with no instance found) do not call `gc.freeze` after the driver builds instances (a freeze before any instance existed hides nothing).
 
 Only "module not loaded" is `not_loaded`: the workload did not import that module.
 

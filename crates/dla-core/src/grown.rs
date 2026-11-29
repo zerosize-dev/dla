@@ -1949,6 +1949,22 @@ pub struct Lead {
     pub series: String,
 }
 
+/// The sites of the detector hits that can be a lead. A Python `ResourceWarning` of an object
+/// the collector freed (kind `resource-warning`) names a missing close, not a holder anyone
+/// could measure: no lead. One alive at exit (kind `resource-warning-exit`), a hit of another
+/// library and a hit with no kind (an old record) stay leads.
+fn lead_sites(detectors: &[serde_json::Value]) -> impl Iterator<Item = String> + '_ {
+    detectors.iter().filter_map(|d| {
+        if d["lib"] == "python" && d["kind"] == "resource-warning" {
+            return None;
+        }
+        d["site"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 /// The detector hits with a site of the run's harness series that nothing decided: the finding
 /// at the site (or, with none, the hit itself) has no measurement verdict (`grew`, `changed`,
 /// `constant` or `executed` in a trend) and no alloc-test evidence. A finding that a passed
@@ -1962,12 +1978,7 @@ pub fn detector_leads(view: &RunView, grown: &[Grown]) -> Vec<Lead> {
         let Some(rec) = crate::harness::run_record_of(run_dir, harness, series) else {
             continue;
         };
-        for site in rec.detectors.iter().filter_map(|d| {
-            d["site"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        }) {
+        for site in lead_sites(&rec.detectors) {
             if out.iter().any(|l| l.site == site) {
                 continue;
             }
@@ -2127,6 +2138,23 @@ mod tests {
         census::{HolderFacts, SiteFact, SiteKind},
         evidence::{Authority, EvidenceCoverage, Source, Tool},
     };
+
+    #[test]
+    fn only_a_collected_python_resource_warning_is_no_lead() {
+        let hits = vec![
+            serde_json::json!({"lib": "python", "kind": "resource-warning", "site": "app/io.py:1"}),
+            serde_json::json!({"lib": "python", "kind": "resource-warning-exit", "site": "app/io.py:2"}),
+            serde_json::json!({"lib": "node", "site": "src/a.js:3"}),
+            serde_json::json!({"lib": "asyncio", "site": "src/b.py:4"}),
+            serde_json::json!({"lib": "python", "site": "src/c.py:5"}),
+            serde_json::json!({"lib": "python", "kind": "resource-warning", "site": null}),
+        ];
+        let sites: Vec<String> = lead_sites(&hits).collect();
+        assert_eq!(
+            sites,
+            ["app/io.py:2", "src/a.js:3", "src/b.py:4", "src/c.py:5"]
+        );
+    }
 
     /// A ledger with F1 at `a.py:1` whose plain writer list has `a.py:6`, F2 at `a.py:10`
     /// whose census facts have the writer site `a.py:12`, F3 at `a.py:20` with no annotation,

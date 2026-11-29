@@ -41,6 +41,7 @@ pub mod jvm_class;
 pub mod lang;
 pub mod model;
 pub mod parse;
+pub mod platform;
 mod pyimports;
 pub mod sites;
 pub mod statement;
@@ -114,6 +115,7 @@ pub fn census(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
         })
         .collect();
     threads::mark(&mut entries, &files);
+    platform::mark(&mut entries, &files);
 
     let stage = ctx.stage_dir("census")?;
     let raw_name = format!("census/{}.json", lang.as_str());

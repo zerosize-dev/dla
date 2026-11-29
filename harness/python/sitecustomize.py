@@ -119,17 +119,31 @@ _CAPTURE_KINDS = _capture_kinds()
 _CAPTURE_DIR = _env("DLA_CAPTURE_DIR")
 
 
+_DETECT_FRAMES = 10  # frames kept in the detector pass
+
+
+def _tracemalloc_frames():
+    """Frames tracemalloc keeps per block: `DLA_TRACEMALLOC_FRAMES`, then 10 in the detector pass
+    (`DLA_DETECT`: the project line that made an object is found through library frames), then 10 when
+    a capture asks for allocations, else the driver rule."""
+    if "alloc" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
+        fallback = 10
+    else:
+        fallback = _DRIVER_FRAMES if _env("DLA_KEY_MODE") is not None else 1
+    if _env("DLA_DETECT") == "1":
+        fallback = _DETECT_FRAMES
+    frames = _int_env("DLA_TRACEMALLOC_FRAMES", fallback)
+    return max(1, min(frames, _TRACEMALLOC_FRAMES_MAX))
+
+
 def _start_tracemalloc():
+    if _trace_state == "pending":
+        return  # `start_tracing()` starts it after the warm-up
     try:
         import tracemalloc
 
         if not tracemalloc.is_tracing():
-            if "alloc" in _CAPTURE_KINDS or "nonheap" in _CAPTURE_KINDS:
-                fallback = 10
-            else:
-                fallback = _DRIVER_FRAMES if _env("DLA_KEY_MODE") is not None else 1
-            frames = _int_env("DLA_TRACEMALLOC_FRAMES", fallback)
-            tracemalloc.start(max(1, min(frames, _TRACEMALLOC_FRAMES_MAX)))
+            tracemalloc.start(_tracemalloc_frames())
     except BaseException:
         pass
 
@@ -671,8 +685,10 @@ def _normalise_kind(raw):
 # ---------------------------------------------------------------------------------------------
 
 _instance_specs_cache = None
+_fallback_specs_cache = None
 _instance_state = {}  # path -> {"freeze": freeze count at the last read, "seen": instances were found, "tainted": objects were frozen after that}
-_SIZED_BASES = (dict, list, set, frozenset, tuple, bytearray, collections.deque)
+_fallback_used = {}  # path of a dotted py-attr probe -> whether the last checkpoint read it from the live instances
+_SIZED_BASES = (dict, list, set, frozenset, tuple, bytearray, collections.deque, str, bytes)
 _MISSING = object()
 
 
@@ -707,6 +723,35 @@ def _instance_specs():
     return found
 
 
+def _fallback_specs():
+    """The dotted `py-attr` targets of probes.json, read once: `(probe id, module, parent qualname, last name)`.
+    A class that does not hold the last name as a value may hold it on its instances (see
+    `_declares_on_instances`). The tuple shape of `_instance_specs` is not changed."""
+    global _fallback_specs_cache
+    if _fallback_specs_cache is not None:
+        return _fallback_specs_cache
+    found = []
+    path = _env("DLA_HARNESS_PROBES")
+    if path is not None:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                specs = json.load(fh)
+            if isinstance(specs, dict):
+                specs = specs.get("probes", [])
+            for spec in specs:
+                target = spec.get("target") if isinstance(spec.get("target"), dict) else spec
+                if _normalise_kind(target.get("kind")) != "pyattr":
+                    continue
+                qual = target.get("qualname")
+                if isinstance(qual, str) and "." in qual:
+                    parent, last = qual.rsplit(".", 1)
+                    found.append((spec.get("id"), target.get("module"), parent, last))
+        except BaseException:
+            found = []
+    _fallback_specs_cache = found
+    return found
+
+
 def _class_of(mod, qualname):
     """The class `qualname` names at the top of `mod`, found without running project code (a
     plain look at each `__dict__`: no `__getattr__`, no property). None when it is not a class."""
@@ -719,6 +764,41 @@ def _class_of(mod, qualname):
         if obj is None:
             return None
     return obj if isinstance(obj, type) else None
+
+
+def _declares_on_instances(cls, attr):
+    """Whether the class keeps `attr` on its instances rather than as a value of its own: a plain
+    look at each class dictionary of the MRO (no `getattr`, no project code). True when
+    (i) no class dictionary holds the name, or the first entry is a slot; or
+    (ii) the first entry is None and a class of the MRO annotates the name (a dataclass
+    `x: dict | None = None`: the class keeps the default, the instance holds the value).
+    Never when the metaclass holds the name: the class reads it from there."""
+    first = _MISSING
+    annotated = False
+    try:
+        # A value its metaclass holds is read through the class (`cls.name` finds it; an instance does not).
+        for meta in type(cls).__mro__:
+            if meta is not type and meta is not object and attr in meta.__dict__:
+                return False
+        for klass in cls.__mro__:
+            table = klass.__dict__
+            if first is _MISSING:
+                first = table.get(attr, _MISSING)
+            for key in ("__annotations__", "__annotations_cache__"):
+                notes = table.get(key)
+                if isinstance(notes, dict) and attr in notes:
+                    annotated = True
+            # Python 3.14 keeps annotations lazy: the class holds only a function that makes them, and
+            # reading it would run project code. Its presence counts as annotated (a wider read, never narrower).
+            if "__annotate_func__" in table or "__annotate__" in table:
+                annotated = True
+    except BaseException:
+        return False
+    if first is _MISSING:
+        return True
+    if type(first) is types.MemberDescriptorType:
+        return True  # a slot: the value is in the instance
+    return first is None and annotated
 
 
 def _with_subclasses(cls):
@@ -740,20 +820,47 @@ _PARTIAL_MARK = "partial read"  # the agent's words for a read that left instanc
 _FROZEN_WHY = "objects are frozen (gc.freeze) and are not scanned, so an instance among them is not read; the sum may leave instances out"
 
 
-def _instance_index(objs, limitations):
-    """The live instances of every probed class (and its subclasses), from the list of objects the
-    checkpoint already built: `{id(type): [instances]}` and the bookkeeping the reads need. One
-    pass of C-level calls over the list. None when no instance probe is listed."""
-    specs = _instance_specs()
-    if not specs or objs is None:
-        return None
-    wanted = {}
-    for _pid, modname, qualname, _attr in specs:
+def _probed_fallbacks():
+    """The dotted `py-attr` targets that are read from instances now (their class is loaded and does
+    not hold the name as a value)."""
+    return [spec for spec in _fallback_specs() if _attr_on_instances(_find_modules(spec[1]), f"{spec[2]}.{spec[3]}")]
+
+
+def _probed_classes():
+    """`[(path, {id(type): type})]` of every probed class that is loaded: the `py-instance` targets,
+    and the dotted `py-attr` targets whose class does not hold the name as a value. A class and
+    its subclasses are listed. Never imports and never runs project code."""
+    out = []
+    for _pid, modname, qualname, attr in _instance_specs():
+        classes = {}
         for _alias, mod in _find_modules(modname):
             cls = _class_of(mod, qualname)
             if cls is not None:
                 for t in _with_subclasses(cls):
-                    wanted[id(t)] = t
+                    classes[id(t)] = t
+        if classes:
+            out.append((f"{modname}.{qualname}.{attr}", classes))
+    for _pid, modname, parent, last in _fallback_specs():
+        classes = {}
+        for _alias, mod in _find_modules(modname):
+            cls = _class_of(mod, parent)
+            if cls is not None and _declares_on_instances(cls, last):
+                for t in _with_subclasses(cls):
+                    classes[id(t)] = t
+        if classes:
+            out.append((f"{modname}.{parent}.{last}", classes))
+    return out
+
+
+def _instance_index(objs, limitations):
+    """The live instances of every probed class (and its subclasses), from the list of objects the
+    checkpoint already built: `{id(type): [instances]}` and the bookkeeping the reads need. One
+    pass of C-level calls over the list. None when no instance probe is listed."""
+    if not (_instance_specs() or _fallback_specs()) or objs is None:
+        return None
+    wanted = {}
+    for _path, classes in _probed_classes():
+        wanted.update(classes)
     mark_phase(f"instance scan ({len(objs)} objects)")
     by_type = {}
     if wanted:
@@ -765,10 +872,9 @@ def _instance_index(objs, limitations):
         frozen = gc.get_freeze_count()
     except BaseException:
         pass
-    if frozen:
-        limitations.append(
-            f"instance probes: {frozen} objects are frozen (gc.freeze) and are not scanned; instances among them are missing, so a sum leaves them out (a flat sum is not a reading) and no sum is written once objects were frozen after instances were first read"
-        )
+    _freeze_checkpoint(frozen)
+    # No global limitation about frozen objects here: it would label every probe of the series. A
+    # probe that a freeze may hide says so itself (`_instance_record`, `_freeze_hides`).
     return {"by_type": by_type, "types": wanted, "frozen": frozen, "scanned": len(objs)}
 
 
@@ -828,22 +934,25 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
     total = len(instances)
     frozen_now = index["frozen"]
     state = _instance_state.setdefault(path, {"freeze": frozen_now, "seen": False, "tainted": False})
-    if frozen_now == 0:
-        state["tainted"] = False  # everything was unfrozen: nothing is hidden
-    elif state["seen"] and frozen_now > state["freeze"]:
+    # Frozen objects hide this path only when an instance of its class existed at a freeze call, or
+    # when that is not known (`_freeze_hides`). A freeze before any instance existed hides nothing.
+    hidden = _freeze_hides(path, frozen_now)
+    if frozen_now <= _freeze_floor():
+        state["tainted"] = False  # everything was unfrozen (the floor is the interpreter's own): nothing is hidden
+    elif hidden and state["seen"] and frozen_now > state["freeze"]:
         state["tainted"] = True  # objects were frozen after instances were first read: some may be hidden for good
     state["freeze"] = frozen_now
     if total:
         state["seen"] = True
     base["instances"] = float(total)
-    if frozen_now:
+    if hidden:
         # Instances among the frozen objects are not scanned: a sum of the rest may leave some out.
         # It still shows growth; the verdict never reads it as flat (`partial read`).
         note = f"probe {path}: {_PARTIAL_MARK}: {_FROZEN_WHY}"
         if note not in limitations:
             limitations.append(note)
     if total == 0:
-        if frozen_now:
+        if hidden:
             base["partial"] = True
             base["error"] = f"{_PARTIAL_MARK}: no instance of the class was found, and {frozen_now} objects are frozen (gc.freeze) and not scanned, so an instance may be among them: nothing measured"
         else:
@@ -897,6 +1006,11 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
         note = f"probe {path}: {_PARTIAL_MARK}: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out"
         if note not in limitations:
             limitations.append(note)
+    if descriptor:
+        # Same as above: the instances behind a property are left out of the sum.
+        note = f"probe {path}: {_PARTIAL_MARK}: some instances hold the field through a property or descriptor; their value is not read, so the sum leaves them out"
+        if note not in limitations:
+            limitations.append(note)
     base["size"] = float(sum(v[0] for v in values))
     base["instances"] = float(len(values))
     base["max"] = float(max(v[0] for v in values))
@@ -920,6 +1034,21 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
     return base
 
 
+
+
+def _attr_on_instances(copies, qualname):
+    """Whether a dotted `py-attr` target is read from the live instances: its parent is a class (found
+    without running project code) and that class does not hold the last name as a value
+    (`_declares_on_instances`). A parent that cannot be found, or a middle part that fails, is read
+    through the class as before and keeps its `attribute path failed` status."""
+    if not isinstance(qualname, str) or "." not in qualname:
+        return False
+    parent, last = qualname.rsplit(".", 1)
+    for _alias, copy in copies:
+        cls = _class_of(copy, parent)
+        if cls is not None and _declares_on_instances(cls, last):
+            return True
+    return False
 
 
 def _read_copies(probe_id, name, path, copies, dotted):
@@ -967,6 +1096,12 @@ def _probes(limitations, instances=None):
     deadline = time.monotonic() + _PROBE_DEADLINE_S
     instance_deadline = time.monotonic() + _instance_deadline_s()
     instance_walk_deadline = instance_deadline + _instance_deadline_s()  # the reads, then the walks, of all instance probes
+    left = kill_left() if _deadline_on() else None
+    if left is not None:
+        # A read that would outlive the kill stops before it (`partial read`, no sum written).
+        stop_by = time.monotonic() + max(left - _DEADLINE_SLACK, 0.0)
+        instance_deadline = min(instance_deadline, stop_by)
+        instance_walk_deadline = min(instance_walk_deadline, stop_by)
     instance_secs = 0.0  # what all the instance probes of this checkpoint took together
     for spec in specs:
         path = None
@@ -1027,9 +1162,29 @@ def _probes(limitations, instances=None):
                 statuses.append(_holder_status(path, rec))
             elif kind == "pyattr":
                 qual = target.get("qualname")
-                rec = _read_copies(probe_id, qual, path, copies, qual)
+                on_instances = _attr_on_instances(copies, qual)
+                if on_instances:
+                    if instances is None:
+                        # The class does not hold the value, so a class read cannot answer.
+                        rec = _record(probe_id, path, path, None, "instance index not built at this point: nothing measured")
+                    else:
+                        parent, last = qual.rsplit(".", 1)
+                        t_inst = time.monotonic()
+                        try:
+                            rec = _instance_record(probe_id, modname, parent, last, instances, instance_deadline, limitations, instance_walk_deadline)
+                        finally:
+                            instance_secs += time.monotonic() - t_inst
+                else:
+                    rec = _read_copies(probe_id, qual, path, copies, qual)
+                    statuses.append(_holder_status(path, rec))
+                flipped = _fallback_used.get(path, on_instances) != on_instances
+                _fallback_used[path] = on_instances
+                if flipped:
+                    note = f"probe {path}: {_PARTIAL_MARK}: the source of the reading changed between checkpoints (class value, live instances)"
+                    if note not in limitations:
+                        limitations.append(note)
+                    rec["partial"] = True
                 out.append(rec)
-                statuses.append(_holder_status(path, rec))
             elif kind == "pyinstance":
                 if instances is None:
                     out.append(_record(probe_id, path, path, None, "instance index not built at this point: nothing measured"))
@@ -1158,10 +1313,22 @@ _TYPES_TOP = 300
 _GROUPS_CAP = 200
 _FILE_BYTES_CAP = 4 << 20
 _CAPTURE_ON = _ACTIVE and _CAPTURE_DIR is not None and bool(_CAPTURE_KINDS)
+# DLA_TRACE_AFTER=1 (the runner sets it for a capture run of a test loop that asks for allocations):
+# tracemalloc and memray start at `start_tracing()`, after the loop's warm-up round, not at import.
+# None: not late. "pending": late and not started. "on": started.
+_trace_state = (
+    "pending"
+    if _CAPTURE_ON and _env("DLA_TRACE_AFTER") == "1" and "alloc" in _CAPTURE_KINDS and "nonheap" not in _CAPTURE_KINDS
+    else None
+)  # the non-heap capture needs tracing from the first allocation: it keeps the start-up start
+_traced_ckpts = 0  # checkpoints taken while tracing, late start only: the number of a dump point
+_scope_text = None  # what the loop says about the files it ran (`scope`)
 _cap_taken = 0  # checkpoints seen (driver mode)
 _cap_seq = {"alloc": 0, "histogram": 0, "nonheap": 0, "heap": 0}
 _cap_final = False
 _cap_notes = []  # limitations found while starting the captures
+if _CAPTURE_ON and _env("DLA_TRACE_AFTER") == "1" and _trace_state is None:
+    _cap_notes.append("DLA_TRACE_AFTER was not used: tracing starts at start-up when the capture has no allocation profile or has the non-heap capture")
 _tm_first = {}  # stack key -> size in the first allocation file
 _rel_cache = {}
 _source_cache = {}  # file name -> path in the source tree or None; the key None holds the resolved root
@@ -1372,8 +1539,8 @@ def _memray_wanted():
 
 def _start_memray():
     """Starts the memray tracker for the whole process when memray imports here."""
-    if not (_CAPTURE_ON and _memray_wanted()):
-        return
+    if not (_CAPTURE_ON and _memray_wanted()) or _trace_state == "pending":
+        return  # a late start (`start_tracing`) starts it after the warm-up
     try:
         if importlib.util.find_spec("memray") is None:
             _memray["error"] = "memray is not installed in this interpreter (" + (sys.executable or "python") + "); pip install memray there to add its live-at-exit report"
@@ -1527,15 +1694,60 @@ def _warning_kind(message):
     return text
 
 
-def _install_resource_warnings():
-    """Counts ResourceWarnings per allocation site (the warning's source object has a tracemalloc traceback)."""
+_DETECT_LINES_PER_KEY = 20  # lines one (kind, site) prints in the detector pass
+_DETECT_KEYS = 50  # distinct (kind, site) keys that print, at most
+_detect_lines = {}  # (kind, site, at exit) -> lines printed
+_detect_full = set()  # the `exiting` values whose key cap was reached (one overflow line each)
+
+
+def _report_warning(kind, site, why):
+    """The detector pass prints one line per unclosed object, at the project line that made it (the
+    runner reads it from the log). `ResourceWarning: <kind> made at <file>:<line>`; with no project
+    frame, `... made at no project frame (<why>)`, which holds no path and line; ` (alive at exit)` is
+    added when the interpreter is shutting down (something held the object until then). At most
+    `_DETECT_LINES_PER_KEY` lines per key and `_DETECT_KEYS` keys of each kind (collected, alive at exit), so
+    `count` of a hit is a floor; one `dla agent:` line says when a kind reached its cap."""
+    try:
+        exiting = bool(sys.is_finalizing())
+        key = (kind, site, exiting)
+        seen = _detect_lines.get(key)
+        if seen is None:
+            # Each kind of hit (collected, alive at exit) has its own cap: collected hits must not use up the
+            # keys of the held objects, which are the only ones that stay leads.
+            if sum(1 for k in _detect_lines if k[2] == exiting) >= _DETECT_KEYS:
+                if exiting not in _detect_full:
+                    _detect_full.add(exiting)
+                    stream = sys.stderr
+                    if stream is not None:
+                        kind_text = "alive at exit" if exiting else "collected"
+                        stream.write(f"dla agent: detector lines for more than {_DETECT_KEYS} {kind_text} sites are not printed (cap reached)\n")
+                return
+            seen = 0
+        if seen >= _DETECT_LINES_PER_KEY:
+            return
+        _detect_lines[key] = seen + 1
+        where = site if site is not None else f"no project frame ({why})"
+        line = f"ResourceWarning: {kind} made at {where}" + (" (alive at exit)" if exiting else "")
+        stream = sys.stderr
+        if stream is not None:
+            stream.write(line + "\n")
+    except BaseException:
+        pass
+
+
+def _install_resource_warnings(report=False):
+    """Counts ResourceWarnings per allocation site (the warning's source object has a tracemalloc
+    traceback). With `report` (the detector pass) each warning also prints one line, and the stock
+    warning line is not printed."""
     try:
         import warnings
 
+        # In front of the filters of the environment: a warning is passed on, not raised in the finalizer.
         warnings.simplefilter("always", ResourceWarning)
 
         def count(message, category, source):
             site = None
+            why = "no allocation traceback"
             try:
                 import tracemalloc
 
@@ -1546,11 +1758,25 @@ def _install_resource_warnings():
                         if rel is not None:
                             site = f"{rel}:{frame.lineno}"
                             break
+                    if site is None:
+                        # `total_nframe` of a traceback of one object is not always set: a traceback as
+                        # long as the limit with no project frame in it was cut (the outermost frame of a
+                        # run is the script, which is in the project, unless it was cut off).
+                        total = getattr(tb, "total_nframe", None)
+                        if total is None:
+                            total = len(tb) + (1 if len(tb) >= tracemalloc.get_traceback_limit() else 0)
+                        if total > len(tb):
+                            why = f"frames cut at {len(tb)}"
+                        else:
+                            why = f"no project frame in the last {len(tb)} frames"
             except BaseException:
                 pass
+            kind = _warning_kind(message)
             _resource["warn_total"] += 1
             if len(_resource["warnings"]) < 500:
-                _resource["warnings"][(_warning_kind(message), site)] += 1
+                _resource["warnings"][(kind, site)] += 1
+            if report:
+                _report_warning(kind, site, why)
 
         orig_impl = getattr(warnings, "_showwarnmsg_impl", None)
         if orig_impl is not None:
@@ -1666,9 +1892,20 @@ def _capture_now(phase, x, last, types_full, objs, limitations, counted=None):
     driver = phase == "checkpoint"
     final = (not driver) or last
     here = True
+    if driver and _trace_state == "pending":
+        # The loop's warm-up (tracing starts after it): no capture, no dump point is counted.
+        if last:
+            limitations.append("no capture: tracemalloc had not started (the series ended at the warm-up)")
+        else:
+            limitations.append("tracemalloc starts after this checkpoint (warm-up): no capture is taken here")
+        return out
     if driver:
         _cap_taken += 1
-        here = _dump_here(_cap_taken, _int_env("DLA_WARMUP", 0), _int_env("DLA_ROUNDS", 0), _int_env("DLA_CAPTURE_DUMPS", 4))
+        if _trace_state == "on":
+            # Dump points are numbered over the traced checkpoints only: the warm-up is not one.
+            here = _dump_here(_traced_ckpts, 0, _int_env("DLA_ROUNDS", 0), _int_env("DLA_CAPTURE_DUMPS", 4))
+        else:
+            here = _dump_here(_cap_taken, _int_env("DLA_WARMUP", 0), _int_env("DLA_ROUNDS", 0), _int_env("DLA_CAPTURE_DUMPS", 4))
     try:
         directory = _capture_dir()
     except BaseException as exc:
@@ -1711,7 +1948,12 @@ def _capture_now(phase, x, last, types_full, objs, limitations, counted=None):
 # ---------------------------------------------------------------------------------------------
 
 _freeze_lock = threading.Lock()  # not _lock: a dump holds that one for as long as a probe walk
-_freeze = {"on": False, "called": False, "sites": {}}  # sites: call site -> objects it froze
+_freeze = {"on": False, "called": False, "sites": {}, "hid": {}, "unknown": False, "covered": 0, "base": 0}
+# sites: call site -> objects it froze. hid: probed path -> instances of its class alive at a freeze
+# call. unknown: a freeze whose instances could not be counted. covered: the largest freeze count the
+# wrapper has seen and not seen fall (a rise above it is a freeze the wrapper did not see).
+_FREEZE_SCAN_SECS = 2.0  # the most time the count of instances at one freeze call may take
+_FREEZE_SCAN_CHUNK = 200_000
 
 
 def _freeze_count():
@@ -1734,6 +1976,81 @@ def _split_freeze(current):
     for site in sorted(sites, key=lambda k: (-(current * sites[k] % total), k))[:left]:
         shares[site] += 1
     return shares
+
+
+def _freeze_hides(path, frozen_now):
+    """Whether frozen objects may hide instances of the class of `path`: not when nothing is frozen;
+    yes when an instance of the class was alive at a freeze call, or when that is not known (a failed
+    or over-long count, another thread alive at the call, a freeze the wrapper did not see). A freeze
+    before any instance existed hides nothing: instances made later are not among the frozen ones."""
+    if not frozen_now:
+        return False
+    with _freeze_lock:
+        return bool(_freeze["unknown"] or _freeze["hid"].get(path, 0) > 0)
+
+
+def _freeze_checkpoint(frozen_now):
+    """The freeze bookkeeping at one instance index: the count only ever lowers `covered` here, so a
+    rise above it is a freeze the wrapper did not see (a call through the original function, a stale
+    reference, or a freeze before the agent started). Nothing frozen: everything is scanned again."""
+    try:
+        with _freeze_lock:
+            if frozen_now == 0:
+                _freeze["hid"].clear()
+                _freeze["unknown"] = False
+                _freeze["covered"] = 0
+                return
+            _freeze["covered"] = min(_freeze["covered"], frozen_now)
+            if frozen_now > max(_freeze["covered"], _freeze["base"]):
+                _freeze["unknown"] = True
+    except BaseException:
+        pass
+
+
+def _note_freeze_instances():
+    """Called before the real `gc.freeze`: counts the instances of every probed class that are alive
+    now (they are about to be frozen), per probed path. Any doubt sets `unknown`, which hides every path
+    (today's behaviour): another live thread that is not the agent's (an instance could be made between
+    this count and the freeze), a failed count, a count over its time. Never raises."""
+    try:
+        if not (_instance_specs() or _fallback_specs()):
+            return
+        probed = _probed_classes()
+        if not probed:
+            return  # no probed class is loaded: nothing probed can be frozen
+        me = threading.current_thread()
+        for thread in threading.enumerate():
+            if thread is not me and not str(thread.name).startswith("dla-"):
+                with _freeze_lock:
+                    _freeze["unknown"] = True
+                return
+        wanted = {}
+        for _path, classes in probed:
+            wanted.update(classes)
+        deadline = time.monotonic() + _FREEZE_SCAN_SECS
+        counts = {}
+        objs = gc.get_objects()
+        for start in range(0, len(objs), _FREEZE_SCAN_CHUNK):
+            if time.monotonic() > deadline:
+                raise TimeoutError("the count of instances at a freeze call took too long")
+            part = objs[start : start + _FREEZE_SCAN_CHUNK]
+            flags = map(wanted.__contains__, map(id, map(type, part)))
+            for obj in itertools.compress(part, flags):
+                counts[id(type(obj))] = counts.get(id(type(obj)), 0) + 1
+        del objs
+        with _freeze_lock:
+            for path, classes in probed:
+                if _freeze["hid"].get(path, 0) > 0:
+                    continue
+                n = sum(counts.get(tid, 0) for tid in classes)
+                if n > 0:
+                    _freeze["hid"][path] = n
+    except BaseException:
+        try:
+            with _freeze_lock:
+                _freeze["unknown"] = True
+        except BaseException:
+            pass
 
 
 def _install_stack_on_signal():
@@ -1765,13 +2082,18 @@ def _install_gc_freeze():
                 if before is not None:
                     # Rebase on what is still frozen, so the earlier sites keep their true share.
                     _freeze["sites"] = _split_freeze(before)
+                    if before > max(_freeze["covered"], _freeze["base"]):
+                        _freeze["unknown"] = True  # objects were frozen without this wrapper: not seen
         except BaseException:
             pass
+        _note_freeze_instances()
         result = freeze(*args, **kwargs)
         try:
             with _freeze_lock:
                 after = _freeze_count()
                 _freeze["called"] = True
+                if after is not None:
+                    _freeze["covered"] = after
                 if before is not None and after is not None:
                     try:
                         site = _creation_site(2) or "<non-project>"
@@ -1787,6 +2109,7 @@ def _install_gc_freeze():
         result = unfreeze(*args, **kwargs)
         try:
             with _freeze_lock:
+                _freeze["covered"] = 0
                 # Keep the sites so the group reads zero afterwards instead of vanishing.
                 _freeze["sites"] = {site: 0 for site in _freeze["sites"]}
         except BaseException:
@@ -1799,6 +2122,32 @@ def _install_gc_freeze():
     if unfreeze is not None:
         gc.unfreeze = dla_unfreeze
     _freeze["on"] = True
+
+
+def _freeze_baseline():
+    """At the agent's start: some interpreter builds keep objects of their own in the permanent
+    generation from their start (and put them back at the next collection after gc.unfreeze). They
+    are no instances of a probed class while none of the probed modules is loaded, since a class
+    exists before its instances. That count is the floor (`base`): a count at or under it hides
+    nothing. With a probed module already loaded the floor stays 0, so the count is a freeze the
+    wrapper did not see. Never raises."""
+    try:
+        count = _freeze_count()
+        if not count:
+            return
+        mods = {spec[1] for spec in _instance_specs()} | {spec[1] for spec in _fallback_specs()}
+        if any(_find_modules(m) for m in mods):
+            return
+        with _freeze_lock:
+            _freeze["base"] = count
+            _freeze["covered"] = max(_freeze["covered"], count)
+    except BaseException:
+        pass
+
+
+def _freeze_floor():
+    """The count of frozen objects that hides nothing (`_freeze_baseline`)."""
+    return _freeze["base"]
 
 
 def _freeze_record(rec, limitations):
@@ -1814,7 +2163,11 @@ def _freeze_record(rec, limitations):
             limitations.append(
                 "reduced record: gc.freeze was called but py.gc_frozen has no site to group by, so the column is missing"
             )
-    if count:
+    if count and not _freeze["called"] and count <= _freeze["base"]:
+        limitations.append(
+            f"the interpreter keeps {count} objects of its own in the permanent generation (there before the agent started, when no probed module was loaded): py.gc_objects and the type counts exclude them"
+        )
+    elif count:
         limitations.append(
             f"gc.freeze moved {count} objects into the permanent generation: py.gc_objects and the type counts exclude them"
         )
@@ -2892,7 +3245,7 @@ def _heap_build(objs, base, counts, limitations, bound=None, why=None):
             "there was one dump point only, so no growth could be computed: these are the largest sites at that point (blocks_first is null)"
         )
     elif not picked:
-        notes.append("no site grew between the first and the last dump point")
+        notes.append("no site grew between the first and the last dump point" + (f"; {_scope_text}" if _scope_text else ""))
     if tracemalloc.get_traceback_limit() == 1:
         notes.append(
             "tracemalloc keeps 1 frame per block: an object that a library function allocates for project code has no site and is not found (DLA_TRACEMALLOC_FRAMES=<n> keeps n frames)"
@@ -3059,8 +3412,8 @@ def kill_left():
 
 def _deadline_note(name, secs):
     """Remembers the dearest reading of a part of a checkpoint and the traced bytes then."""
-    if not _deadline_on():
-        return
+    if not _deadline_on() or _trace_state == "pending":
+        return  # an untraced warm-up says nothing of a traced checkpoint
     if secs > _deadline[name]:
         _deadline[name] = secs
         if name == "block":
@@ -3106,7 +3459,7 @@ def _probe_need():
     earlier reading is a ceiling for it: the instance step can take its read time and then the shared
     walk time (twice DLA_INSTANCE_SECS). An ordinary checkpoint keeps the measured `_part("probe")`."""
     need = _part("probe")
-    if _instance_specs():
+    if _instance_specs() or _probed_fallbacks():
         # The ceiling is twice DLA_INSTANCE_SECS. Once an instance read was measured, the last
         # checkpoint (which reads more instances) is forecast at a few times the dearest one, up
         # to that ceiling, so a cheap probe does not keep back the time of the ceiling.
@@ -3171,11 +3524,15 @@ def _deadline_decide(x):
     if not _deadline_on():
         return None
     try:
+        if _trace_state == "pending":
+            return None  # nothing was measured at a warm-up checkpoint: it is never the last
         left = kill_left()
         rounds = _deadline["rounds"]
         round_secs = max(rounds) if rounds else 0.0
         need = _final_need()
-        if not _should_stop(left, _ckpt_cost(), round_secs, need, _checkpoint_count, False):
+        # The number of this checkpoint among the traced ones: the series never ends at the first.
+        seq = _traced_ckpts if _trace_state == "on" else _checkpoint_count
+        if not _should_stop(left, _ckpt_cost(), round_secs, need, seq, False):
             return None
         return {
             "why": "deadline",
@@ -3316,7 +3673,16 @@ def _build(phase, x, last):
             if captures:
                 rec["captures"] = captures
         t_probe = time.monotonic()  # the forecast of the last checkpoint counts the instance index too
-        instances = _instance_index(objs, limitations)
+        instances = None
+        left = kill_left() if _deadline_on() else None
+        if left is not None and left < _probe_need() + _DEADLINE_SLACK and (_instance_specs() or _probed_fallbacks()):
+            # The index is a C-level pass that cannot be stopped: with no time for the probe step, a
+            # kill inside it would take the row. The probes say "instance index not built".
+            limitations.append(
+                f"instance probes were not read at this checkpoint: {max(left, 0.0):.0f} s were left before the time limit"
+            )
+        else:
+            instances = _instance_index(objs, limitations)
         del objs, types_full
         mark_phase(f"{phase} record at x={x}: probes")
         rec["probes"] = _probes(limitations, instances)
@@ -3381,13 +3747,16 @@ def checkpoint(x, last=False):
     the series should end here: the time limit leaves no room for another round and the last
     checkpoint (this one was then written as the last, with the retention record first). A driver
     that ignores the value is safe: no further record is written after a stop."""
-    global _checkpoint_written, _checkpoint_count, _series_end_pending
+    global _checkpoint_written, _checkpoint_count, _series_end_pending, _traced_ckpts
     _checkpoint_written = True
     if _deadline["stopped"] is not None:
         return True
     _checkpoint_count += 1
+    pending = _trace_state == "pending"
+    if _trace_state == "on":
+        _traced_ckpts += 1
     t_start = time.monotonic()
-    if _deadline["round_end"] is not None:
+    if _deadline["round_end"] is not None:  # none while the warm-up is pending: its end is no round end
         _deadline["rounds"].append(t_start - _deadline["round_end"])
     stop = None if last else _deadline_decide(x)
     _series_end_pending = stop
@@ -3398,10 +3767,45 @@ def checkpoint(x, last=False):
     took = time.monotonic() - t_start
     if stop is not None:
         _deadline["stopped"] = stop
-    elif not last:
+    elif not last and not pending:
         _deadline["ckpt"] = max(_deadline["ckpt"], took)
-    _deadline["round_end"] = time.monotonic()
+    # The warm-up's end is no round end: the first traced round is timed from `start_tracing()`.
+    _deadline["round_end"] = None if pending else time.monotonic()
     return stop is not None
+
+
+def start_tracing():
+    """Late start (`DLA_TRACE_AFTER=1`): starts tracemalloc and memray now, after the warm-up round the
+    loop has just checkpointed. Idempotent; a run that did not ask for the late start is not changed.
+    The deadline model forgets the untraced readings: they are far below what a traced checkpoint
+    costs. Never raises."""
+    global _trace_state
+    if _trace_state != "pending":
+        return
+    try:
+        _trace_state = "on"
+        _start_tracemalloc()
+        _start_memray()
+        for name in ("block", "alloc", "other", "probe", "ckpt"):
+            _deadline[name] = 0.0
+        _deadline["traced"] = 0
+        _deadline["rounds"] = []
+        _deadline["round_end"] = time.monotonic()
+        note(
+            "tracemalloc started after the warm-up: py.traced, py.blocks and the capture files count blocks made after that point"
+        )
+    except BaseException:
+        pass
+
+
+def scope(text):
+    """One sentence on what the capture covers (a loop that ran some of the test files says which). It
+    is part of the retention file's note when no site grew. Never raises."""
+    global _scope_text
+    try:
+        _scope_text = str(text)[:300]
+    except BaseException:
+        pass
 
 
 def note(text):
@@ -3443,10 +3847,13 @@ def _init():
         _install_thread_sites()
         _install_asyncio_debug()
         _install_resource_warnings()
+    elif _env("DLA_DETECT") == "1":
+        _install_resource_warnings(report=True)
     _start_memray()
     _start_coverage()
     _start_lines()
     _install_gc_freeze()
+    _freeze_baseline()
     _install_stack_on_signal()
     atexit.register(_exit_dump)
     tick = _env("DLA_TICK_MS")

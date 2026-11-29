@@ -2547,6 +2547,9 @@ fn run_driver_mode(
         // costs and ends the series in time for the last one. The exit grace is not part of it.
         attribution.push(("DLA_KILL_AT", kill_at_value(timeout)));
     }
+    if trace_after(manifest, capturing, &opts.capture) {
+        attribution.push(("DLA_TRACE_AFTER", "1".to_owned()));
+    }
     let spec = pe.exec_spec(timeout, &command, &attribution);
     let res = exec(ctx, &spec)?;
     let mut run = ModeRun {
@@ -4117,6 +4120,35 @@ fn abort_detector_env(manifest: &HarnessManifest) -> Vec<(String, String)> {
     env
 }
 
+/// What the extra detector pass adds to the process env besides the manifest's detector
+/// settings: the Python agent keeps 10 frames and names the project line that made each unclosed
+/// object. No other runtime and no other pass gets it.
+fn detect_pass_env(manifest: &HarnessManifest) -> Vec<(&'static str, String)> {
+    if manifest.runtime == dla_core::runtime::Runtime::Python {
+        vec![("DLA_DETECT", "1".to_owned())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// True when the agent starts tracing after the loop's warm-up: a capture run of a Python test
+/// loop that takes allocation profiles and not the non-heap record (which wants the creation
+/// sites from the first unit). Drivers and other runtimes trace from the start as before.
+fn trace_after(manifest: &HarnessManifest, capturing: bool, capture: &CaptureSet) -> bool {
+    capturing
+        && manifest.runtime == dla_core::runtime::Runtime::Python
+        && manifest.is_test_loop()
+        && capture.alloc
+        && !capture.nonheap
+}
+
+/// The `kind` of a Python `ResourceWarning` hit: the object was collected before exit.
+pub const KIND_RESOURCE_WARNING: &str = "resource-warning";
+/// The `kind` of a Python `ResourceWarning` hit that was still alive at exit.
+pub const KIND_RESOURCE_WARNING_EXIT: &str = "resource-warning-exit";
+/// What the Python agent appends to a detector line for an object alive at exit.
+const ALIVE_AT_EXIT: &str = "(alive at exit)";
+
 /// The log lines that mark a leak a library reported.
 fn scan_log(label: &str, text: &str, site_re: &Regex) -> Vec<Value> {
     let rules: [(&str, &str); 5] = [
@@ -4133,7 +4165,21 @@ fn scan_log(label: &str, text: &str, site_re: &Regex) -> Vec<Value> {
         };
         let t: String = line.trim().chars().take(200).collect();
         let site = site_re.find(line).map(|m| m.as_str().to_owned());
-        out.push(json!({"lib": lib, "text": t, "site": site, "label": label}));
+        let mut hit = json!({"lib": lib, "text": t, "site": site, "label": label});
+        if *lib == "python" {
+            // The agent's own line is `ResourceWarning: <kind> made at <site>`; it ends with
+            // ` (alive at exit)` when the object was still held at shutdown. The interpreter's
+            // stock `<sys>:0: ResourceWarning` line is printed at shutdown, so that object was
+            // alive too. Any other line (a library or pytest line) gets no kind: it stays a lead.
+            let own = line.contains("ResourceWarning: ") && line.contains(" made at ");
+            let stock_exit = line.trim_start().starts_with("<sys>:0:");
+            if line.contains(ALIVE_AT_EXIT) || stock_exit {
+                hit["kind"] = json!(KIND_RESOURCE_WARNING_EXIT);
+            } else if own {
+                hit["kind"] = json!(KIND_RESOURCE_WARNING);
+            }
+        }
+        out.push(hit);
     }
     out
 }
@@ -4540,7 +4586,9 @@ pub fn run_points(
         }
         let _ = fs::remove_file(&dump);
         clear_phase(&dump);
-        let extra: Vec<(&str, String)> = Vec::new();
+        // The Python agent keeps 10 frames in this pass and names the project line that made
+        // each unclosed object; no other pass sets this.
+        let extra = detect_pass_env(manifest);
         let command = format!("{} (detector pass)", manifest.run.argv.join(" "));
         let mut spec = pe.exec_spec(detect_time, &command, &extra);
         // Abort-type detector settings merge like the manifest's own env.
@@ -5445,10 +5493,15 @@ pub fn attention_lines(
     if let Some(l) = unwired_probe_line(out, &manifest.id) {
         lines.push(l);
     }
+    // A hit the collector freed is a missing close, not the lead: it is shown only when no other
+    // hit with a site exists.
+    let has_site = |d: &&Value| d["site"].as_str().is_some_and(|s| !s.is_empty());
+    let collected = |d: &&Value| d["lib"] == "python" && d["kind"] == KIND_RESOURCE_WARNING;
     if let Some(hit) = out
         .detectors
         .iter()
-        .find(|d| d["site"].as_str().is_some_and(|s| !s.is_empty()))
+        .find(|d| has_site(d) && !collected(d))
+        .or_else(|| out.detectors.iter().find(has_site))
     {
         let site = hit["site"].as_str().unwrap_or("");
         let held = hit["sites"][0]["count"]
@@ -5458,12 +5511,20 @@ pub fn attention_lines(
             .findings()
             .find(|f| f.site.as_deref() == Some(site))
             .map_or(String::new(), |f| format!(", finding {}", f.id));
-        lines.push(clip(
-            &format!(
+        let kind = hit["kind"].as_str().unwrap_or("");
+        let text = match (hit["lib"].as_str().unwrap_or(""), kind) {
+            ("python", KIND_RESOURCE_WARNING) => format!(
+                "READ THE DETECTOR HIT: an unclosed object made at {site} was closed by the collector: a missing close, not retained memory; check the os.fds column{finding}"
+            ),
+            ("python", KIND_RESOURCE_WARNING_EXIT) => format!(
+                "READ THE DETECTOR HIT: an unclosed object made at {site} was still alive at exit: read what holds it{finding}"
+            ),
+            ("node", _) => format!(
                 "READ THE DETECTOR HIT: listeners pile up at {site}{held}{finding}; dla trend {first_series} shows the rising column"
             ),
-            160,
-        ));
+            (lib, _) => format!("READ THE DETECTOR HIT: {lib} reported {site}{finding}"),
+        };
+        lines.push(clip(&text, 160));
     }
     for l in &out.left_stopped {
         lines.push(clip(&format!("LEFTOVER STOPPED: {l}"), 160));
@@ -6584,6 +6645,142 @@ mod tests {
         let again = dedupe_detectors([hits.clone(), hits].concat());
         assert_eq!(again.len(), 2);
         assert_eq!(again[0]["count"], 2);
+    }
+
+    #[test]
+    fn scan_log_gives_a_python_resource_warning_its_kind_and_the_site_it_names() {
+        let re = Regex::new(r"[\w./-]+\.\w{1,4}:\d+").unwrap();
+        let text = "ResourceWarning: unclosed file made at app/io.py:12\nResourceWarning: unclosed file made at app/io.py:30 (alive at exit)\nResourceWarning: unclosed file made at no project frame (frames cut at 10)\nLEAK: ByteBuf.release() was not called\n";
+        let hits = scan_log("detect", text, &re);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[0]["site"], "app/io.py:12");
+        assert_eq!(hits[0]["kind"], "resource-warning");
+        assert_eq!(hits[1]["site"], "app/io.py:30");
+        assert_eq!(hits[1]["kind"], "resource-warning-exit");
+        // No project frame: no site (the line holds no `path:line`), still a collected object.
+        assert!(hits[2]["site"].is_null(), "{}", hits[2]);
+        assert_eq!(hits[2]["kind"], "resource-warning");
+        // A line of another library has no kind.
+        assert_eq!(hits[3]["lib"], "netty");
+        assert!(hits[3].get("kind").is_none(), "{}", hits[3]);
+        // A stock line, one printed at shutdown or a library line: no collected kind.
+        let stock = "<sys>:0: ResourceWarning: unclosed file <_io.TextIOWrapper name='a'>\n/site-packages/x/io.py:55: ResourceWarning: unclosed file <x>\n";
+        let hits = scan_log("detect", stock, &re);
+        assert_eq!(hits[0]["kind"], "resource-warning-exit", "{}", hits[0]);
+        assert!(hits[1].get("kind").is_none(), "{}", hits[1]);
+    }
+
+    #[test]
+    fn only_the_python_detector_pass_gets_dla_detect() {
+        let mut m = super::tests_support::manifest();
+        assert_eq!(detect_pass_env(&m), vec![("DLA_DETECT", "1".to_owned())]);
+        m.runtime = dla_core::runtime::Runtime::Node;
+        assert!(detect_pass_env(&m).is_empty());
+    }
+
+    #[test]
+    fn only_a_python_test_loop_with_alloc_gets_trace_after() {
+        use dla_core::{harness::HarnessMode, runtime::Runtime};
+        let alloc = CaptureSet {
+            alloc: true,
+            ..CaptureSet::default()
+        };
+        let mut m = super::tests_support::manifest();
+        m.mode = HarnessMode::Driver;
+        m.tools = vec![dla_core::harness::PYTEST_TOOL.to_owned()];
+        assert!(trace_after(&m, true, &alloc));
+        // Not a capture run, or no allocation profiles asked for.
+        assert!(!trace_after(&m, false, &alloc));
+        assert!(!trace_after(&m, true, &CaptureSet::default()));
+        let heap = CaptureSet {
+            heap: true,
+            ..CaptureSet::default()
+        };
+        assert!(!trace_after(&m, true, &heap));
+        // The non-heap record needs the creation sites from the first unit.
+        let both = CaptureSet {
+            alloc: true,
+            nonheap: true,
+            ..CaptureSet::default()
+        };
+        assert!(!trace_after(&m, true, &both));
+        // A driver of the model's own, and a test loop of another runtime.
+        let mut driver = m.clone();
+        driver.tools.clear();
+        assert!(!trace_after(&driver, true, &alloc));
+        let mut jvm = m.clone();
+        jvm.runtime = Runtime::Jvm;
+        jvm.tools = vec![dla_core::harness::JUNIT_TOOL.to_owned()];
+        assert!(!trace_after(&jvm, true, &alloc));
+    }
+
+    #[test]
+    fn a_python_detector_hit_is_worded_by_its_kind_and_node_keeps_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        let m = super::tests_support::manifest();
+        let executed = dir.path().join("executed-S1.json");
+        fs::write(&executed, json!({"kind": "none", "note": "x"}).to_string()).unwrap();
+        let line_for = |hit: Value| -> String {
+            let out = RunOutput {
+                series: vec!["S1".into()],
+                points: 9,
+                modes: vec![KeyMode::Fresh],
+                exits: vec![("p1-fresh".into(), None)],
+                detectors: vec![hit],
+                ..RunOutput::default()
+            };
+            attention_lines(&m, &out, 9, &ledger, &executed)
+                .into_iter()
+                .find(|l| l.starts_with("READ THE DETECTOR HIT"))
+                .unwrap_or_default()
+        };
+        let collected = line_for(
+            json!({"lib": "python", "kind": "resource-warning", "text": "x", "site": "app/io.py:12"}),
+        );
+        assert!(
+            collected.contains("app/io.py:12")
+                && collected.contains("missing close")
+                && collected.contains("os.fds")
+                && !collected.contains("listeners"),
+            "{collected}"
+        );
+        let exit = line_for(
+            json!({"lib": "python", "kind": "resource-warning-exit", "text": "x", "site": "app/io.py:12"}),
+        );
+        assert!(
+            exit.contains("alive at exit") && !exit.contains("missing close"),
+            "{exit}"
+        );
+        // A collected hit first and an exit hit second: the exit hit leads.
+        let out = RunOutput {
+            series: vec!["S1".into()],
+            points: 9,
+            modes: vec![KeyMode::Fresh],
+            exits: vec![("p1-fresh".into(), None)],
+            detectors: vec![
+                json!({"lib": "python", "kind": "resource-warning", "text": "a", "site": "a.py:12"}),
+                json!({"lib": "python", "kind": "resource-warning-exit", "text": "b", "site": "b.py:30"}),
+            ],
+            ..RunOutput::default()
+        };
+        let both = attention_lines(&m, &out, 9, &ledger, &executed)
+            .into_iter()
+            .find(|l| l.starts_with("READ THE DETECTOR HIT"))
+            .unwrap_or_default();
+        assert!(
+            both.contains("b.py:30") && both.contains("alive at exit"),
+            "{both}"
+        );
+        let other = line_for(json!({"lib": "netty", "text": "x", "site": "a/B.java:3"}));
+        assert!(
+            other.contains("netty reported a/B.java:3") && !other.contains("listeners"),
+            "{other}"
+        );
+        let node = line_for(
+            json!({"lib": "node", "text": "x", "site": "src/a.js:9", "sites": [{"site": "src/a.js:9", "count": 11}]}),
+        );
+        assert!(node.contains("listeners pile up at src/a.js:9"), "{node}");
     }
 
     #[test]

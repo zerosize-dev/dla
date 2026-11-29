@@ -118,6 +118,11 @@ pub fn list(ctx: &Ctx, a: ListArgs) -> Res<String> {
             "removers": ann.map_or(0, |a| a.removers.len()),
             "queue": qs,
         });
+        if !r.is_some_and(|r| r.eligible())
+            && let Some(text) = not_ranked_text(f, ann, r.and_then(|r| r.runtime.as_deref()))
+        {
+            e["not_ranked"] = json!(text);
+        }
         if let Some(r) = super::ledger_release::list_facts(&view, id) {
             e["release"] = r;
         }
@@ -388,6 +393,45 @@ fn executed_outcome(measured: &HolderMeasured, runtime: Option<&str>) -> String 
     }
 }
 
+/// Why a census holder is not ranked, in words: what the census read, and what to run if the
+/// reader doubts it. `None` for a finding the ranking takes.
+fn not_ranked_text(
+    f: &Finding,
+    ann: Option<&dla_core::ledger::Annotation>,
+    runtime: Option<&str>,
+) -> Option<String> {
+    let u = rank::unranked(f, ann)?;
+    let place = f
+        .owner
+        .as_deref()
+        .filter(|o| !o.is_empty())
+        .or(f.site.as_deref())
+        .unwrap_or("its holder");
+    let lang = runtime.map_or_else(String::new, |rt| format!(" --lang {rt}"));
+    let doubt = format!(
+        "If you doubt it: dla harness gen{lang} --driver --probe {}",
+        f.id
+    );
+    Some(match u {
+        rank::Unranked::OtherOs => {
+            let os = ann.and_then(|a| a.facts.other_os.as_ref())?;
+            format!(
+                "runs only on {} ({}); this run is on {}: run the project's tests or a driver on {} to measure it",
+                os.only_on.join(" and "),
+                os.signal,
+                os.host,
+                os.only_on.join(" or ")
+            )
+        }
+        rank::Unranked::Replaced => format!(
+            "every write replaces the whole value of {place}, none reads the old one and nothing else holds it, so it cannot accumulate: not ranked. {doubt}"
+        ),
+        rank::Unranked::Scoped => format!(
+            "{place} is set and reset on every path that writes it (the value is taken away in a finally): not ranked. {doubt}"
+        ),
+    })
+}
+
 /// The remedy `close-rest` builds from a finding's history.
 fn default_remedy(
     f: &Finding,
@@ -403,6 +447,10 @@ fn default_remedy(
         .filter(|o| !o.is_empty())
         .or(f.site.as_deref())
         .unwrap_or("its holder");
+    // A holder the census alone leaves out of the queue: the reason is the remedy.
+    if let Some(text) = not_ranked_text(f, view.ledger.annotation(&f.id), runtime) {
+        return text;
+    }
     let targeted = ix.targeted_in(&f.id);
     if targeted.is_empty() {
         let lang = runtime.map_or_else(String::new, |rt| format!(" --lang {rt}"));
@@ -632,14 +680,13 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
         }
         // One flat run of one driver settled it and a second look with a different driver is
         // still to come: while the first pass has candidates pending, the queue is open, and
-        // room is left under `SECOND_LOOK_MAX`, it is not closed (the first pass would end,
+        // room is left (`Index::second_look_room`, counted in targets), it is not closed (the first pass would end,
         // find no candidate, and never offer the second look).
         if let (Some(q), Some(rt)) = (q, runtime.as_deref())
             && q.open()
             && !q.pending.is_empty()
             && matches!(ix.second_look(&f.id), queue::SecondLook::Awaiting(_))
-            && second_left.get(rt).copied().unwrap_or(0)
-                < queue::SECOND_LOOK_MAX.saturating_sub(ix.second_looks_used(rt)) * queue::FOCUS_MAX
+            && second_left.get(rt).copied().unwrap_or(0) < ix.second_look_room(rt)
         {
             *second_left.entry(rt.to_owned()).or_default() += 1;
             left.push((
@@ -677,6 +724,10 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
         };
         let reason = if measured {
             UnresolvedReason::Inconclusive
+        } else if rank::unranked(f, view.ledger.annotation(&f.id)) == Some(rank::Unranked::OtherOs)
+        {
+            // Code for another system: the system, not the code, stopped the measurement.
+            UnresolvedReason::EnvUnavailable
         } else if q.is_some_and(|q| q.closed == Some(Closed::Floor)) {
             // The queue closed because the budget reached the floor: that is what time_budget says.
             UnresolvedReason::TimeBudget
@@ -773,6 +824,7 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
                     "not_exercised": by_reason(UnresolvedReason::NotExercised),
                     "inconclusive": by_reason(UnresolvedReason::Inconclusive),
                     "time_budget": by_reason(UnresolvedReason::TimeBudget),
+                    "env_unavailable": by_reason(UnresolvedReason::EnvUnavailable),
                     "left_open": left.len(),
                     "missed_once_no_focus_harness": missed_once,
                     "ids": ids.join(","),
@@ -800,6 +852,7 @@ pub fn close_rest(ctx: &Ctx, a: CloseRestArgs) -> Res<Value> {
             "not_exercised": by_reason(UnresolvedReason::NotExercised),
             "inconclusive": by_reason(UnresolvedReason::Inconclusive),
             "time_budget": by_reason(UnresolvedReason::TimeBudget),
+            "env_unavailable": by_reason(UnresolvedReason::EnvUnavailable),
         },
         "missed_once_no_focus_harness": missed_once,
         "left_open": left.len(),

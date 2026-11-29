@@ -62,6 +62,7 @@ def _kill_budget(checkpoints_left):
 def setup():
     """Build the objects under test once, before the first round."""
     # A target read from an instance attribute needs one live owner object at the checkpoints: build it in setup or keep it in the state the units share.
+    # A target on an object that exists only while two ends are connected (a session, a connection, a transport): build the connected pair in setup the way the project's tests do, keep it open to the last checkpoint, send one request per unit. Async code: one daemon thread that owns an event loop (references/python.md, Connected pairs).
     # DLA-HOOK setup: import the project modules and construct the services/caches/pools the workload needs; keep them in _state (or module globals) for unit()
     raise NotImplementedError("DLA-HOOK setup has not been filled in")
 
@@ -108,6 +109,7 @@ def unit(i, key):
     """One unit of work for `key` (i is the 1-based unit number)."""
     # Choices: `dla_choice(key, slot, n)` is choice number `slot` of `n` options, taken from the digits of `key` in mixed radix (all combinations of the slots occur within n1*n2*... keys).
     # Write the unit as choices (depth, which object gets the ending call, when intermediates are released, the order of releases, success or failure), not as one fixed sequence.
+    # Per-connection targets: vary the connection with dla_choice (long-lived pair, short pair closed, short pair dropped).
     # DLA-HOOK unit: perform exactly one unit of the workload for this key (derive request ids/names/payloads from key so a repeated key reproduces an earlier request)
     raise NotImplementedError("DLA-HOOK unit has not been filled in")
 

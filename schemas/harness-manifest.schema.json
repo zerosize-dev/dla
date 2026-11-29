@@ -698,7 +698,7 @@
           ]
         },
         {
-          "description": "A Python attribute path such as `ReportBuilder.category_totals`.",
+          "description": "A Python attribute path such as `ReportBuilder.category_totals`. When the class does not\nhold the last name as a value (a field its base class or decorator moved to the\ninstances), the probe reads the field from the live instances of the class instead.",
           "type": "object",
           "properties": {
             "kind": {

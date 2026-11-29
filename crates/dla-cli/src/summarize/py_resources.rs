@@ -273,7 +273,7 @@ impl Adapter for PyResources {
                 limitations: vec![
                     "a thread's or task's site is the project frame that created it, not the frame it runs in; a task has a site only when asyncio ran in debug mode (the agent turns it on)".into(),
                     "thread names are shown only as a plain pattern with digit runs replaced by *; any other name is a shape".into(),
-                    "ResourceWarning counts are cumulative (a warning is raised when an unclosed object is collected) and their site is where the object was allocated".into(),
+                    "ResourceWarning counts are cumulative (a warning is raised when an unclosed object is collected) and their site is where the object was allocated; a warning before exit means the object was collected: a missing close, not retained memory; a warning at exit means it was held until shutdown".into(),
                     "the files are ordered as given; each is one point".into(),
                 ],
             },

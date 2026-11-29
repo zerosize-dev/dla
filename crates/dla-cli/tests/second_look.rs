@@ -484,3 +484,93 @@ fn close_rest_leaves_the_flat_candidates_for_their_second_look() {
     assert_eq!(out["closed"], 1, "{out}");
     assert_eq!(out["left"].as_array().unwrap().len(), 5, "{out}");
 }
+
+/// The room of the second look counts targets, not harnesses: three second-look harnesses of
+/// one target each leave room for six more candidates, so the three flat candidates no harness
+/// declares yet still wait for their look, and `close-rest` does not close them.
+#[test]
+fn second_look_room_counts_targets_and_close_rest_leaves_the_waiting_candidates() {
+    let r = Run::new();
+    r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    r.fill("H1", 0, "first");
+    let ran = r.ok(&["harness", "run", "H1", "--mode", "both"]);
+    let s1 = ran["summary"]["series"][0].as_str().unwrap().to_owned();
+    let trend = r.ok(&["trend", &s1]);
+    set_verdicts(&r, trend["trend"].as_str().unwrap(), "executed");
+    // Three second-look harnesses of one target each.
+    for h in ["H2", "H3", "H4"] {
+        let g = r.ok(&[
+            "harness", "gen", "--lang", "python", "--driver", "--next", "1",
+        ]);
+        let m: Value = serde_json::from_str(
+            &fs::read_to_string(r.run_dir.join(format!("harness/{h}/harness.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m["purpose"], "second-look", "{g}");
+        assert_eq!(m["targets"].as_array().unwrap().len(), 1, "{m}");
+    }
+    // All six candidates still wait: three are in those harnesses, three have room to follow.
+    let st = r.ok(&["run", "status"]);
+    assert_eq!(st["queue"]["python"]["pending"], 6, "{st}");
+    let out = r.ok(&["ledger", "close-rest"]);
+    assert_eq!(out["closed"], 0, "{out}");
+    // The next batch takes the three that no harness declares.
+    let g = r.ok(&["harness", "gen", "--lang", "python", "--driver", "--next"]);
+    let m: Value = serde_json::from_str(
+        &fs::read_to_string(r.run_dir.join("harness/H5/harness.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(m["targets"].as_array().unwrap().len(), 3, "{g}");
+}
+
+/// While the first pass still has candidates pending, the flat candidates that wait for their
+/// second look are not closed by `close-rest` as long as room is left. The room counts targets:
+/// three second-look harnesses of one target each leave room for six more, where counting
+/// harnesses left none and closed all three.
+#[test]
+fn close_rest_keeps_flat_candidates_for_the_room_of_targets_not_harnesses() {
+    let r = Run::new();
+    // The first batch holds five of the six: the sixth is first-pass work, pending.
+    r.ok(&[
+        "harness", "gen", "--lang", "python", "--driver", "--next", "5",
+    ]);
+    r.fill("H1", 0, "first");
+    let ran = r.ok(&["harness", "run", "H1", "--mode", "both"]);
+    let s1 = ran["summary"]["series"][0].as_str().unwrap().to_owned();
+    let trend = r.ok(&["trend", &s1]);
+    set_verdicts(&r, trend["trend"].as_str().unwrap(), "executed");
+    // Three second-look harnesses of one target each (F1 to F3), never run. F1 to F5 were read
+    // flat by the one driver and wait for a second look that cannot start while the first pass
+    // has F6 pending.
+    let ids: Vec<String> = (1..=6)
+        .map(|i| {
+            r.list()
+                .into_iter()
+                .find(|l| l["site"] == format!("shop/m{i}.py:1").as_str())
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let hdir = r.run_dir.join("harness");
+    for (k, h) in ["H2", "H3", "H4"].iter().enumerate() {
+        let to = hdir.join(h);
+        fs::create_dir_all(&to).unwrap();
+        for e in fs::read_dir(hdir.join("H1")).unwrap().flatten() {
+            if e.path().is_file() {
+                fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+        let mut m: Value =
+            serde_json::from_str(&fs::read_to_string(to.join("harness.json")).unwrap()).unwrap();
+        m["id"] = (*h).into();
+        m["purpose"] = "second-look".into();
+        m["targets"] = Value::Array(vec![ids[k].clone().into()]);
+        fs::write(to.join("harness.json"), m.to_string()).unwrap();
+    }
+    let st = r.ok(&["run", "status"]);
+    assert_eq!(st["queue"]["python"]["pending"], 1, "{st}");
+    let out = r.ok(&["ledger", "close-rest"]);
+    assert_eq!(out["closed"], 0, "{out}");
+}

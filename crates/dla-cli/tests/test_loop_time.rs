@@ -176,9 +176,24 @@ fn a_capture_run_ends_by_itself_inside_the_command_time_with_its_profiles_and_th
         .iter()
         .find(|a| a.starts_with("SHORTENED TO FIT 40 s"))
         .unwrap_or_else(|| panic!("{cap}"));
+    // The capture run traces late: the loop runs the warm-up untraced, and the rounds are cut
+    // no lower than the warm-up (at least one round) plus the 3 traced rounds the capture needs.
+    // The warm-up is read from the harness's own manifest, so the test does not guess it.
+    let warmup = fs::read_dir(project.join(".dla"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("harness/H1/harness.json"))
+        .find(|p| p.is_file())
+        .map(|p| {
+            let m: Value = serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
+            m["warmup"].as_u64().unwrap()
+        })
+        .expect("the manifest of H1");
+    let floor = warmup.max(1) + 3;
+    let expected = format!("rounds 9 to {floor}");
     assert!(
-        shortened.contains("rounds 9 to 3") && shortened.len() <= 160,
-        "{shortened}"
+        shortened.contains(&expected) && shortened.len() <= 160,
+        "{expected}: {shortened}"
     );
     assert!(
         lines

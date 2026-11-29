@@ -1075,17 +1075,37 @@ fn unread_field_probe(
             } => (
                 format!("{package_dir}.{type_name}.{field}"),
                 type_name.clone(),
-                &p.target,
+                p.target.clone(),
             ),
-            ProbeTarget::PyInstance {
-                module,
-                qualname,
-                attr,
-            } => (
-                format!("{module}.{qualname}.{attr}"),
-                qualname.rsplit('.').next().unwrap_or(qualname).to_owned(),
-                &p.target,
-            ),
+            ProbeTarget::PyInstance { .. } | ProbeTarget::PyAttr { .. } => {
+                let (module, class, attr) = p.target.instance_shape()?;
+                let path = format!("{module}.{class}.{attr}");
+                let short = class.rsplit('.').next().unwrap_or(class).to_owned();
+                // A `py-attr` that read the class has its own readers: only one the agent read
+                // from the live instances (and found none, or did not index) is told here.
+                if matches!(p.target, ProbeTarget::PyAttr { .. }) {
+                    let prefix = format!("probe {path}: ");
+                    let instance_said = series
+                        .limitations
+                        .iter()
+                        .filter_map(|l| l.strip_prefix(&prefix))
+                        .any(|w| {
+                            w.starts_with(dla_core::harness::PY_NO_INSTANCE_MARK)
+                                || w.starts_with(dla_core::harness::PY_INSTANCE_UNBUILT_MARK)
+                        });
+                    if !instance_said {
+                        return None;
+                    }
+                    let as_instance = ProbeTarget::PyInstance {
+                        module: module.to_owned(),
+                        qualname: class.to_owned(),
+                        attr: attr.to_owned(),
+                    };
+                    (path, short, as_instance)
+                } else {
+                    (path, short, p.target.clone())
+                }
+            }
             _ => return None,
         };
         if p.finding.as_ref() != Some(&root) && p.finding.as_ref() != Some(&finding.id) {
@@ -1102,7 +1122,7 @@ fn unread_field_probe(
         Some(format!(
             "size probe {} ({path}) of {root} has no readings ({why}), so the whole-process columns decide in its place, and a container that grows in steps reads flat between two steps there: the result cannot favour non-leak; {} and run again",
             p.id,
-            dla_core::harness::not_wired_remedy(target, &type_name)
+            dla_core::harness::not_wired_remedy(&target, &type_name)
         ))
     })
 }
@@ -5245,6 +5265,41 @@ mod tests {
         assert!(note.contains("P1 (health.Server.statusMap)"), "{note}");
         assert!(note.contains("keep an instance of Server alive"), "{note}");
         assert!(note.contains("cannot favour non-leak"), "{note}");
+        assert!(!note.contains("dlaTrack"), "{note}");
+    }
+
+    // A `py-attr` the agent read from the live instances (its class does not hold the value) and
+    // found none to read is told like an instance probe: keep an instance alive. One that read
+    // the class has its own readers and is not told here.
+    #[test]
+    fn a_python_attr_read_from_the_instances_with_no_instance_says_keep_an_instance_alive() {
+        let f = Finding::candidate(
+            FindingId::new(3),
+            dla_core::Origin::parse("residual").unwrap(),
+            vec![],
+        );
+        let mut m = go_field_manifest("F3");
+        m.probes[0].target = dla_core::harness::ProbeTarget::PyAttr {
+            module: "health".into(),
+            qualname: "Server.statusMap".into(),
+        };
+        let mut s = series(&[]);
+        assert!(unread_field_probe(&m, &s, &f).is_none(), "no word, no note");
+        s.limitations.push(
+            "probe health.Server.statusMap: attribute path failed at 'Server': the class cannot be found"
+                .to_owned(),
+        );
+        assert!(
+            unread_field_probe(&m, &s, &f).is_none(),
+            "a class read has its own readers"
+        );
+        s.limitations.push(
+            "probe health.Server.statusMap: no live instance of health.Server at this checkpoint: nothing measured"
+                .to_owned(),
+        );
+        let note = unread_field_probe(&m, &s, &f).unwrap();
+        assert!(note.contains("P1 (health.Server.statusMap)"), "{note}");
+        assert!(note.contains("keep an instance of Server alive"), "{note}");
         assert!(!note.contains("dlaTrack"), "{note}");
     }
 

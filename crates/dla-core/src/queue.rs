@@ -348,6 +348,8 @@ pub struct Index {
     runtime: BTreeMap<String, String>,
     /// The second-look harnesses (any state) of each runtime.
     second_looks: BTreeMap<String, Vec<String>>,
+    /// The number of targets the second-look harnesses of each runtime declare (any state).
+    second_look_targets: BTreeMap<String, usize>,
     /// The test-loop harnesses (any state).
     test_loops: std::collections::BTreeSet<String>,
     /// The findings a test-loop harness declared, run or not.
@@ -408,6 +410,9 @@ impl Index {
                     .entry(m.runtime.as_str().to_owned())
                     .or_default()
                     .push(h.clone());
+                *ix.second_look_targets
+                    .entry(m.runtime.as_str().to_owned())
+                    .or_default() += m.targets.len();
             }
             for t in &m.targets {
                 ix.declared_by.entry(t.clone()).or_default().push(h.clone());
@@ -708,6 +713,19 @@ impl Index {
         self.second_looks.get(runtime).map_or(0, Vec::len)
     }
 
+    /// How many more candidates of `runtime` a second look can take: the room of
+    /// [`SECOND_LOOK_MAX`] harnesses of [`FOCUS_MAX`] targets, less the targets the second-look
+    /// harnesses of the runtime already declare. It counts targets, not harnesses: a focus batch
+    /// of one or two targets must not use up the room of three.
+    pub fn second_look_room(&self, runtime: &str) -> usize {
+        (SECOND_LOOK_MAX * FOCUS_MAX).saturating_sub(
+            self.second_look_targets
+                .get(runtime)
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
     /// The verdict a second-look harness read for `id`, when one has run and its trend was read.
     pub fn second_look_verdict(&self, id: &FindingId) -> Option<Verdict> {
         self.declared
@@ -960,7 +978,8 @@ pub struct Batch {
     /// batch only).
     pub siblings: BTreeMap<FindingId, FindingId>,
     /// True for a focus batch: the best-ranked pending candidate was one that a harness
-    /// missed, so the batch is that candidate and at most [`FOCUS_MAX`] - 1 more missed ones.
+    /// missed, so the batch is that candidate and at most [`FOCUS_MAX`] - 1 more missed ones
+    /// that one driver can reach with it (same owner, or same file or directory and lifetime).
     pub focus: bool,
     /// Go: the package directory of the batch.
     pub package: Option<String>,
@@ -973,8 +992,9 @@ pub struct Batch {
 /// candidates of that directory are taken from.
 ///
 /// When the best-ranked candidate is one that was missed, the batch is a FOCUS batch: it,
-/// then up to two more missed ones (same owner first, then same file, then next by rank),
-/// no siblings and no fresh candidates. Otherwise it is the broad batch of fresh candidates
+/// then up to two more missed ones that one driver can reach together (same owner first, then
+/// the same file and kind of lifetime, then the same directory and kind of lifetime; anything
+/// else is not taken, so a batch has one to three targets), no siblings and no fresh candidates. Otherwise it is the broad batch of fresh candidates
 /// only: the first `head`, then their same-owner siblings. A missed candidate is never put
 /// into a broad batch again. A Go batch is one package.
 pub fn choose_batch<V>(
@@ -1013,20 +1033,39 @@ pub fn choose_batch<V>(
                 .and_then(|f| f.site.as_deref())
                 .and_then(|s| s.rsplit_once(':').map(|(f, _)| f.to_owned()))
         };
+        // The directory of the file: the stand-in for "the same entry path", which the queue
+        // cannot ask the callers index for.
+        let dir = |id: &FindingId| {
+            file(id).map(|f| {
+                f.rsplit_once('/')
+                    .map_or(String::new(), |(d, _)| d.to_owned())
+            })
+        };
+        let life = |id: &FindingId| {
+            of(id).map(|(f, a)| rank::lifetime_of(f, a.and_then(|a| a.facts.lifetime)))
+        };
         let first_file = file(first);
+        let first_dir = dir(first);
+        let first_life = life(first);
+        // One driver reaches a candidate of the same owner, or one that lives as long and sits
+        // in the same file or directory. Anything else is not taken: a mixed batch is a driver
+        // that reaches none of them.
         let mut ranked_pool: Vec<(u8, &FindingId)> = pool
             .iter()
-            .map(|c| {
+            .filter_map(|c| {
                 let same_owner =
                     matches!((of(first), of(c)), (Some(a), Some(b)) if rank::same_owner(a, b));
+                let same_life = first_life.is_some() && life(c) == first_life;
                 let class = if same_owner {
                     0
-                } else if first_file.is_some() && file(c) == first_file {
+                } else if same_life && first_file.is_some() && file(c) == first_file {
                     1
-                } else {
+                } else if same_life && first_dir.is_some() && dir(c) == first_dir {
                     2
+                } else {
+                    return None;
                 };
-                (class, *c)
+                Some((class, *c))
             })
             .collect();
         // Stable: inside a class the rank order stays.
@@ -1335,7 +1374,6 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
             let mut second: BTreeMap<FindingId, Miss> = BTreeMap::new();
             if view.state.queue && budget.is_some() && !blocked {
                 let first_pass_over = pending.is_empty();
-                let used = ix.second_looks.get(&runtime).map_or(0, Vec::len);
                 let in_flight_second = |id: &FindingId| {
                     ix.declared_by.get(id).is_some_and(|hs| {
                         hs.iter().any(|h| {
@@ -1344,7 +1382,7 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
                         })
                     })
                 };
-                let mut room = SECOND_LOOK_MAX.saturating_sub(used) * FOCUS_MAX;
+                let mut room = ix.second_look_room(&runtime);
                 let threads_first = open_ones
                     .iter()
                     .filter(|r| ix.is_thread_keyed(&r.id))
@@ -1553,7 +1591,7 @@ pub const NO_COVERAGE: &str = "the run has no coverage data, so whether its code
 pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
     let _ = run_id;
     let focus = if q.focus && q.missed.is_empty() && !q.second.is_empty() {
-        " The next batch is a second look: one flat run of one driver settled these candidates, and budget is left, so they get a harness of their own (3 targets at most) with a different driver (other call orders, objects derived from derived objects, failing and cancelling paths, overlapping lifetimes) and a VARIES.txt line per target; `dla harness run` refuses hooks equal to an earlier harness's.".to_owned()
+        " The next batch is a second look: one flat run of one driver settled these candidates, and budget is left, so they get a harness of their own (up to 3 targets of one owner, file or directory) with a different driver (other call orders, objects derived from derived objects, failing and cancelling paths, overlapping lifetimes) and a VARIES.txt line per target; `dla harness run` refuses hooks equal to an earlier harness's.".to_owned()
     } else if q.focus
         && !q.missed.is_empty()
         && q.missed.values().all(|m| m.verdict == Verdict::NotWired)
@@ -1570,7 +1608,7 @@ pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
             cause.advice()
         )
     } else if q.focus {
-        " The next batch is a focus batch: the best-ranked pending candidate was missed by an earlier harness, so it gets a harness of its own (at most 3 targets, no siblings); a target no driver can reach is given up only with a reason: dla ledger resolve <F> --as unresolved --reason env_unavailable --remedy \"<what it needs>\".".to_owned()
+        " The next batch is a focus batch: the best-ranked pending candidate was missed by an earlier harness, so it gets a harness of its own (up to 3 targets of one owner, file or directory, no siblings). Build both ends of a connection in the driver the way the project's own tests do. env_unavailable on a finding is accepted only after a run of a harness that declared it failed; a target your unit ran and whose code did not run is settled as not reached after this harness.".to_owned()
     } else {
         String::new()
     };
@@ -3742,6 +3780,100 @@ mod tests {
             ReportFacts::of(&view).unwrap().line().unwrap(),
             "2 of 2 ranked candidates targeted in 2 harnesses: executed 2; 0 not targeted; second look 2 (grew 0)"
         );
+    }
+
+    /// A view of findings `(owner, site, lifetime)` numbered from F1, all census holders of
+    /// python with one writer each, for the choice of a batch.
+    fn batch_view(
+        findings: &[(&str, &str, crate::census::Lifetime)],
+    ) -> (tempfile::TempDir, RunView) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = RunState::init("/p", None, 3600, None, now_utc()).unwrap();
+        st.save(dir.path()).unwrap();
+        let mut l = Ledger::create(dir.path()).unwrap();
+        l.add_evidence(evidence("python")).unwrap();
+        for (i, (owner, site, life)) in findings.iter().enumerate() {
+            let n = u32::try_from(i + 1).unwrap();
+            let mut nf = NewFinding::new(
+                Origin::parse("census").unwrap(),
+                vec![crate::EvidenceId::new(1)],
+            );
+            nf.owner = Some((*owner).to_owned());
+            nf.site = Some((*site).to_owned());
+            l.add_finding(nf).unwrap();
+            l.annotate_record(crate::FindingAnnotation {
+                writers: vec![format!("{site}9")],
+                facts: crate::census::HolderFacts {
+                    lifetime: Some(*life),
+                    ..Default::default()
+                },
+                ..crate::FindingAnnotation::new(FindingId::new(n))
+            })
+            .unwrap();
+        }
+        let view = RunView::load(dir.path()).unwrap();
+        (dir, view)
+    }
+
+    // A focus batch holds the first missed candidate and only those that one driver reaches
+    // with it: the same owner, then the same file and kind of lifetime, then the same directory
+    // and kind of lifetime. A candidate of another lifetime or another directory is not taken,
+    // whatever its rank.
+    #[test]
+    fn a_focus_batch_holds_only_targets_one_driver_reaches() {
+        use crate::census::Lifetime::{Object, Process};
+        let (_d, view) = batch_view(&[
+            ("pkg.a.Session.pending", "pkg/a.py:3", Object), // F1: the first
+            ("pkg.a.Util.table", "pkg/a.py:20", Process),    // F2: same file, Process
+            ("pkg.d.Reg.items", "pkg/d.py:1", Process),      // F3: same directory, Process
+            ("other.c.X.y", "other/c.py:1", Object),         // F4: other directory, Object
+            ("pkg.b.Z.y", "pkg/b.py:4", Object),             // F5: same directory, Object
+            ("pkg.a.Other.v", "pkg/a.py:30", Object),        // F6: same file, Object
+            ("pkg.a.Session.other", "pkg/a.py:9", Object),   // F7: same owner
+        ]);
+        let ids: Vec<FindingId> = (1..=7).map(FindingId::new).collect();
+        let missed: BTreeMap<FindingId, ()> = ids.iter().map(|f| (f.clone(), ())).collect();
+        let free: Vec<&FindingId> = ids.iter().collect();
+        let pick = |free: &[&FindingId]| -> Vec<String> {
+            let b = choose_batch(&view, free, &missed, 8, None, false);
+            assert!(b.focus && b.siblings.is_empty(), "{b:?}");
+            b.ids.iter().map(ToString::to_string).collect()
+        };
+        // The same owner first (F7), then the same file and lifetime (F6), never F2 to F4.
+        assert_eq!(pick(&free), ["F1", "F7", "F6"]);
+        // Without those, the same directory and lifetime (F5) fills the batch; the Process
+        // candidates of the same directory and the other directory stay out.
+        let rest: Vec<&FindingId> = [1, 2, 3, 4, 5].iter().map(|n| &ids[*n - 1]).collect();
+        assert_eq!(pick(&rest), ["F1", "F5"]);
+        // Nothing that one driver reaches with the first: a batch of one.
+        let alone: Vec<&FindingId> = [1, 2, 3, 4].iter().map(|n| &ids[*n - 1]).collect();
+        assert_eq!(pick(&alone), ["F1"]);
+    }
+
+    // The room a second look has counts targets, not harnesses: a focus batch of one target
+    // used to use up the room of three, and candidates admitted for a second look were never
+    // looked at.
+    #[test]
+    fn second_look_room_counts_targets_not_harnesses() {
+        let (run, _) = Run::new(3);
+        let none = Index::of(&run.reload());
+        assert_eq!(none.second_look_room("python"), SECOND_LOOK_MAX * FOCUS_MAX);
+        // Three second-look harnesses of one target each leave room for six more.
+        for (h, n) in [("H1", 1), ("H2", 2), ("H3", 3)] {
+            let mut m = manifest(h, &[n], true);
+            m.purpose = Some(crate::harness::HarnessPurpose::SecondLook);
+            run.harness(&m);
+        }
+        let ix = Index::of(&run.reload());
+        assert_eq!(ix.second_looks_used("python"), 3);
+        assert_eq!(ix.second_look_room("python"), 6);
+        // Another runtime has all of its room.
+        assert_eq!(ix.second_look_room("go"), SECOND_LOOK_MAX * FOCUS_MAX);
+        // A full harness of three targets takes three.
+        let mut m = manifest("H4", &[1, 2, 3], true);
+        m.purpose = Some(crate::harness::HarnessPurpose::SecondLook);
+        run.harness(&m);
+        assert_eq!(Index::of(&run.reload()).second_look_room("python"), 3);
     }
 
     #[test]
