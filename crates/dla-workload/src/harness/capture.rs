@@ -281,6 +281,11 @@ pub fn select_points(total: u32, warmup: u32, want: u32) -> BTreeSet<u32> {
     set
 }
 
+/// True for the half-written file of the Python agent (`py-<n>.<what>.json.tmp`).
+fn is_agent_tmp(name: &str) -> bool {
+    name.starts_with("py-") && name.ends_with(".json.tmp")
+}
+
 /// What a file in a capture directory is: kind, sequence number and role.
 pub fn classify(name: &str) -> Option<(CaptureKind, u32, &'static str)> {
     let seq_of = |prefix: &str, suffix: &str| -> Option<u32> {
@@ -519,6 +524,12 @@ pub fn gather(
         files.sort_by_key(|e| e.file_name());
         for e in files {
             let name = e.file_name().to_string_lossy().into_owned();
+            // The Python agent writes `<file>.tmp` and renames it: a process killed between the
+            // two leaves the half file, which no reader lists and no size count sees.
+            if is_agent_tmp(&name) {
+                let _ = fs::remove_file(e.path());
+                continue;
+            }
             let Some((kind, seq, role)) = classify(&name) else {
                 continue;
             };
@@ -1346,6 +1357,30 @@ mod tests {
         );
         assert_eq!((heap.ms, heap.x, heap.bytes), (Some(42), Some(2000.0), 5));
         assert!(!label_dir.join(DIR).join("200").exists());
+    }
+
+    #[test]
+    fn gather_removes_the_half_file_a_killed_python_agent_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let label_dir = dir.path().join("p1-fresh");
+        let pid_dir = label_dir.join(DIR).join("100");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(pid_dir.join("py-3.retain.json.tmp"), b"{\"half").unwrap();
+        fs::write(pid_dir.join("py-3.alloc.json"), b"{}").unwrap();
+        let notes = AgentNotes { records: vec![] };
+        let (files, _) = gather(
+            &label_dir,
+            "h/out/p1-fresh",
+            "p1-fresh",
+            Some(100),
+            &notes,
+            None,
+            true,
+        );
+        assert!(files.iter().all(|f| !f.path.ends_with(".tmp")), "{files:?}");
+        assert!(!pid_dir.join("py-3.retain.json.tmp").exists());
+        // The finished file next to it stays.
+        assert!(pid_dir.join("py-3.alloc.json").exists());
     }
 
     #[test]

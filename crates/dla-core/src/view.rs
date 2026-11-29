@@ -440,6 +440,7 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
             WiringCause::Unrecorded,
             WiringCause::PathFailed,
             WiringCause::NoInstance,
+            WiringCause::Partial,
         ] {
             let of_cause = || {
                 q.missed

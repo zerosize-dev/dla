@@ -1218,6 +1218,21 @@ fn a_walk_the_time_limit_cut_short_names_the_time_limit_and_what_gives_it_time()
 }
 
 #[test]
+fn a_walk_the_time_limit_cut_is_a_cut_record_for_the_gate_whatever_share_it_missed() {
+    let p = Project::new();
+    // Two of the 40 kept objects were not walked: a small share, and still no complete record.
+    let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[
+ {"site":"pkg/a.py:4","blocks_first":0,"blocks_last":50,"found_tracked":40,"found_untracked":0,"kept":40,"walked":38,"not_walked":2,
+  "chains":[{"count":5,"root":{"kind":"module-global","module":"pkg.a","key":"_reg"},"steps":[{"type":"int"}]}]}],
+ "walk":{"kept":40,"walked":38,"not_walked":2,"scanned":100,"of":200,"bound_secs":10.0,"bound_why":"deadline"},
+ "limitations":[]}"#;
+    let f = p.put("in/py-1.retain.json", cut.as_bytes());
+    summarize(&p, "heap-graph", "py-retain", &[f], &[]);
+    let r = p.evidence("retention-path").pop().unwrap();
+    assert_eq!(r["result"]["walk_cut"]["not_walked"], 2, "{r}");
+}
+
+#[test]
 fn a_walk_cut_by_the_agents_own_bound_is_no_walk_cut_record_for_the_gate() {
     let p = Project::new();
     let cut = r#"{"dla_pyretain":1,"frames":1,"sites":[

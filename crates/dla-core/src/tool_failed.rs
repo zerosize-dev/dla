@@ -2,10 +2,13 @@
 //!
 //! `dla harness run --capture` leaves a run record, `harness/<H>/run-<first series>.json`, with
 //! the driver digest, the exits, the limitation lines and the capture files the run wrote. A
-//! capture item that was asked for twice with the same driver and wrote no file of a kind it
-//! needs is parked: it stays in the final gate as `tool_failed` and is no longer asked for. A
-//! later run that wrote a file, or a changed driver, asks again. Only run records are read:
-//! nothing else is kept, so an older run or a merged worker run that has no record asks again.
+//! capture item that was asked for twice with the same driver, the same mode and the same
+//! `timeout_secs` and wrote no file of a kind it needs is parked: it stays in the final gate as
+//! `tool_failed` and is no longer asked for. A later run that wrote a file, a changed driver, a
+//! changed mode or a changed `timeout_secs` asks again. A run the run deadline cut short (its
+//! record has a `partial` list) is no failure of the capture: a rerun with more time can change
+//! it. Only run records are read: nothing else is kept, so an older run or a merged worker run
+//! that has no record asks again.
 
 use std::path::Path;
 
@@ -28,10 +31,10 @@ pub fn capture_no_file_line(kind: &str) -> String {
 /// A capture the tool failed at twice with the current driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
-    /// How many trailing runs of the current driver wrote no file.
+    /// How many trailing runs of the current driver, mode and `timeout_secs` wrote no file.
     pub runs: usize,
-    /// True when one of them was killed by the time limit (an exit with no code).
-    pub cut: bool,
+    /// How many of them were killed by the time limit (an exit with no code).
+    pub cut_runs: usize,
     /// The kinds the item needs, as asked.
     pub kinds: Vec<String>,
 }
@@ -39,24 +42,33 @@ pub struct Failed {
 impl Failed {
     /// Why it failed, in a few words.
     pub fn cause(&self) -> &'static str {
-        if self.cut {
+        if self.cut_runs == 0 {
+            "ended by themselves"
+        } else if self.cut_runs >= self.runs {
             "cut at the time limit"
         } else {
-            "ended by themselves"
+            "some cut at the time limit, some ended by themselves"
         }
     }
 
-    /// The sentence that names the failure.
+    /// The sentence that names the failure and what was seen.
     pub fn text(&self, harness: &str) -> String {
-        if self.cut {
+        let seen = self.cause();
+        if self.cut_runs == 0 {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} with the same driver (cut at the time limit: a driver pace problem the model can fix)",
+                "the capture of {} wrote no file in {} runs of {harness} that {seen}",
+                self.kinds.join(","),
+                self.runs
+            )
+        } else if self.cut_runs >= self.runs {
+            format!(
+                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen}: a driver pace problem the model can fix)",
                 self.kinds.join(","),
                 self.runs
             )
         } else {
             format!(
-                "the capture of {} wrote no file in {} runs of {harness} that ended by themselves",
+                "the capture of {} wrote no file in {} runs of {harness} with the same driver, mode and timeout_secs ({seen})",
                 self.kinds.join(","),
                 self.runs
             )
@@ -67,6 +79,13 @@ impl Failed {
 /// What one run record says of a capture of the kinds an item needs.
 struct Seen {
     digest: Option<String>,
+    /// The `timeout_secs` the run was made with.
+    timeout: Option<u64>,
+    /// The key modes the run measured; a record with none is of no mode.
+    modes: Vec<String>,
+    /// The run deadline cut the run short, or a mode was not run: its record has a `partial`
+    /// list.
+    partial: bool,
     hung: bool,
     cut: bool,
     /// Needed kinds the run has the no-file line of.
@@ -100,7 +119,21 @@ fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
         })
         .count();
     let wrote = needs.iter().any(|k| files.contains(k));
+    // The key modes the run measured (`fresh`, `repeated`); `mode` is the kind of harness.
+    let modes: Vec<String> = doc
+        .get("modes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(str::to_owned))
+        .collect();
     Some(Seen {
+        timeout: doc.get("timeout_secs").and_then(Value::as_u64),
+        modes,
+        partial: doc
+            .get("partial")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
         digest: doc
             .get("driver_digest")
             .and_then(Value::as_str)
@@ -121,17 +154,34 @@ fn read_record(path: &Path, needs: &[&str]) -> Option<Seen> {
     })
 }
 
-/// Whether the capture of `needs` (kinds such as `alloc`, `heap`) of `harness` failed twice with
-/// its current driver: the newest runs that asked for a capture of those kinds, in the order of
-/// their first series number (never by file time), all have the driver digest the harness has
-/// now, have the no-file line of every needed kind and wrote no file of any. A run that wrote a
-/// file ends the count; a run with another digest or none ends it too; a run whose driver hung
-/// at its exit after all its rounds and a run that asked for no capture are skipped.
-pub fn capture_failure(run_dir: &Path, harness: &str, needs: &[&str]) -> Option<Failed> {
+/// The `timeout_secs` of the harness as it is now.
+fn current_timeout(run_dir: &Path, harness: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(HarnessManifest::path_in(run_dir, harness)).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get("timeout_secs")?
+        .as_u64()
+}
+
+/// Whether the capture of `needs` (kinds such as `alloc`, `heap`) of `harness` in `mode` failed
+/// twice with its current driver and `timeout_secs`: the newest runs that asked for a capture of
+/// those kinds, in the order of their first series number (never by file time), all have the
+/// driver digest and the `timeout_secs` the harness has now, have the no-file line of every
+/// needed kind and wrote no file of any. A run that wrote a file ends the count; a run with
+/// another digest or `timeout_secs`, or with none, ends it too; a run of another mode, a run
+/// the run deadline cut short (its `partial` list is not empty), a run whose driver hung at its
+/// exit after all its rounds and a run that asked for no capture are skipped.
+pub fn capture_failure(
+    run_dir: &Path,
+    harness: &str,
+    mode: &str,
+    needs: &[&str],
+) -> Option<Failed> {
     if needs.is_empty() {
         return None;
     }
     let current = driver_digest(run_dir, harness)?;
+    let timeout = current_timeout(run_dir, harness)?;
     let mut records: Vec<(u32, std::path::PathBuf)> =
         std::fs::read_dir(HarnessManifest::dir_in(run_dir, harness))
             .ok()?
@@ -144,7 +194,7 @@ pub fn capture_failure(run_dir: &Path, harness: &str, needs: &[&str]) -> Option<
             .collect();
     records.sort();
     let mut runs = 0;
-    let mut cut = false;
+    let mut cut_runs = 0;
     for (_, path) in records.iter().rev().take(LOOK_AT) {
         let Some(seen) = read_record(path, needs) else {
             break;
@@ -152,18 +202,21 @@ pub fn capture_failure(run_dir: &Path, harness: &str, needs: &[&str]) -> Option<
         if seen.digest.as_deref() != Some(current.as_str()) {
             break;
         }
-        if seen.hung || !seen.asked {
+        if seen.timeout != Some(timeout) {
+            break;
+        }
+        if seen.hung || seen.partial || !seen.asked || !seen.modes.iter().any(|m| m == mode) {
             continue;
         }
         if seen.wrote || seen.no_file < needs.len() {
             break;
         }
         runs += 1;
-        cut |= seen.cut;
+        cut_runs += usize::from(seen.cut);
     }
     (runs >= TWICE).then(|| Failed {
         runs,
-        cut,
+        cut_runs,
         kinds: needs.iter().map(|k| (*k).to_owned()).collect(),
     })
 }
@@ -180,6 +233,11 @@ mod tests {
         let drv = dir.path().join("harness/H1/driver");
         std::fs::create_dir_all(&drv).unwrap();
         std::fs::write(drv.join("driver.py"), body).unwrap();
+        std::fs::write(
+            dir.path().join("harness/H1/harness.json"),
+            json!({"timeout_secs": 600}).to_string(),
+        )
+        .unwrap();
         dir
     }
 
@@ -190,6 +248,9 @@ mod tests {
         files: &'a [&'a str],
         cut: bool,
         hung: bool,
+        mode: &'a str,
+        partial: &'a [&'a str],
+        timeout: u64,
     }
 
     fn rec<'a>(dir: &Path, first: u32, no_file: &'a [&'a str]) -> Rec<'a> {
@@ -200,6 +261,9 @@ mod tests {
             files: &[],
             cut: false,
             hung: false,
+            mode: "fresh",
+            partial: &[],
+            timeout: 600,
         }
     }
 
@@ -211,6 +275,10 @@ mod tests {
             "captures": r.files.iter().map(|k| json!({"kind": k})).collect::<Vec<_>>(),
             "exits": [{"label": "p1-fresh", "code": if r.cut { Value::Null } else { json!(0) }}],
             "hung_at_exit": if r.hung { json!(["p1-fresh"]) } else { json!([]) },
+            "mode": "driver",
+            "modes": [r.mode],
+            "partial": r.partial,
+            "timeout_secs": r.timeout,
         });
         let path = dir.join(format!("harness/H1/run-S{}.json", r.first));
         std::fs::write(&path, doc.to_string()).unwrap();
@@ -223,7 +291,7 @@ mod tests {
     fn one_failed_capture_run_parks_nothing() {
         let dir = run_with_driver("a");
         write(dir.path(), &rec(dir.path(), 1, &BOTH));
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
     }
 
     #[test]
@@ -233,16 +301,17 @@ mod tests {
         let mut second = rec(dir.path(), 2, &BOTH);
         second.cut = true;
         write(dir.path(), &second);
-        let f = capture_failure(dir.path(), "H1", &BOTH).unwrap();
-        assert_eq!((f.runs, f.cut), (2, true));
-        assert!(f.text("H1").contains("cut at the time limit"), "{f:?}");
+        let f = capture_failure(dir.path(), "H1", "fresh", &BOTH).unwrap();
+        assert_eq!((f.runs, f.cut_runs), (2, 1));
+        assert!(f.text("H1").contains("some cut at the time limit"), "{f:?}");
+        assert!(!f.text("H1").contains("pace problem"), "{f:?}");
         // Both runs ended by themselves: the cause says so.
         let mut second = rec(dir.path(), 2, &BOTH);
         second.cut = false;
         write(dir.path(), &second);
         write(dir.path(), &rec(dir.path(), 1, &BOTH));
-        let f = capture_failure(dir.path(), "H1", &BOTH).unwrap();
-        assert!(!f.cut);
+        let f = capture_failure(dir.path(), "H1", "fresh", &BOTH).unwrap();
+        assert_eq!(f.cut_runs, 0);
         assert!(f.text("H1").contains("ended by themselves"), "{f:?}");
     }
 
@@ -251,15 +320,15 @@ mod tests {
         let dir = run_with_driver("a");
         write(dir.path(), &rec(dir.path(), 1, &BOTH));
         write(dir.path(), &rec(dir.path(), 2, &BOTH));
-        assert!(capture_failure(dir.path(), "H1", &BOTH).is_some());
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
         // The model changed the driver: the runs are of another one.
         std::fs::write(dir.path().join("harness/H1/driver/driver.py"), "b").unwrap();
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
         // A run of the new driver that wrote a file ends the count.
         let mut ok = rec(dir.path(), 3, &BOTH);
         ok.files = &["alloc"];
         write(dir.path(), &ok);
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
     }
 
     #[test]
@@ -283,7 +352,7 @@ mod tests {
         at(&p3, 1_000);
         at(&p1, 2_000);
         at(&p2, 3_000);
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
         // The failures after the file park the item.
         let mut ok = rec(dir.path(), 1, &BOTH);
         ok.files = &["alloc"];
@@ -291,7 +360,7 @@ mod tests {
         write(dir.path(), &rec(dir.path(), 2, &BOTH));
         write(dir.path(), &rec(dir.path(), 3, &BOTH));
         at(&p1, 9_000);
-        assert!(capture_failure(dir.path(), "H1", &BOTH).is_some());
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
     }
 
     #[test]
@@ -302,14 +371,19 @@ mod tests {
             r.hung = true;
             write(dir.path(), &r);
         }
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
         // It is skipped, not a break: a failure before and one after it still make two.
         let mut r = rec(dir.path(), 2, &BOTH);
         r.hung = true;
         write(dir.path(), &r);
         write(dir.path(), &rec(dir.path(), 1, &BOTH));
         write(dir.path(), &rec(dir.path(), 3, &BOTH));
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH).unwrap().runs, 2);
+        assert_eq!(
+            capture_failure(dir.path(), "H1", "fresh", &BOTH)
+                .unwrap()
+                .runs,
+            2
+        );
     }
 
     #[test]
@@ -319,7 +393,7 @@ mod tests {
         let mut old = rec(dir.path(), 2, &BOTH);
         old.digest = None;
         write(dir.path(), &old);
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
     }
 
     #[test]
@@ -332,22 +406,22 @@ mod tests {
             r.files = &["alloc"];
             write(dir.path(), &r);
         }
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
         // Heap failed twice and allocation was never asked: no file of its kind, no line for it.
         for n in [1, 2] {
             write(dir.path(), &rec(dir.path(), n, &["heap"]));
         }
-        assert_eq!(capture_failure(dir.path(), "H1", &BOTH), None);
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
         // Both failed twice.
         for n in [1, 2] {
             write(dir.path(), &rec(dir.path(), n, &BOTH));
         }
-        assert!(capture_failure(dir.path(), "H1", &BOTH).is_some());
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
         // An item that needs one kind (allocation stacks of a Rust harness) is parked by it.
         for n in [1, 2] {
             write(dir.path(), &rec(dir.path(), n, &["alloc"]));
         }
-        assert!(capture_failure(dir.path(), "H1", &["alloc"]).is_some());
+        assert!(capture_failure(dir.path(), "H1", "fresh", &["alloc"]).is_some());
     }
 
     #[test]
@@ -359,8 +433,9 @@ mod tests {
             r.cut = true;
             write(dir.path(), &r);
         }
-        let f = capture_failure(dir.path(), "H1", &["heap"]).unwrap();
-        assert_eq!((f.runs, f.cut), (2, true));
+        let f = capture_failure(dir.path(), "H1", "fresh", &["heap"]).unwrap();
+        assert_eq!((f.runs, f.cut_runs), (2, 2));
+        assert!(f.text("H1").contains("(cut at the time limit:"), "{f:?}");
         assert_eq!(f.kinds, ["heap"]);
     }
 
@@ -374,5 +449,67 @@ mod tests {
         let p = write(dir.path(), &rec(dir.path(), 1, &["heap"]));
         let seen = read_record(&p, &["heap"]).unwrap();
         assert_eq!((seen.no_file, seen.wrote, seen.asked), (1, false, true));
+    }
+
+    #[test]
+    fn a_run_the_run_deadline_cut_short_is_no_failure_of_the_capture() {
+        let dir = run_with_driver("a");
+        for n in [1, 2] {
+            let mut r = rec(dir.path(), n, &BOTH);
+            r.cut = true;
+            r.partial =
+                &["point p1 did not finish: the limit was the time left before the run deadline"];
+            write(dir.path(), &r);
+        }
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        // It is skipped, not a break: two plain failures around it still park the item.
+        write(dir.path(), &rec(dir.path(), 1, &BOTH));
+        write(dir.path(), &rec(dir.path(), 3, &BOTH));
+        assert_eq!(
+            capture_failure(dir.path(), "H1", "fresh", &BOTH)
+                .unwrap()
+                .runs,
+            2
+        );
+    }
+
+    #[test]
+    fn runs_of_another_mode_neither_park_nor_clear_the_item_of_a_mode() {
+        let dir = run_with_driver("a");
+        for n in [1, 2] {
+            write(dir.path(), &rec(dir.path(), n, &BOTH));
+        }
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
+        // The repeated mode was never tried.
+        assert_eq!(capture_failure(dir.path(), "H1", "repeated", &BOTH), None);
+        // A file written in the other mode does not end the count of this one.
+        let mut ok = rec(dir.path(), 3, &BOTH);
+        ok.mode = "repeated";
+        ok.files = &["heap"];
+        write(dir.path(), &ok);
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
+        assert_eq!(capture_failure(dir.path(), "H1", "repeated", &BOTH), None);
+    }
+
+    #[test]
+    fn a_new_timeout_secs_asks_again() {
+        let dir = run_with_driver("a");
+        for n in [1, 2] {
+            write(dir.path(), &rec(dir.path(), n, &BOTH));
+        }
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
+        std::fs::write(
+            dir.path().join("harness/H1/harness.json"),
+            json!({"timeout_secs": 900}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        // Two failed runs at the new limit park it again.
+        for n in [3, 4] {
+            let mut r = rec(dir.path(), n, &BOTH);
+            r.timeout = 900;
+            write(dir.path(), &r);
+        }
+        assert!(capture_failure(dir.path(), "H1", "fresh", &BOTH).is_some());
     }
 }

@@ -219,8 +219,10 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   may have run): keep one instance of the class alive until the last checkpoint, built in setup or kept in the
   state the units share, then run the harness again. A flat sum over a changing set of instances says so in the
   verdict; read the range of `.instances`.
-- Limits: an object frozen with `gc.freeze` is not scanned, so once objects are frozen after instances were
-  first read no sum is written; a class made inside a function has no module-level name and is not found; an
+- Limits: an object frozen with `gc.freeze` is not scanned, so an instance among them is missing: the sum is
+  written with the line `partial read`, its growth counts, a flat sum is `not_wired` (not measured), and once
+  objects are frozen after instances were first read no sum is written; the same holds when some instances hold
+  a value with no readable length; a class made inside a function has no module-level name and is not found; an
   attribute with the same name as a class attribute is read as the class attribute; an instance of a class
   whose objects the collector does not track (a `__slots__` class with only plain values) is not in the list;
   a property or other descriptor is not read, because a probe never runs project code; a read that takes more

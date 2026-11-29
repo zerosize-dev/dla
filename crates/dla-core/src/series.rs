@@ -685,6 +685,7 @@ pub struct ColumnMeta {
 /// * `<base>@<file:line>` is a grouped counter of `<base>` tied to that site.
 /// * `probe:<target>` counts entries or reachable objects (counter, heap);
 ///   `probe:<target>.bytes` is a byte estimate (gauge, heap);
+///   `probe:<target>.reachable` is the object count of a sampled walk (a level, gauge, heap);
 ///   `probe:<target>.classes` counts the classes a probed class loader defined (counter, non-heap).
 ///   The primary column of a loader probe (`probe:<loader>`, classes plus the objects of its
 ///   own fields) is non-heap too, but its name does not say so: only the series builder, which
@@ -734,6 +735,10 @@ pub fn column_meta(name: &str) -> ColumnMeta {
     if let Some(rest) = name.strip_prefix("probe:") {
         return if rest.ends_with(".bytes") {
             meta(Bytes, Gauge, Heap, false, true)
+        } else if rest.ends_with(".reachable") {
+            // The objects a sampled walk reached: a level that is null when the walk was cut,
+            // not a count of entries.
+            meta(Count, Gauge, Heap, false, true)
         } else if rest.ends_with(".classes") {
             meta(Count, Counter, NonHeap, false, true)
         } else {
@@ -869,6 +874,11 @@ mod catalog_tests {
         );
         assert_eq!(
             column_meta("probe:shop.OrderCache.ORDERS_BY_ID.bytes").kind,
+            ColumnKind::Gauge
+        );
+        // The sampled walk's object count is a level, not a count of entries.
+        assert_eq!(
+            column_meta("probe:shop.OrderCache.ORDERS_BY_ID.reachable").kind,
             ColumnKind::Gauge
         );
         let m = column_meta("probe:quotes.PricingRules.LOADER.classes");

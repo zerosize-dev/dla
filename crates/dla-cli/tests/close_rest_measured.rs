@@ -247,3 +247,35 @@ fn a_capture_summary_with_no_column_at_the_writer_lines_adds_what_the_captures_s
         "{remedy}"
     );
 }
+
+#[test]
+fn a_retention_record_whose_walk_was_cut_is_no_capture_for_the_remedy() {
+    let (r, f1) = run_with(None);
+    let mut l = Ledger::load(&r.run_dir).unwrap();
+    l.add_evidence(NewEvidence {
+        source: Source::Artifact {
+            path: "harness/H1/out/p1-fresh/capture/1/heap-1.json".into(),
+            sha256: "0".into(),
+        },
+        tool: Tool {
+            name: dla_core::measured_holders::TOOL.into(),
+            version: "1".into(),
+        },
+        authority: Authority::Live,
+        kind: EvidenceKind::RetentionPath,
+        result: json!({"holders": [],
+            "walk_cut": {"why": "deadline", "not_walked": 3, "kept": 40, "bound_secs": 8.0}}),
+        raw: None,
+        coverage: EvidenceCoverage::default(),
+        limitations: vec![],
+        unknowns: vec![],
+    })
+    .unwrap();
+    drop(l);
+    r.ok(&["ledger", "close-rest"]);
+    let remedy = r.remedy_of(&f1);
+    assert!(
+        !remedy.contains("show no growth at its writer lines"),
+        "{remedy}"
+    );
+}

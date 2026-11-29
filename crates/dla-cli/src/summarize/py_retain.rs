@@ -1084,12 +1084,12 @@ fn retain(ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
             if holders.len() > n {
                 base.insert("more".into(), json!(holders.len() - n));
             }
-            // A walk the time limit cut, with most kept objects not walked, is no complete
-            // record: the gate keeps the capture item open for it.
+            // A walk the time limit cut, with any kept object not walked, is no complete record:
+            // the gate keeps the capture item open for it.
             if let Some(w) = f
                 .walk
                 .as_ref()
-                .filter(|w| w.bound_why.as_deref() == Some("deadline") && w.not_walked * 2 > w.kept)
+                .filter(|w| w.bound_why.as_deref() == Some("deadline") && w.not_walked > 0)
             {
                 base.insert(
                         "walk_cut".into(),

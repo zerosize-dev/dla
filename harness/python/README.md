@@ -138,8 +138,13 @@ command that measures again) instead of `not_loaded`. The agent also says `reduc
     (limitation `no live instance of <module>.<Class> at this checkpoint`), none holds the attribute, a
     property, a value with no length, a class not at module level, a read that passed `DLA_INSTANCE_SECS`
     (default 10 s: no sum is written, because a partial sum is the oldest instances and would read flat), or
-    objects frozen by `gc.freeze` after instances were first read (some may be hidden for good). The
-    limitation `instance probes: K objects are frozen (gc.freeze) ...` says so for every record. A probe kind
+    objects frozen by `gc.freeze` after instances were first read (some may be hidden for good). While any
+    object is frozen, or when some instances hold a value that is not a built-in container (a `None` is an
+    empty slot, not such a value), the sum is still written but the limitation `probe <path>: partial read:
+    ...` says it left instances out: growth of that sum counts, a flat one is `not_wired`. The walks of the
+    values of all instance probes share one more `DLA_INSTANCE_SECS` after the reads; a walk that runs out leaves `reachable` and `bytes` empty. The limitation `instance probes: K objects are frozen (gc.freeze)
+    ...` says so for every record. A module probe whose walk hit its deadline says `partial read`, never
+    `attribute path failed`, even when it read a container before the cut. A probe kind
     this agent does not know adds a limitation line.
   - `reachable`: iterative walk over `gc.get_referents` with an `id()` visited set, bounded at
     2,000,000 objects, `bytes` = sum of `sys.getsizeof`. Types, modules, code and frames are not

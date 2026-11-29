@@ -959,7 +959,14 @@ fn refuse_target_pending(
                     cause.driver_needs()
                 )
             } else {
-                "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+                if cause == dla_core::harness::WiringCause::PathFailed {
+                    format!(
+                        "a changed driver of {} that calls the code of the holder's writers, then run again; or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)",
+                        m.harness
+                    )
+                } else {
+                    "another reading of the target (a site or a count column); or an unresolved reason that says what it needs (env_unavailable, tool_missing, build_fails, privilege_declined)".to_owned()
+                }
             },
             if untracked {
                 format!(
@@ -1371,11 +1378,7 @@ fn refuse_uncaptured_residual(ctx: &Ctx, id: &OpenItemId) -> Res<()> {
             "{id} cannot be left unresolved: it is a heap residual above its threshold and no summarized capture of its largest row ({}) exists: no retention or allocation-stack summary computed from capture files under harness/{}/ was written after the first series of the driver that wrote it (a capture taken before it, or of an earlier driver, says nothing of it; a capture run that records it could not write stacks releases it){}",
             u.series.join(", "),
             u.harness,
-            if u.blind.is_some() {
-                format!("; {}", u.blind_text())
-            } else {
-                String::new()
-            }
+            u.note()
         ),
         format!(
             "a capture of {} taken for {} and its summaries (who keeps the growth), then the item resolved by what they show",

@@ -582,11 +582,15 @@ impl Index {
             .iter()
             .map(|r| r.driver_key.as_str())
             .collect();
-        // The Python path cause is the tool's: a changed driver cannot resolve a path the tool
-        // could not walk, so one run settles it (as not measured, never as "never wired").
+        // A path the tool could not walk in a run whose coverage shows the code ran is the tool's:
+        // a changed driver cannot resolve it, so that one run settles it (as not measured, never
+        // as "never wired"). Without that proof the holder may be made lazily by code the driver
+        // never called, and the normal rule asks again with a changed driver.
         let tool_cause = self.wiring_runs(id).iter().any(|r| {
-            crate::harness::WiringCause::of_detail(r.detail.as_deref().unwrap_or_default())
+            let detail = r.detail.as_deref().unwrap_or_default();
+            crate::harness::WiringCause::of_detail(detail)
                 == crate::harness::WiringCause::PathFailed
+                && detail.contains(crate::harness::WIRING_CODE_RAN_MARK)
         });
         if (wired.len() >= 2 || tool_cause) && missed.is_empty() {
             return Standing::Settled(Why::NotWired);
@@ -2836,8 +2840,17 @@ mod tests {
             &[(1, NW)],
         );
         let path_failed = "probe P1 (pkg.m.C.f) attribute path failed at 'src': AttributeError; its holder was not read";
-        // The tool could not walk the path: another driver cannot change that, so one run settles it.
+        // With no proof that the code ran (a holder made lazily by code the driver never called
+        // fails the same way), one run settles nothing: a changed driver is asked for.
         run.trend_detail("T1", "S1", &[(1, NW)], path_failed);
+        assert_eq!(Index::of(&run.reload()).standing(&f1), Standing::Pending);
+        // The coverage of the run shows the code ran: the tool could not walk the path, another
+        // driver cannot change that, so that one run settles it.
+        let proven = format!(
+            "{path_failed}; function C.f at m.py:3 was executed ({})",
+            crate::harness::WIRING_CODE_RAN_MARK
+        );
+        run.trend_detail("T1", "S1", &[(1, NW)], &proven);
         let view = run.reload();
         let ix = Index::of(&view);
         assert_eq!(ix.standing(&f1), Standing::Settled(Why::NotWired));
@@ -2848,7 +2861,7 @@ mod tests {
         let text = ReportFacts::of(&view).unwrap().targeted(&f1).unwrap();
         assert!(
             text.contains("the module loaded and the tool could not resolve the path")
-                && text.contains("no driver fix")
+                && text.contains("settles it as not measured")
                 && !text.contains("by two drivers"),
             "{text}"
         );

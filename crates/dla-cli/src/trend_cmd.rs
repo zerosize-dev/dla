@@ -831,6 +831,7 @@ fn missed_targets_entry(
         dla_core::harness::WiringCause::Unrecorded,
         dla_core::harness::WiringCause::PathFailed,
         dla_core::harness::WiringCause::NoInstance,
+        dla_core::harness::WiringCause::Partial,
     ] {
         let unwired: Vec<String> = verdicts
             .iter()

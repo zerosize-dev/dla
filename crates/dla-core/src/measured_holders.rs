@@ -419,6 +419,12 @@ pub fn scan_in(ledger: &Ledger, run_dir: Option<&Path>) -> Scan {
 }
 
 impl Scan {
+    /// Whether `harness` has a capture a reader may trust: summarized, and not a record whose walk
+    /// the time limit cut (a cut record is no holder reading, so the capture is still to be taken).
+    pub fn captured(&self, harness: &str) -> bool {
+        self.summarized.contains(harness) && !self.walk_cut.contains_key(harness)
+    }
+
     /// The holders of the project that no finding covers, in the order the records name them.
     pub fn uncovered(&self, ledger: &Ledger) -> Vec<&ProjectHolder> {
         self.project

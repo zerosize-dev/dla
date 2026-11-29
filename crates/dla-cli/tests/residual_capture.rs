@@ -145,6 +145,11 @@ fn scene_points(runtime: &str, residual: f64, units: f64, n: u32) -> Run {
 
 /// A summarized capture of `kind` whose source lies under harness `h`.
 fn summarize(r: &Run, kind: EvidenceKind, h: &str) {
+    summarize_with(r, kind, h, "node-heapprofile", json!({}));
+}
+
+/// [`summarize`] by `tool`, with the `result` the summary wrote.
+fn summarize_with(r: &Run, kind: EvidenceKind, h: &str, tool: &str, result: Value) {
     let mut l = Ledger::load(&r.run_dir()).unwrap();
     l.add_evidence(NewEvidence {
         source: Source::Artifact {
@@ -152,12 +157,12 @@ fn summarize(r: &Run, kind: EvidenceKind, h: &str) {
             sha256: "0".into(),
         },
         tool: Tool {
-            name: "node-heapprofile".into(),
+            name: tool.into(),
             version: "1".into(),
         },
         authority: Authority::Live,
         kind,
-        result: json!({}),
+        result,
         raw: None,
         coverage: EvidenceCoverage::default(),
         limitations: vec![],
@@ -201,6 +206,46 @@ fn a_heap_residual_over_its_threshold_needs_a_summarized_capture_before_it_is_le
     assert!(r.capture_items(&["--stage", "classify"]).is_empty());
     let (code, v) = r.resolve_unresolved();
     assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn a_retention_record_whose_walk_the_deadline_cut_is_no_capture_of_a_residual() {
+    let r = scene("python");
+    let cut = json!({"holders": [],
+        "walk_cut": {"why": "deadline", "not_walked": 3, "kept": 40, "bound_secs": 8.0}});
+    summarize_with(
+        &r,
+        EvidenceKind::RetentionPath,
+        "H1",
+        dla_core::measured_holders::TOOL,
+        cut,
+    );
+    for target in [&["--stage", "classify"][..], &["--final"][..]] {
+        let items = r.capture_items(target);
+        assert_eq!(items.len(), 1, "{target:?}: {:?}", r.items(target));
+        let said = items[0]["description"].as_str().unwrap();
+        assert!(
+            said.contains("is a cut walk (3 of 40 kept objects were not walked"),
+            "{said}"
+        );
+    }
+    // It cannot be left unresolved either, and the refusal says why.
+    let (code, v) = r.resolve_unresolved();
+    assert_ne!(code, 0, "{v}");
+    assert_eq!(v["error"]["code"], "capture-not-summarized", "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("cut walk"),
+        "{v}"
+    );
+    // A complete record of the same harness clears it.
+    summarize_with(
+        &r,
+        EvidenceKind::RetentionPath,
+        "H1",
+        dla_core::measured_holders::TOOL,
+        json!({"holders": []}),
+    );
+    assert!(r.capture_items(&["--final"]).is_empty());
 }
 
 #[test]
@@ -473,6 +518,11 @@ fn two_failed_capture_runs(r: &Run) {
     let h = r.run_dir().join("harness/H1");
     fs::create_dir_all(h.join("driver")).unwrap();
     fs::write(h.join("driver/driver.js"), "a").unwrap();
+    fs::write(
+        h.join("harness.json"),
+        json!({"timeout_secs": 600}).to_string(),
+    )
+    .unwrap();
     let digest = dla_core::harness::driver_digest(&r.run_dir(), "H1").unwrap();
     for (n, cut) in [(1, false), (2, true)] {
         fs::write(
@@ -480,7 +530,8 @@ fn two_failed_capture_runs(r: &Run) {
             json!({"series": [format!("S{n}")], "driver_digest": digest,
                    "limitations": ["--capture alloc: no file was written",
                                    "--capture heap: no file was written"],
-                   "captures": [],
+                   "captures": [], "mode": "driver", "modes": ["fresh"], "partial": [],
+                   "timeout_secs": 600,
                    "exits": [{"label": "p1-fresh", "code": if cut { Value::Null } else { json!(0) }}]})
             .to_string(),
         )
@@ -528,7 +579,9 @@ fn a_capture_the_tool_failed_at_twice_is_parked_not_asked_again_and_stays_in_the
     assert_eq!(parked[0]["id"], "H1:residual-capture");
     let said = parked[0]["description"].as_str().unwrap();
     assert!(
-        said.contains("wrote no file in 2 runs of H1 with the same driver (cut at the time limit"),
+        said.contains(
+            "wrote no file in 2 runs of H1 with the same driver, mode and timeout_secs (some cut at the time limit"
+        ),
         "{said}"
     );
     assert!(said.contains("O1"), "{said}");
@@ -552,6 +605,22 @@ fn a_capture_the_tool_failed_at_twice_is_parked_not_asked_again_and_stays_in_the
     let (code, v) = r.resolve_unresolved();
     assert_eq!(code, 0, "{v}");
     assert!(r.capture_items(&["--final"]).is_empty());
+}
+
+#[test]
+fn a_capture_that_failed_in_another_mode_is_not_parked_for_the_residual_of_this_one() {
+    let r = scene("node");
+    two_failed_capture_runs(&r);
+    assert_eq!(parked_items(&r).len(), 1);
+    // The two runs were of the repeated mode; the series of the residual is of the fresh one.
+    for n in [1, 2] {
+        let path = r.run_dir().join(format!("harness/H1/run-S{n}.json"));
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        doc["modes"] = json!(["repeated"]);
+        fs::write(&path, doc.to_string()).unwrap();
+    }
+    assert!(parked_items(&r).is_empty());
+    assert_eq!(r.capture_items(&["--final"]).len(), 1);
 }
 
 #[test]

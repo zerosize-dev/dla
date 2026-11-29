@@ -301,7 +301,7 @@ fn holder_measured(view: &RunView, ix: &Index, f: &Finding) -> HolderMeasured {
         .targeted_in(&f.id)
         .into_iter()
         .map(|(h, _)| h)
-        .filter(|h| scan.summarized.contains(h))
+        .filter(|h| scan.captured(h))
         .collect();
     if !captured.is_empty() {
         return HolderMeasured::CapturesOnly(captured);

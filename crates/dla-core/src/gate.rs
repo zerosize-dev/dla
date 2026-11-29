@@ -298,8 +298,14 @@ fn core_missing(view: &RunView, target: GateTarget) -> Vec<Missing> {
     let mut out = Out(Vec::new());
     let is_final = target == GateTarget::Final;
     // What a measurement showed and no finding covers leads the list.
+    // A parked capture has no command to offer: only the final gate lists it (from the status
+    // blockers below), never a stage check.
     if target.includes(Stage::Classify) && probes_and_sweeps(view) {
-        out.0.extend(measured_lead(view));
+        out.0.extend(
+            measured_lead(view)
+                .into_iter()
+                .filter(|m| m.kind != TOOL_FAILED_KIND),
+        );
     }
     // A contradictory coverage comes first: the step it names is what the open findings'
     // closes wait for, and a list cut short (the Stop hook shows three items) must show it.
@@ -328,14 +334,7 @@ fn core_missing(view: &RunView, target: GateTarget) -> Vec<Missing> {
                 | BlockingKind::Growth
                 | BlockingKind::ToolFailed => false,
             };
-        // The lead already holds a parked item: it is listed once.
-        let listed = b.kind == BlockingKind::ToolFailed
-            && out
-                .0
-                .iter()
-                .any(|m| m.kind == TOOL_FAILED_KIND && m.id == b.id);
         if keep
-            && !listed
             && !(is_final
                 && matches!(
                     b.kind,
@@ -1379,6 +1378,9 @@ pub struct UncapturedResidual {
     /// What the summary of a capture of the harness said when it was blind (could not see
     /// growth the process measured): such a summary is no capture.
     pub blind: Option<String>,
+    /// What the time limit cut in the retention walk of the harness's record (see
+    /// `Scan::walk_cut`): such a record is no capture of this growth.
+    pub cut: Option<String>,
     /// Set when the capture failed twice with the current driver: the item is parked and the
     /// capture is not asked for again.
     pub parked: Option<crate::tool_failed::Failed>,
@@ -1400,6 +1402,31 @@ impl UncapturedResidual {
         self.blind.as_ref().map_or_else(String::new, |t| {
             format!(
                 "the capture of {} was summarized and is blind ({t}), so it is not a capture of this growth",
+                self.harness
+            )
+        })
+    }
+
+    /// What makes the summarized record of the harness no capture of this growth, ready to
+    /// append after a `;` (blind, or a cut walk); empty when there is none.
+    pub fn note(&self) -> String {
+        let said = [self.blind_text(), self.cut_text()]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if said.is_empty() {
+            said
+        } else {
+            format!("; {said}")
+        }
+    }
+
+    /// The sentence for a harness whose retention record is a cut walk; empty otherwise.
+    pub fn cut_text(&self) -> String {
+        self.cut.as_ref().map_or_else(String::new, |c| {
+            format!(
+                "the retention record of {} is a cut walk ({c}), so it is not a capture of this growth; give the run more time (timeout_secs) or use a smaller driver",
                 self.harness
             )
         })
@@ -1539,7 +1566,9 @@ pub fn uncaptured_residuals(view: &RunView) -> Vec<UncapturedResidual> {
         let Some(runtime) = file.source.runtime.filter(|rt| supports_capture(*rt)) else {
             continue;
         };
-        if capture_of_series(scan, run_dir, harness, series, &view.series_harness)
+        // A record whose walk the time limit cut is no capture of this growth.
+        if (capture_of_series(scan, run_dir, harness, series, &view.series_harness)
+            && !scan.walk_cut.contains_key(harness))
             || (runtime == crate::runtime::Runtime::Rust
                 && capture_wrote_no_stacks(run_dir, harness))
             || residual_growth_bytes(r.residual, &file) < MIN_CAPTURE_GROWTH_BYTES
@@ -1571,13 +1600,14 @@ pub fn uncaptured_residuals(view: &RunView) -> Vec<UncapturedResidual> {
                     .get(harness)
                     .filter(|_| !scan.summarized.contains(harness))
                     .cloned(),
+                cut: scan.walk_cut.get(harness).cloned(),
                 parked: None,
             }),
         }
     }
     for u in &mut out {
         let kinds: Vec<&str> = u.capture_kinds().split(',').collect();
-        u.parked = crate::tool_failed::capture_failure(run_dir, &u.harness, &kinds);
+        u.parked = crate::tool_failed::capture_failure(run_dir, &u.harness, &u.mode, &kinds);
     }
     out
 }
@@ -1696,7 +1726,10 @@ pub fn undecided_heap_of(view: &RunView, id: &str) -> Option<UndecidedHeap> {
     let &(series, column) = passed.first()?;
     let harness = view.series_harness.get(series)?.clone();
     let scan = view.measured_holders();
-    if scan.grew.contains(&harness) && capture_newer_than_series(view, scan, &harness, series) {
+    if scan.grew.contains(&harness)
+        && !scan.walk_cut.contains_key(&harness)
+        && capture_newer_than_series(view, scan, &harness, series)
+    {
         return None;
     }
     if crate::grown::alloc_measured_on(view, &harness) {
@@ -1718,11 +1751,7 @@ pub fn undecided_heap_of(view: &RunView, id: &str) -> Option<UndecidedHeap> {
         .get(&harness)
         .filter(|_| !scan.summarized.contains(&harness))
         .map(|t| CaptureSaid::Blind(t.clone()))
-        .or_else(|| {
-            scan.summarized
-                .contains(&harness)
-                .then_some(CaptureSaid::Flat)
-        });
+        .or_else(|| scan.captured(&harness).then_some(CaptureSaid::Flat));
     Some(UndecidedHeap {
         item: id.to_owned(),
         series: passed.iter().map(|(s, _)| (*s).to_owned()).collect(),
@@ -1770,7 +1799,10 @@ pub fn open_item_text(view: &RunView, id: &str, text: &str) -> String {
         return text.to_owned();
     };
     let scan = view.measured_holders();
-    let said = if scan.grew.contains(harness) {
+    let said = if scan.walk_cut.contains_key(harness) {
+        // A cut walk is no capture: the text keeps its advice to take it again.
+        return text.to_owned();
+    } else if scan.grew.contains(harness) {
         format!("the capture of {harness} was summarized and shows a growing stack")
     } else if scan.summarized.contains(harness) {
         format!("the capture of {harness} was summarized and no stack grew across it")
@@ -1917,7 +1949,7 @@ pub fn parked_items(view: &RunView) -> Vec<(String, Missing)> {
 }
 
 /// The fix of a parked item: there is nothing to run.
-const PARKED_FIX: &str = "none to run. A changed driver (shorter units, another hook) asks again.";
+const PARKED_FIX: &str = "none to run. A changed driver (shorter units, another hook), another mode or a new timeout_secs asks again.";
 
 /// [`measured_lead`] with the harness of each capture item.
 fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
@@ -1969,7 +2001,7 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
         let failed = view
             .run_dir
             .as_deref()
-            .and_then(|d| crate::tool_failed::capture_failure(d, &h, &["heap"]));
+            .and_then(|d| crate::tool_failed::capture_failure(d, &h, &mode, &["heap"]));
         let growth = format!(
             "{} growing py.blocks line{} of {} tied to no finding",
             lines,
@@ -1981,7 +2013,7 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
                 kind: TOOL_FAILED_KIND.to_owned(),
                 id: format!("{}:capture", series[0]),
                 description: format!(
-                    "{}. {growth} grew and was measured; who keeps it was not measured. It is not asked for again unless the driver changes.",
+                    "{}. {growth} grew and was measured; who keeps it was not measured. It is not asked for again unless the driver, the mode or timeout_secs changes.",
                     f.text(&h)
                 ),
                 fix: PARKED_FIX.to_owned(),
@@ -2011,7 +2043,7 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
                     kind: TOOL_FAILED_KIND.to_owned(),
                     id: format!("{}:residual-capture", u.harness),
                     description: format!(
-                        "{}. {} heap residual row{} of {} over the threshold ({}) stay unexplained: who keeps the growth was not measured. It is not asked for again unless the driver changes.",
+                        "{}. {} heap residual row{} of {} over the threshold ({}) stay unexplained: who keeps the growth was not measured. It is not asked for again unless the driver, the mode or timeout_secs changes.",
                         f.text(&u.harness),
                         u.items.len(),
                         if u.items.len() == 1 { "" } else { "s" },
@@ -2034,11 +2066,7 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
                 u.items.join(", "),
                 u.harness,
                 u.harness,
-                if u.blind.is_some() {
-                    format!("; {}", u.blind_text())
-                } else {
-                    String::new()
-                }
+                u.note()
             ),
             fix: u.fix(),
         }));
@@ -4586,6 +4614,11 @@ mod measured_holder_tests {
         let drv = dir.path().join("harness/H1/driver");
         std::fs::create_dir_all(&drv).unwrap();
         std::fs::write(drv.join("driver.py"), "a").unwrap();
+        std::fs::write(
+            dir.path().join("harness/H1/harness.json"),
+            serde_json::json!({"timeout_secs": 600}).to_string(),
+        )
+        .unwrap();
         let digest = crate::harness::driver_digest(dir.path(), "H1").unwrap();
         for n in [1, 2] {
             let doc = serde_json::json!({
@@ -4605,6 +4638,10 @@ mod measured_holder_tests {
                     serde_json::json!([{"kind": "alloc"}])
                 },
                 "exits": [{"label": "p1-fresh", "code": null}],
+                "mode": "driver",
+                "modes": ["fresh"],
+                "partial": [],
+                "timeout_secs": 600,
             });
             std::fs::write(
                 dir.path().join(format!("harness/H1/run-S{n}.json")),
@@ -4620,25 +4657,31 @@ mod measured_holder_tests {
         let dir = run_with_two_failed_captures();
         let mut v = scene(None, &["a.py:1", "a.py:2", "a.py:9"], &[]);
         v.run_dir = Some(dir.path().to_path_buf());
-        for target in [GateTarget::Stage(Stage::Classify), GateTarget::Final] {
-            let all = missing(&v, target, None);
-            assert!(all.iter().all(|m| m.kind != CAPTURE_KIND), "{all:?}");
-            let items: Vec<&Missing> = all.iter().filter(|m| m.kind == TOOL_FAILED_KIND).collect();
-            assert_eq!(items.len(), 1, "{all:?}");
-            assert_eq!(items[0].id, "S1:capture");
-            assert!(
-                items[0]
-                    .description
-                    .contains("wrote no file in 2 runs of H1"),
-                "{}",
-                items[0].description
-            );
-            assert!(items[0].description.contains("cut at the time limit"));
-            assert!(items[0].fix.starts_with("none to run."), "{}", items[0].fix);
-            // The growing lines have no item of their own: the parked item is their only entry,
-            // so it must stay in the gate.
-            assert!(column_ids(&all).is_empty(), "{all:?}");
-        }
+        // A stage check has no command to offer for it: it is not listed there.
+        let all = missing(&v, GateTarget::Stage(Stage::Classify), None);
+        assert!(
+            all.iter()
+                .all(|m| m.kind != CAPTURE_KIND && m.kind != TOOL_FAILED_KIND),
+            "{all:?}"
+        );
+        let target = GateTarget::Final;
+        let all = missing(&v, target, None);
+        assert!(all.iter().all(|m| m.kind != CAPTURE_KIND), "{all:?}");
+        let items: Vec<&Missing> = all.iter().filter(|m| m.kind == TOOL_FAILED_KIND).collect();
+        assert_eq!(items.len(), 1, "{all:?}");
+        assert_eq!(items[0].id, "S1:capture");
+        assert!(
+            items[0]
+                .description
+                .contains("wrote no file in 2 runs of H1"),
+            "{}",
+            items[0].description
+        );
+        assert!(items[0].description.contains("cut at the time limit"));
+        assert!(items[0].fix.starts_with("none to run."), "{}", items[0].fix);
+        // The growing lines have no item of their own: the parked item is their only entry,
+        // so it must stay in the gate.
+        assert!(column_ids(&all).is_empty(), "{all:?}");
         assert!(!evaluate(&v, GateTarget::Final, None).ok);
         // It ranks after everything the model can still do.
         let all = vec![
@@ -4740,6 +4783,26 @@ mod measured_holder_tests {
         // A harness with no driver directory has no digest: nothing is parked.
         std::fs::remove_dir_all(dir.path().join("harness/H1/driver")).unwrap();
         assert!(parked_items(&v).is_empty());
+    }
+
+    #[test]
+    fn a_capture_that_failed_in_another_mode_is_not_parked_for_this_one() {
+        let dir = run_with_two_failed_captures();
+        let mut v = scene(None, &["a.py:1", "a.py:2"], &[]);
+        v.run_dir = Some(dir.path().to_path_buf());
+        assert_eq!(parked_items(&v).len(), 1);
+        // The two runs were of the repeated mode: the fresh one was never tried.
+        for n in [1, 2] {
+            let path = dir.path().join(format!("harness/H1/run-S{n}.json"));
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            doc["modes"] = serde_json::json!(["repeated"]);
+            std::fs::write(&path, doc.to_string()).unwrap();
+        }
+        assert!(parked_items(&v).is_empty());
+        let all = missing(&v, GateTarget::Final, None);
+        assert!(all.iter().any(|m| m.kind == CAPTURE_KIND), "{all:?}");
+        assert!(all.iter().all(|m| m.kind != TOOL_FAILED_KIND), "{all:?}");
     }
 
     #[test]

@@ -84,12 +84,7 @@ pub fn compute(inp: &Inputs<'_>) -> Vec<TargetVerdict> {
             }
             // "The code ran and no column passed" says nothing about a series the gate could
             // not judge: unknown does not settle the target.
-            if let Some((n, need)) = inp.too_short
-                && v.verdict == Verdict::Executed
-            {
-                v.verdict = Verdict::Unknown;
-                v.detail = super::short::too_short_detail(n, need);
-            }
+            demote_short(inp, &mut v);
             v.declared = declared;
             // Rust: a feature of the crate with gated sites that the harness was built without
             // is the first thing a target that did not run is told: its code cannot run
@@ -339,13 +334,21 @@ fn num(v: f64) -> String {
 /// (an alloc-test reads the line of a finding the harness was made for, or reached by itself).
 pub fn verdict_of(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
     let mut v = one(inp, m, f);
+    demote_short(inp, &mut v);
+    v
+}
+
+/// A flat reading of a series the gate could not judge is no reading: "the code ran and no column
+/// passed" (`executed`) says nothing, and neither does a flat probe column (`constant`) of a
+/// series the process ended on purpose, whose tail has only a few points.
+fn demote_short(inp: &Inputs<'_>, v: &mut TargetVerdict) {
     if let Some((n, need)) = inp.too_short
-        && v.verdict == Verdict::Executed
+        && (v.verdict == Verdict::Executed
+            || (v.verdict == Verdict::Constant && dla_core::series::stopped_early(inp.series)))
     {
         v.verdict = Verdict::Unknown;
         v.detail = super::short::too_short_detail(n, need);
     }
-    v
 }
 
 fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
@@ -397,11 +400,26 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
         })
         .collect();
     if !probe_cols.is_empty() {
+        // An instance probe that read only part of its holder (frozen instances, a value it
+        // cannot size, a read the time limit cut) shows growth when the part grew, which the
+        // gate above already took. A part that stayed flat or changed a little says nothing
+        // about the holder: it is not measured, whatever the columns do.
+        if let Some(v) = partial_instance_verdict(
+            inp,
+            m,
+            f,
+            &probe_cols,
+            dla_core::harness::WIRING_PARTIAL_MARK,
+        ) {
+            return v;
+        }
         let mut stayed: Option<(String, f64, usize)> = None;
         for c in &probe_cols {
-            // The number of live instances is the reading's own context, not a holder: a sum that
-            // stayed flat over a changing set of instances is said as such below.
-            if c.name.ends_with(".instances") && instance_probe_path(m, &c.name).is_some() {
+            // The side columns of an instance probe (the number of live instances, the largest
+            // instance, the sampled walk) are the reading's own context, not the holder: a sum
+            // that stayed flat over a changing set of instances is said as such below.
+            if instance_probe_path(m, &c.name).is_some_and(|path| c.name != format!("probe:{path}"))
+            {
                 continue;
             }
             let v = values(inp.series, &c.name);
@@ -426,35 +444,16 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
             }
             stayed.get_or_insert((c.name.clone(), lo, v.len()));
         }
-        // An instance probe whose read was cut or partial wrote values only for the points it
-        // could read: a flat reading of those is not a measurement of the run.
-        for p in &m.probes {
-            if let dla_core::harness::ProbeTarget::PyInstance {
-                module,
-                qualname,
-                attr,
-            } = &p.target
-            {
-                let path = format!("{module}.{qualname}.{attr}");
-                let cut = format!("probe {path}: could not read the field");
-                let has_col = probe_cols
-                    .iter()
-                    .any(|c| instance_probe_path(m, &c.name).as_deref() == Some(path.as_str()));
-                if has_col
-                    && p.finding.as_ref() == Some(f)
-                    && inp.series.limitations.iter().any(|l| l.starts_with(&cut))
-                    && let Some(v) = instance_status_verdict(
-                        inp,
-                        f,
-                        &p.id,
-                        &m.id,
-                        &path,
-                        &format!("{module}.{qualname}"),
-                    )
-                {
-                    return v;
-                }
-            }
+        // An instance probe whose read could not be made at some points wrote values only for the
+        // points it could read: a flat reading of those is not a measurement of the run.
+        if let Some(v) = partial_instance_verdict(
+            inp,
+            m,
+            f,
+            &probe_cols,
+            dla_core::harness::WIRING_NO_SIZE_MARK,
+        ) {
+            return v;
         }
         // A holder that stayed flat says nothing when the lines that add to it never ran in the
         // run: the coverage of the run is asked, and its answer replaces the flat reading.
@@ -492,11 +491,26 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                     }
                 ),
             ),
-            None => make(
-                Verdict::Constant,
-                probe_cols.first().map(|c| c.name.as_str()),
-                "the probe has fewer than two points with a value".to_owned(),
-            ),
+            None => {
+                // An instance probe that has fewer than two values read the holder at one
+                // checkpoint at most (no live instance at the others): that is no flat reading.
+                if let Some(path) = probe_cols
+                    .iter()
+                    .find_map(|c| instance_probe_path(m, &c.name))
+                {
+                    let (probe, class) = instance_probe_of(m, &path);
+                    let own = format!(
+                        "probe {probe} ({path}) read the holder at fewer than two checkpoints; one reading shows no trend, so this target is not measured (the code may have run)"
+                    );
+                    return instance_status_verdict(inp, f, &probe, &m.id, &path, &class)
+                        .unwrap_or_else(|| unread_verdict(inp, f, own));
+                }
+                make(
+                    Verdict::Constant,
+                    probe_cols.first().map(|c| c.name.as_str()),
+                    "the probe has fewer than two points with a value".to_owned(),
+                )
+            }
         };
     }
     // The harness has a probe for the finding and the series has no column for it.
@@ -696,14 +710,58 @@ fn unread_verdict(inp: &Inputs<'_>, f: &FindingId, own: String) -> TargetVerdict
         v.detail = format!("{own}; {}", v.detail);
         return v;
     }
+    // The coverage of the run says the code ran: a probe that still read nothing is not for want
+    // of a driver that never called the code, and the queue may settle on that one run.
+    let ran = if cov.verdict == Verdict::Executed && cov.detail.contains(WRITER_LINES_RAN) {
+        format!(" ({})", dla_core::harness::WIRING_CODE_RAN_MARK)
+    } else {
+        String::new()
+    };
     TargetVerdict {
         finding: f.clone(),
         verdict: Verdict::NotWired,
         column: None,
-        detail: format!("{own}; {}", cov.detail),
+        detail: format!("{own}; {}{ran}", cov.detail),
         declared: false,
         writers: Vec::new(),
     }
+}
+
+/// The text of an `executed` detail that carries the proof: a line that adds to the holder ran.
+/// Only that proof lets a path failure settle after one run (the function alone is not enough).
+const WRITER_LINES_RAN: &str = "a line that adds to the holder ran";
+
+/// The verdict of an instance probe of `f` that has a column and whose agent said (`mark`) that
+/// it read the holder only in part or not at every point: `not_wired`, from what it said.
+fn partial_instance_verdict(
+    inp: &Inputs<'_>,
+    m: &HarnessManifest,
+    f: &FindingId,
+    probe_cols: &[&ColumnTrend],
+    mark: &str,
+) -> Option<TargetVerdict> {
+    m.probes.iter().find_map(|p| {
+        let dla_core::harness::ProbeTarget::PyInstance {
+            module,
+            qualname,
+            attr,
+        } = &p.target
+        else {
+            return None;
+        };
+        let path = format!("{module}.{qualname}.{attr}");
+        let said = format!("probe {path}: {mark}");
+        let has_col = probe_cols
+            .iter()
+            .any(|c| instance_probe_path(m, &c.name).as_deref() == Some(path.as_str()));
+        // The probe is found by its columns, not by the finding the spec names: one probe
+        // serves every finding tied to its holder, and each of them reads the same partial sum.
+        if has_col && inp.series.limitations.iter().any(|l| l.starts_with(&said)) {
+            instance_status_verdict(inp, f, &p.id, &m.id, &path, &format!("{module}.{qualname}"))
+        } else {
+            None
+        }
+    })
 }
 
 /// The verdict of a Python instance probe with no column, from what the agent said about it
@@ -720,7 +778,8 @@ fn instance_status_verdict(
     class: &str,
 ) -> Option<TargetVerdict> {
     use dla_core::harness::{
-        PY_NO_INSTANCE_MARK, WIRING_NO_SIZE_MARK, WIRING_PATH_FAILED_MARK, not_wired_remedy,
+        PY_NO_INSTANCE_MARK, WIRING_NO_SIZE_MARK, WIRING_PARTIAL_MARK, WIRING_PATH_FAILED_MARK,
+        not_wired_remedy,
     };
     let prefix = format!("probe {path}: ");
     let said: Vec<&str> = inp
@@ -744,7 +803,11 @@ fn instance_status_verdict(
     } else {
         ""
     };
-    let own = if let Some(w) = said.iter().find(|w| w.starts_with(WIRING_PATH_FAILED_MARK)) {
+    let own = if let Some(w) = said.iter().find(|w| w.starts_with(WIRING_PARTIAL_MARK)) {
+        format!(
+            "probe {probe} ({path}) {w}; a sum of part of the holder shows growth but never a flat reading, so this target is not measured (the code may have run)"
+        )
+    } else if let Some(w) = said.iter().find(|w| w.starts_with(WIRING_PATH_FAILED_MARK)) {
         format!(
             "probe {probe} ({path}) {w}; its holder was not read, so this target is not measured (the code may have run)"
         )
@@ -774,6 +837,23 @@ fn instance_status_verdict(
 
 /// The marker of the agent's limitation about objects hidden from the instance scan.
 const PY_FROZEN_MARK: &str = "objects are frozen (gc.freeze)";
+
+/// The probe id and the class path (`module.qualname`) of the instance probe of `m` at `path`.
+fn instance_probe_of(m: &HarnessManifest, path: &str) -> (String, String) {
+    m.probes
+        .iter()
+        .find_map(|p| match &p.target {
+            dla_core::harness::ProbeTarget::PyInstance {
+                module,
+                qualname,
+                attr,
+            } if format!("{module}.{qualname}.{attr}") == path => {
+                Some((p.id.clone(), format!("{module}.{qualname}")))
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
 
 /// The path of the instance probe of `m` whose column `column` is (the primary or a sibling),
 /// `None` for any other column.
@@ -847,6 +927,15 @@ fn instance_reading(inp: &Inputs<'_>, path: &str, growing: bool) -> Option<Strin
     if frozen {
         text.push_str("; objects frozen by gc.freeze are not scanned");
     }
+    let own_partial = format!("probe {path}: {}", dla_core::harness::WIRING_PARTIAL_MARK);
+    if inp
+        .series
+        .limitations
+        .iter()
+        .any(|l| l.starts_with(&own_partial) && !l.contains(PY_FROZEN_MARK))
+    {
+        text.push_str("; the sum leaves out instances it could not size");
+    }
     Some(text)
 }
 
@@ -865,7 +954,8 @@ fn probe_status_verdict(
     module_kind: bool,
 ) -> Option<TargetVerdict> {
     use dla_core::harness::{
-        PY_NO_CONTAINER_MARK, PY_PROBE_OK_MARK, WIRING_NO_SIZE_MARK, WIRING_PATH_FAILED_MARK,
+        PY_NO_CONTAINER_MARK, PY_NOT_LOADED_MARK, PY_PROBE_OK_MARK, WIRING_NO_SIZE_MARK,
+        WIRING_PARTIAL_MARK, WIRING_PATH_FAILED_MARK,
     };
     let prefix = format!("probe {path}: ");
     let said: Vec<&str> = inp
@@ -893,6 +983,13 @@ fn probe_status_verdict(
         return Some(v);
     }
     let unread = |own: String| unread_verdict(inp, f, own);
+    // A read the deadline or a size limit cut, or one that left part of the holder out: growth
+    // only, never a flat reading, and a rerun may change it.
+    if let Some(w) = said.iter().find(|w| w.starts_with(WIRING_PARTIAL_MARK)) {
+        return Some(unread(format!(
+            "probe {probe} ({path}) {w}; its holder was not read to the end, so this target is not measured (the code may have run)"
+        )));
+    }
     // A Node binding the module has no top-level name for is the same fault as a Python path.
     const NO_BINDING: &str = "binding not found";
     if let Some(w) = said
@@ -913,8 +1010,15 @@ fn probe_status_verdict(
             "probe {probe} ({path}) {WIRING_NO_SIZE_MARK} (the module is loaded and holds no container the probe reads); its size was not read, so this target is not measured (the code may have run)"
         )));
     }
-    // Only a module the workload did not import is `not_loaded`: the caller says that.
-    None
+    // Only a module the workload did not import is `not_loaded`: the caller says that. Any other
+    // status says the module loaded (a Node module with no probe accessor, an ES module the
+    // agent cannot read, a text the agent added later): the tool could not read its holder.
+    let loaded = said
+        .iter()
+        .find(|w| !w.starts_with(PY_NOT_LOADED_MARK) && !w.is_empty())?;
+    Some(unread(format!(
+        "probe {probe} ({path}) {WIRING_PATH_FAILED_MARK}: the module is loaded and the probe could not read it ({loaded}); its holder was not read, so this target is not measured (the code may have run)"
+    )))
 }
 
 /// The function enclosing a site: its name (`Class.method`), start line and end line, and
@@ -1219,7 +1323,10 @@ fn writer_lines_verdict(
                 ..executed
             };
         }
-        return executed;
+        return TargetVerdict {
+            detail: format!("{}; {WRITER_LINES_RAN}", executed.detail),
+            ..executed
+        };
     }
     if ones.iter().all(|o| o.count == Some(0)) {
         let shown: Vec<(&One, String)> = ones.iter().map(|o| (o, "0".to_owned())).collect();
@@ -1793,7 +1900,10 @@ mod tests {
         );
         let v = one_verdict(&s);
         assert_eq!(v.verdict, Verdict::Executed, "{v:?}");
-        assert_eq!(v.detail, "function Cart.add at a.py:5 was executed");
+        assert_eq!(
+            v.detail,
+            "function Cart.add at a.py:5 was executed; a line that adds to the holder ran"
+        );
         assert!(v.writers.is_empty());
     }
 
@@ -2356,6 +2466,216 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_instance_sum_never_reads_as_flat_or_changed_but_its_growth_stays() {
+        use dla_core::harness::WiringCause;
+        let s = scene();
+        let m = manifest(instance_probe(), &["F1"]);
+        let partial = "probe a.Reg._items: partial read: objects are frozen (gc.freeze) and are not scanned, so an instance among them is not read";
+        let ramp = |step: f64| -> Vec<f64> { (0..9).map(|i| 10.0 + step * f64::from(i)).collect() };
+        let cols = |sum: Vec<f64>| {
+            vec![
+                Col::gauge("probe:a.Reg._items", &sum),
+                Col::gauge("probe:a.Reg._items.instances", &[1.0; 9]),
+                Col::gauge("probe:a.Reg._items.max", &sum),
+            ]
+        };
+        // Flat: not measured, with the partial cause (a rerun can change it).
+        let v = verdicts_lim(&s, &m, cols(vec![5.0; 9]), |c| tie(c, 1), None, &[partial]);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::Partial);
+        // A sum that moved but did not pass the gate is no `changed` either.
+        let wobble = vec![5.0, 6.0, 5.0, 5.0, 6.0, 5.0, 5.0, 6.0, 5.0];
+        let v = verdicts_lim(&s, &m, cols(wobble), |c| tie(c, 1), None, &[partial]);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        // Growth of the part still counts, with the frozen objects named.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(ramp(10.0)),
+            |c| tie(c, 1),
+            None,
+            &[
+                partial,
+                "instance probes: 4 objects are frozen (gc.freeze) and are not scanned",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::Grew, "{v:?}");
+        assert!(
+            v[0].detail.contains("frozen by gc.freeze"),
+            "{}",
+            v[0].detail
+        );
+        // The same for a sum that left out instances it could not size.
+        let unsized_note = "probe a.Reg._items: partial read: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out";
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols(ramp(10.0)),
+            |c| tie(c, 1),
+            None,
+            &[unsized_note],
+        );
+        assert_eq!(v[0].verdict, Verdict::Grew, "{v:?}");
+        assert!(v[0].detail.contains("could not size"), "{}", v[0].detail);
+    }
+
+    #[test]
+    fn a_second_finding_of_the_same_holder_reads_the_partial_sum_as_not_measured_too() {
+        let s = scene();
+        // One probe names F1; F2 is tied to the same columns by candidates.
+        let m = manifest(instance_probe(), &["F1", "F2"]);
+        let partial = "probe a.Reg._items: partial read: objects are frozen (gc.freeze) and are not scanned, so an instance among them is not read";
+        let cols = vec![
+            Col::gauge("probe:a.Reg._items", &[5.0; 9]),
+            Col::gauge("probe:a.Reg._items.instances", &[1.0; 9]),
+            Col::gauge("probe:a.Reg._items.max", &[5.0; 9]),
+        ];
+        let v = verdicts_lim(
+            &s,
+            &m,
+            cols,
+            |cs| {
+                for c in cs {
+                    c.finding = None;
+                    c.candidates = vec![FindingId::new(1), FindingId::new(2)];
+                }
+            },
+            None,
+            &[partial],
+        );
+        assert_eq!(v.len(), 2, "{v:?}");
+        for x in &v {
+            assert_eq!(x.verdict, Verdict::NotWired, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn an_instance_probe_read_at_one_checkpoint_is_not_a_flat_reading() {
+        let s = scene();
+        let m = manifest(instance_probe(), &["F1"]);
+        let sparse = || {
+            let mut c = Col::gauge("probe:a.Reg._items", &[5.0; 9]);
+            for v in c.values.iter_mut().take(8) {
+                *v = None;
+            }
+            c
+        };
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![sparse()],
+            |c| tie(c, 1),
+            None,
+            &["probe a.Reg._items: no live instance of a.Reg at this checkpoint: nothing measured"],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        // Even with no word from the agent it is not a constant.
+        let v = verdicts_lim(&s, &m, vec![sparse()], |c| tie(c, 1), None, &[]);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+    }
+
+    #[test]
+    fn the_side_columns_of_an_instance_probe_are_never_the_holders_reading() {
+        let s = scene();
+        let m = manifest(instance_probe(), &["F1"]);
+        // A flat sum with a largest instance and a sampled walk that moved a little.
+        let v = verdicts(
+            &s,
+            &m,
+            vec![
+                Col::gauge("probe:a.Reg._items", &[5.0; 9]),
+                Col::gauge("probe:a.Reg._items.instances", &[1.0; 9]),
+                Col::gauge(
+                    "probe:a.Reg._items.max",
+                    &[5.0, 6.0, 5.0, 6.0, 5.0, 6.0, 5.0, 6.0, 5.0],
+                ),
+                Col::gauge(
+                    "probe:a.Reg._items.reachable",
+                    &[9.0, 8.0, 9.0, 7.0, 9.0, 8.0, 9.0, 7.0, 9.0],
+                ),
+            ],
+            |c| tie(c, 1),
+        );
+        assert_eq!(v[0].verdict, Verdict::Constant, "{v:?}");
+        assert_eq!(v[0].column.as_deref(), Some("probe:a.Reg._items"));
+    }
+
+    #[test]
+    fn a_flat_probe_column_of_a_series_the_process_stopped_is_not_a_flat_reading() {
+        let s = scene();
+        let m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        let cols = || vec![Col::gauge("probe:a.CACHE", &[5.0; 9])];
+        let stopped = "driver D1 stopped its series at round 3 of 8 on purpose";
+        // Stopped on purpose and short: unknown, the same as an `executed` reading.
+        let v = verdicts_lim(&s, &m, cols(), |c| tie(c, 1), Some((9, 8)), &[stopped]);
+        assert_eq!(v[0].verdict, Verdict::Unknown, "{v:?}");
+        assert!(v[0].detail.contains("SHORTENED"), "{}", v[0].detail);
+        // The same flat column of a series nothing stopped keeps its reading.
+        let v = verdicts_lim(&s, &m, cols(), |c| tie(c, 1), Some((9, 8)), &[]);
+        assert_eq!(v[0].verdict, Verdict::Constant, "{v:?}");
+    }
+
+    #[test]
+    fn a_module_probe_that_hit_its_walk_deadline_is_a_partial_read_not_a_failed_path() {
+        use dla_core::harness::WiringCause;
+        let s = scene();
+        let m = manifest(
+            json!([{"id": "P1", "finding": "F1", "site": "a.py:1",
+                    "target": {"kind": "py-module", "module": "a"}}]),
+            &["F1"],
+        );
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("os.rss", &[5.0; 9])],
+            |_| {},
+            None,
+            &[
+                "probe a: partial read: the walk stopped at the deadline after 60 s, so the holder was not read to the end",
+            ],
+        );
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert_eq!(WiringCause::of_detail(&v[0].detail), WiringCause::Partial);
+        // Its own words, not the failed-path ones.
+        assert!(
+            v[0].detail.contains("not read to the end")
+                && !v[0].detail.contains("could not read it"),
+            "{}",
+            v[0].detail
+        );
+    }
+
+    #[test]
+    fn a_node_module_that_loaded_without_a_probe_accessor_is_not_wired_not_not_loaded() {
+        use dla_core::harness::WiringCause;
+        let s = scene();
+        let m = manifest(
+            json!([{"id": "P1", "finding": "F1", "site": "a.py:1",
+                    "target": {"kind": "node-module", "file": "src/store.js"}}]),
+            &["F1"],
+        );
+        for said in [
+            "probe src/store.js: module has no probe accessor (loaded before the agent)",
+            "probe src/store.js: module-level bindings of ES modules need Node 22.15+ or 23.5+ (module.registerHooks); this is Node 20.1.0",
+        ] {
+            let v = verdicts_lim(
+                &s,
+                &m,
+                vec![Col::gauge("os.rss", &[5.0; 9])],
+                |_| {},
+                None,
+                &[said],
+            );
+            assert_eq!(v[0].verdict, Verdict::NotWired, "{said}: {v:?}");
+            assert!(!v[0].detail.contains("never loaded"), "{}", v[0].detail);
+            assert_eq!(
+                WiringCause::of_detail(&v[0].detail),
+                WiringCause::PathFailed
+            );
+        }
+    }
+
+    #[test]
     fn a_growing_instance_probe_says_what_grew_and_a_flat_one_says_how_many_instances_it_read() {
         let s = scene();
         let m = manifest(instance_probe(), &["F1"]);
@@ -2511,6 +2831,14 @@ mod tests {
         let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
         assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
         assert!(v[0].detail.contains("no coverage data"), "{}", v[0].detail);
+        // No proof that the code ran: the queue must not settle on this one run.
+        assert!(
+            !v[0]
+                .detail
+                .contains(dla_core::harness::WIRING_CODE_RAN_MARK),
+            "{}",
+            v[0].detail
+        );
         // The writer function ran: not measured, and the detail says it ran.
         let s = scene();
         write_run(
@@ -2520,6 +2848,45 @@ mod tests {
         let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
         assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
         assert!(v[0].detail.contains("was executed"), "{}", v[0].detail);
+        // The function ran but the record has no line counts: no proof, so no mark.
+        assert!(
+            !v[0]
+                .detail
+                .contains(dla_core::harness::WIRING_CODE_RAN_MARK),
+            "{}",
+            v[0].detail
+        );
+        // The counts of the lines that add to the holder are unknown: no proof either.
+        let s = scene();
+        write_run(
+            &s,
+            json!({"kind": "functions", "functions": [{"file": "a.py", "name": "Cart.add", "line": 5}],
+                   "lines": [{"file": "a.py", "line": 6, "count": null, "why": "not counted"}]}),
+        );
+        let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            !v[0]
+                .detail
+                .contains(dla_core::harness::WIRING_CODE_RAN_MARK),
+            "{}",
+            v[0].detail
+        );
+        // A line that adds to the holder ran: the proof, and one run settles it.
+        let s = scene();
+        write_run(
+            &s,
+            json!({"kind": "functions", "functions": [{"file": "a.py", "name": "Cart.add", "line": 5}],
+                   "lines": [{"file": "a.py", "line": 6, "count": 4}]}),
+        );
+        let v = verdicts_lim(&s, &m, cols(), |_| {}, None, &lim);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail
+                .contains(dla_core::harness::WIRING_CODE_RAN_MARK),
+            "{}",
+            v[0].detail
+        );
         // The function did not run: that is the reading, and the path failure is kept as text.
         let s = scene();
         write_run(

@@ -3852,6 +3852,9 @@ fn the_run_record_names_the_drivers_that_hung_at_exit() {
     let raw = fs::read_to_string(fx.hdir.join("run-S1.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["hung_at_exit"], serde_json::json!(["p1-native"]), "{v}");
+    // The limit and the modes of the run: a parked capture reads them.
+    assert_eq!(v["timeout_secs"], 40, "{v}");
+    assert!(v["modes"].is_array() && v["partial"].is_array(), "{v}");
     // A driver stopped at the finish line is not a failed process: the runtime still counts
     // as run.
     let ev = fx.ctx.ledger().unwrap().evidence().last().unwrap().clone();
@@ -4374,7 +4377,7 @@ def step(key):
     assert!(series.column_index("probe:lib.Holder._items").is_some());
     assert!(
         series.limitations.iter().any(|l| l.starts_with(
-            "probe lib.Holder._items: some instances hold a value that is not a built-in container"
+            "probe lib.Holder._items: partial read: some instances hold a value that is not a built-in container"
         )),
         "{:?}",
         series.limitations

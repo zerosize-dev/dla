@@ -418,6 +418,11 @@ fn a_capture_the_tool_failed_at_twice_no_longer_leads_the_trend_or_refuses_the_n
     let h = r.run_dir.join("harness/H1");
     fs::create_dir_all(h.join("driver")).unwrap();
     fs::write(h.join("driver/driver.py"), "a").unwrap();
+    fs::write(
+        h.join("harness.json"),
+        json!({"timeout_secs": 600}).to_string(),
+    )
+    .unwrap();
     let digest = dla_core::harness::driver_digest(&r.run_dir, "H1").unwrap();
     for n in [1, 2] {
         fs::write(
@@ -425,7 +430,8 @@ fn a_capture_the_tool_failed_at_twice_no_longer_leads_the_trend_or_refuses_the_n
             json!({"series": [format!("S{n}")], "driver_digest": digest,
                    "limitations": ["--capture alloc: no file was written",
                                    "--capture heap: no file was written"],
-                   "captures": [], "exits": [{"label": "p1-fresh", "code": 0}]})
+                   "captures": [], "exits": [{"label": "p1-fresh", "code": 0}],
+                   "modes": ["fresh"], "partial": [], "timeout_secs": 600})
             .to_string(),
         )
         .unwrap();

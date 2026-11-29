@@ -256,12 +256,20 @@ no size). A close is refused with the fix "not measured: call dlaTrack(<your T>)
 driver, run the harness again". It is not a reason to close by itself.
 
 A Python or Node probe can read `not_wired` too, and then the cause is the tool's, not the
-driver's: the agent says in the limitations why (`probe <path>: ...`). "attribute path failed at
-<part>" means the module loaded and the tool could not resolve the holder's path (a `src/` layout
-name, or an attribute the class does not have); "loaded, no container" means the module holds no
-container the probe reads (an instance field, a stdlib type). No driver fixes either: the target is
-settled as not measured, and the coverage line says whether its function ran. Only "module not
-loaded" is `not_loaded`: the workload did not import that module.
+driver's: the agent says in the limitations why (`probe <path>: ...`).
+
+- "attribute path failed at <part>": the module loaded and the tool could not resolve the holder's
+  path (a `src/` layout name, or an attribute the class does not have). When the coverage of that
+  run shows a line that adds to the holder ran, one run settles the target as not measured. Without
+  that proof the holder may be made by code the driver never called: one more run with a changed
+  driver that calls it is asked, then the target settles.
+- "loaded, no container": the module holds no container the probe reads (a stdlib type, a kind
+  with no size).
+- "partial read": the probe read only part of an instance holder (objects frozen with gc.freeze,
+  a value with no length, or a read the walk deadline cut). Growth of the part counts as growth; a
+  flat sum says nothing, so the target is not measured. A rerun or a cheaper driver may read more.
+
+Only "module not loaded" is `not_loaded`: the workload did not import that module.
 
 ## A driver that does not exit
 

@@ -234,6 +234,10 @@ pub const WIRING_PATH_FAILED_MARK: &str = "attribute path failed";
 /// probe could read (`probe <module>: loaded, no container`).
 pub const PY_NO_CONTAINER_MARK: &str = "loaded, no container";
 
+/// The start of the status a Python or Node agent writes for a module the workload did not import
+/// (`probe <module>: module not loaded ...`). Any other status says the module loaded.
+pub const PY_NOT_LOADED_MARK: &str = "module not loaded";
+
 /// The text of the Python agent's status line for a probe that read a holder.
 pub const PY_PROBE_OK_MARK: &str = "ok";
 
@@ -241,6 +245,16 @@ pub const PY_PROBE_OK_MARK: &str = "ok";
 /// existed at a checkpoint (`probe <path>: no live instance of <class> ...`). The trend reads
 /// it, and the run warns on it.
 pub const PY_NO_INSTANCE_MARK: &str = "no live instance of ";
+
+/// The text a `not_wired` detail carries when a Python probe read only part of its holder: the
+/// instances it could not scan (objects frozen with `gc.freeze`), a value with no readable
+/// length, or a read the time limit stopped. A rerun or a cheaper driver can change it.
+pub const WIRING_PARTIAL_MARK: &str = "partial read";
+
+/// The text a `not_wired` detail carries when the coverage of the same run shows the function
+/// that holds the target's writers ran. A path the tool could not resolve in such a run is the
+/// tool's fault, not a driver that never called the code, so one run settles it.
+pub const WIRING_CODE_RAN_MARK: &str = "coverage shows the code ran";
 
 /// Why a probe read nothing under the one verdict `not_wired`. Read it from the detail with
 /// [`WiringCause::of_detail`]; every text that explains the verdict takes its words from here.
@@ -258,12 +272,18 @@ pub enum WiringCause {
     /// Python instance probe: the class was found and no live instance of it existed at any
     /// checkpoint. The fix is in the driver: keep one instance alive.
     NoInstance,
+    /// Python: the probe read only part of the holder (frozen instances, a value of a kind it
+    /// cannot size, or a read the time limit cut). A sum of the part may show growth, but a flat
+    /// one says nothing. A rerun or a cheaper driver can change it.
+    Partial,
 }
 
 impl WiringCause {
     /// The cause a `not_wired` detail says. An empty or unknown detail is [`Self::Unrecorded`].
     pub fn of_detail(detail: &str) -> Self {
-        if detail.contains(WIRING_PATH_FAILED_MARK) {
+        if detail.contains(WIRING_PARTIAL_MARK) {
+            Self::Partial
+        } else if detail.contains(WIRING_PATH_FAILED_MARK) {
             Self::PathFailed
         } else if detail.contains(WIRING_NO_SIZE_MARK) {
             Self::NoSize
@@ -286,6 +306,9 @@ impl WiringCause {
                 "not measured: the module loaded and the tool could not resolve the path of the holder"
             }
             Self::NoInstance => "not measured: no live instance of the class existed to read",
+            Self::Partial => {
+                "not measured: the probe read only part of the holder (frozen objects, a value it cannot size, or the time limit), and a part that stays flat says nothing"
+            }
         }
     }
 
@@ -298,10 +321,13 @@ impl WiringCause {
             }
             Self::Unrecorded => "read the limitations of the run for why the probe read nothing",
             Self::PathFailed => {
-                "the tool could not resolve the holder's path (see the failed part in the limitations): it is no driver fix"
+                "the tool could not resolve the holder's path (see the failed part in the limitations); a driver that calls the code of the holder's writers is tried once, and a run whose coverage shows that code ran settles it as not measured"
             }
             Self::NoInstance => {
                 "keep one instance of the class alive until the last checkpoint (build it in setup or keep it in the state the units share)"
+            }
+            Self::Partial => {
+                "a rerun with a cheaper driver may read all of it; frozen objects and values with no length stay unread, so growth is the only reading the probe can give"
             }
         }
     }
@@ -324,12 +350,26 @@ impl WiringCause {
 /// object, a Python instance probe needs one live instance. `type_name` is the class or type.
 pub fn not_wired_remedy(target: &ProbeTarget, type_name: &str) -> String {
     match target {
+        ProbeTarget::PyInstance { .. } => format!(
+            "{}{PY_REMEDY_WHERE}",
+            not_wired_remedy_short(target, type_name)
+        ),
+        _ => not_wired_remedy_short(target, type_name),
+    }
+}
+
+/// The where of the Python remedy, which the short form leaves out.
+const PY_REMEDY_WHERE: &str = " (build it in setup or keep it in the state the units share)";
+
+/// [`not_wired_remedy`] without the hint of where to keep the object, for a line with no room.
+pub fn not_wired_remedy_short(target: &ProbeTarget, type_name: &str) -> String {
+    match target {
         ProbeTarget::GoField { .. } => {
             format!("call dlaTrack(<your {type_name}>) in setup of the driver")
         }
-        ProbeTarget::PyInstance { .. } => format!(
-            "keep an instance of {type_name} alive until the last checkpoint (build it in setup or keep it in the state the units share)"
-        ),
+        ProbeTarget::PyInstance { .. } => {
+            format!("keep an instance of {type_name} alive until the last checkpoint")
+        }
         _ => WiringCause::Unrecorded.advice().to_owned(),
     }
 }
@@ -1969,6 +2009,21 @@ mod tests {
             said.contains("keep an instance of Cache alive") && !said.contains("dlaTrack"),
             "{said}"
         );
+        // The short form is the same remedy without the hint of where to keep the object, and
+        // the long form is built from it (a changed text can never leave the short one stale).
+        let short = not_wired_remedy_short(&py, "Cache");
+        assert!(
+            !short.contains("(build it in setup") && said.starts_with(&short),
+            "{short} / {said}"
+        );
+        assert!(said.len() > short.len());
+        // A partial read is its own cause, even when its words also name a missing instance or
+        // a failed path; a rerun can change it, so it is no driver fix.
+        let partial = WiringCause::of_detail(
+            "probe P1 (a.C.f) partial read: no instance of the class was found, attribute path failed",
+        );
+        assert_eq!(partial, WiringCause::Partial);
+        assert!(!partial.is_driver_fix() && partial.not_measured().contains("part of the holder"));
         let cause = WiringCause::of_detail(
             "probe P1 found no live instance of pkg.m.Cache at any checkpoint",
         );

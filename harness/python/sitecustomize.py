@@ -444,9 +444,10 @@ def _opaque(obj):
     return root in _OPAQUE_ROOTS
 
 
-def walk(root, *more):
+def walk(root, *more, deadline=None):
     """Return (objects, shallow_bytes, truncated) reachable from root (and from `more`, sharing
-    one visited set, so an object two roots hold is counted once); iterative and bounded."""
+    one visited set, so an object two roots hold is counted once); iterative and bounded by the
+    object cap and, when `deadline` (a `time.monotonic()` value) is given, by the clock."""
     seen = set()
     stack = [root, *more]
     count = 0
@@ -462,6 +463,8 @@ def walk(root, *more):
         if isinstance(obj, _SKIP_TYPES):
             continue
         if count >= _MAX_OBJECTS:
+            return count, total, True
+        if deadline is not None and not count & 255 and time.monotonic() > deadline:
             return count, total, True
         count += 1
         try:
@@ -674,6 +677,10 @@ def _with_subclasses(cls):
     return out
 
 
+_PARTIAL_MARK = "partial read"  # the agent's words for a read that left instances out (the trend reads it)
+_FROZEN_WHY = "objects are frozen (gc.freeze) and are not scanned, so an instance among them is not read; the sum may leave instances out"
+
+
 def _instance_index(objs, limitations):
     """The live instances of every probed class (and its subclasses), from the list of objects the
     checkpoint already built: `{id(type): [instances]}` and the bookkeeping the reads need. One
@@ -701,7 +708,7 @@ def _instance_index(objs, limitations):
         pass
     if frozen:
         limitations.append(
-            f"instance probes: {frozen} objects are frozen (gc.freeze) and are not scanned; instances among them are missing, so no sum is written once objects were frozen after instances were first read"
+            f"instance probes: {frozen} objects are frozen (gc.freeze) and are not scanned; instances among them are missing, so a sum leaves them out (a flat sum is not a reading) and no sum is written once objects were frozen after instances were first read"
         )
     return {"by_type": by_type, "types": wanted, "frozen": frozen, "scanned": len(objs)}
 
@@ -744,7 +751,7 @@ def _read_instance_attr(obj, names):
     return _MISSING, None
 
 
-def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitations):
+def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitations, walk_deadline=None):
     path = f"{modname}.{qualname}.{attr}"
     base = {"id": probe_id, "name": f"{qualname}.{attr}", "path": path, "size": None, "reachable": None, "bytes": None, "instances": None, "max": None, "agg": "sum", "partial": None, "error": None}
     mod = _find_module(modname)
@@ -766,8 +773,18 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
     if total:
         state["seen"] = True
     base["instances"] = float(total)
+    if frozen_now:
+        # Instances among the frozen objects are not scanned: a sum of the rest may leave some out.
+        # It still shows growth; the verdict never reads it as flat (`partial read`).
+        note = f"probe {path}: {_PARTIAL_MARK}: {_FROZEN_WHY}"
+        if note not in limitations:
+            limitations.append(note)
     if total == 0:
-        base["error"] = f"no live instance of {modname}.{qualname} at this checkpoint: nothing measured"
+        if frozen_now:
+            base["partial"] = True
+            base["error"] = f"{_PARTIAL_MARK}: no instance of the class was found, and {frozen_now} objects are frozen (gc.freeze) and not scanned, so an instance may be among them: nothing measured"
+        else:
+            base["error"] = f"no live instance of {modname}.{qualname} at this checkpoint: nothing measured"
         return base
     names = [attr]
     if attr.startswith("__") and not attr.endswith("__"):
@@ -775,6 +792,7 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
     values = []  # (size, value) of the instances that hold the attribute
     descriptor = False
     unsized = False
+    nones = 0
     read = 0
     for obj in instances:
         if read % _INSTANCE_CHUNK == 0 and time.monotonic() > deadline:
@@ -785,6 +803,9 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
             descriptor = True
         if value is _MISSING:
             continue
+        if value is None:
+            nones += 1  # an empty slot, not a value of another kind
+            continue
         size = _safe_len(value)
         if size is None:
             unsized = True
@@ -792,31 +813,40 @@ def _instance_record(probe_id, modname, qualname, attr, index, deadline, limitat
         values.append((size, value))
     if read < total:
         base["partial"] = True
-        base["error"] = f"could not read the field: instance read stopped after {_instance_deadline_s():g} s: {read} of {total} instances read; no sum is written because a partial sum would hide growth"
+        base["error"] = f"{_PARTIAL_MARK}: instance read stopped after {_instance_deadline_s():g} s: {read} of {total} instances read; no sum is written because a partial sum would hide growth"
         return base
     if state["tainted"]:
         base["partial"] = True
-        base["error"] = f"could not read the field: {total} live instances found, but {frozen_now} objects were frozen (gc.freeze) after instances were first read, so some may be hidden; no sum is written because a partial sum would hide growth"
+        base["error"] = f"{_PARTIAL_MARK}: {total} live instances found, but {frozen_now} objects were frozen (gc.freeze) after instances were first read, so some may be hidden; no sum is written because a partial sum would hide growth"
         return base
     if not values:
         if descriptor:
             base["error"] = "could not read the field: the name is a property or descriptor, so it is not read (a probe never runs project code)"
         elif unsized:
             base["error"] = "could not read the field: the value is not a built-in container, so its length cannot be read without running project code"
+        elif nones:
+            base["error"] = f"could not read the field: {total} live instances found, the attribute is None in the ones that set it: nothing measured"
         else:
             base["error"] = f"could not read the field: {total} live instances found, none has the attribute set: nothing measured"
         return base
     if unsized:
-        note = f"probe {path}: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out"
+        # A sum of the sized instances only: it may show growth, but a flat one says nothing.
+        note = f"probe {path}: {_PARTIAL_MARK}: some instances hold a value that is not a built-in container; its length is not read, so the sum leaves them out"
         if note not in limitations:
             limitations.append(note)
     base["size"] = float(sum(v[0] for v in values))
     base["instances"] = float(len(values))
     base["max"] = float(max(v[0] for v in values))
     top = sorted(values, key=lambda v: v[0], reverse=True)[:_INSTANCE_WALK_TOP]
-    reachable, nbytes, truncated = walk(*[v[1] for v in top])
+    walk_until = time.monotonic() + _instance_deadline_s()
+    if walk_deadline is not None:
+        walk_until = min(walk_until, walk_deadline)  # one budget for the walks of all instance probes
+    reachable, nbytes, truncated = walk(*[v[1] for v in top], deadline=walk_until)
     if truncated:
-        base["error"] = f"walk truncated at {_MAX_OBJECTS} objects"
+        if time.monotonic() > walk_until:
+            base["error"] = f"walk stopped at the deadline after {_instance_deadline_s():g} s: reachable and bytes are not read"
+        else:
+            base["error"] = f"walk truncated at {_MAX_OBJECTS} objects"
     else:
         base["reachable"] = float(reachable)
         base["bytes"] = float(nbytes)
@@ -846,6 +876,7 @@ def _probes(limitations, instances=None):
     statuses = []  # one `probe <path>: <status>` line per probe, outside the column cap
     deadline = time.monotonic() + _PROBE_DEADLINE_S
     instance_deadline = time.monotonic() + _instance_deadline_s()
+    instance_walk_deadline = instance_deadline + _instance_deadline_s()  # the reads, then the walks, of all instance probes
     for spec in specs:
         path = None
         try:
@@ -878,12 +909,12 @@ def _probes(limitations, instances=None):
             if kind == "pymodule":
                 found = _module_probes(probe_id, modname, mod, deadline)
                 out.extend(found)
-                if found:
+                if time.monotonic() > deadline:
+                    statuses.append(f"probe {path}: {_PARTIAL_MARK}: the walk stopped at the deadline after {_PROBE_DEADLINE_S:.0f} s, so the holder was not read to the end")
+                elif found:
                     statuses.append(f"probe {path}: ok")
-                elif time.monotonic() <= deadline:
-                    statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
                 else:
-                    statuses.append(f"probe {path}: attribute path failed: walk stopped at the deadline")
+                    statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
             elif kind == "pyglobal":
                 name = target.get("name")
                 out.append(_record(probe_id, name, path, _resolve_path(mod, name)))
@@ -896,7 +927,7 @@ def _probes(limitations, instances=None):
                 if instances is None:
                     out.append(_record(probe_id, path, path, None, "instance index not built at this point: nothing measured"))
                 else:
-                    out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations))
+                    out.append(_instance_record(probe_id, modname, target.get("qualname"), target.get("attr"), instances, instance_deadline, limitations, instance_walk_deadline))
         except _PathFailed as exc:
             statuses.append(f"probe {path}: attribute path failed at {exc.part!r}: {type(exc.cause).__name__}: {str(exc.cause)[:120]}")
         except BaseException as exc:
@@ -1113,9 +1144,16 @@ def _write_json(path, doc, list_key=None):
     # the middle of a write leaves no torn file (the runner lists a retention file of a killed
     # process only when it parses).
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text + "\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)  # a full disk leaves no half file the size count cannot see
+        except OSError:
+            pass
+        raise
 
 
 def _dump_here(seq, warmup, rounds, dumps):
@@ -3136,10 +3174,10 @@ def _build(phase, x, last):
             captures = _capture_now(phase, x, last, types_full, objs, limitations, counted)
             if captures:
                 rec["captures"] = captures
+        t_probe = time.monotonic()  # the forecast of the last checkpoint counts the instance index too
         instances = _instance_index(objs, limitations)
         del objs, types_full
         mark_phase(f"{phase} record at x={x}: probes")
-        t_probe = time.monotonic()
         rec["probes"] = _probes(limitations, instances)
         if phase == "checkpoint":
             _deadline_note("probe", time.monotonic() - t_probe)

@@ -210,6 +210,7 @@ class AtomicWrite(unittest.TestCase):
             finally:
                 os.replace = real
             self.assertFalse(os.path.exists(path))
+            self.assertEqual(os.listdir(tmp), [], "a write that failed removes its half file too")
             agent._write_json(path, {"dla_pyretain": 1, "walk": {}})
             self.assertTrue(os.path.exists(path))
             self.assertEqual(os.listdir(tmp), ["py-1.retain.json"], "a normal write leaves no .tmp")

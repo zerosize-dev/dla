@@ -5061,6 +5061,8 @@ fn run_loaded(
         "pruned_captures": out.pruned_captures.iter().map(keep::Pruned::to_json).collect::<Vec<_>>(),
         "ffi_sites": out.ffi_sites.iter().map(ffi_site_json).collect::<Vec<_>>(),
         "driver_digest": dla_core::harness::driver_digest(&ctx.run_dir, &manifest.id),
+        // The limit the run was made with: a parked capture asks again when it changes.
+        "timeout_secs": opts.timeout_secs.unwrap_or(manifest.timeout_secs),
         "setup_digest": dla_core::harness::setup_digest(&ctx.run_dir, &manifest.id),
         "purpose": manifest.purpose.map(|p| p.as_str()),
         "varies": varies,
@@ -5392,17 +5394,13 @@ fn unwired_probe_line(out: &RunOutput, harness: &str) -> Option<String> {
     }
     // The first listed probe names the fix: Python keeps an instance alive, Go tracks one.
     let fix = if probes[0].2 {
-        dla_core::harness::not_wired_remedy(
+        dla_core::harness::not_wired_remedy_short(
             &dla_core::harness::ProbeTarget::PyInstance {
                 module: String::new(),
                 qualname: String::new(),
                 attr: String::new(),
             },
             types[0],
-        )
-        .replace(
-            " (build it in setup or keep it in the state the units share)",
-            "",
         )
     } else {
         format!("add dlaTrack(<your {}>) in dlaSetup", types[0])

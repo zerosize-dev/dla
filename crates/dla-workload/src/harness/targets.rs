@@ -1102,7 +1102,7 @@ pub fn focus_notes(
             )
     }) {
         out.push(
-            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, the tool could not resolve the holder's path, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, it read only part of the holder, the tool could not resolve the holder's path, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them. A target whose path failed is asked once more with a driver that calls the code of its writers.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {
@@ -1356,6 +1356,26 @@ mod tests {
                 && !n
                     .iter()
                     .any(|x| x.contains("dlaTrack") || x.contains("another reading")),
+            "{n:?}"
+        );
+        // A partial read is not a dlaTrack fix either, and the general sentence says so.
+        let mut part = missed.clone();
+        part.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::NotWired,
+                detail: format!(
+                    "probe a.Reg._items {}: objects are frozen",
+                    dla_core::harness::WIRING_PARTIAL_MARK
+                ),
+                writers: Vec::new(),
+            },
+        );
+        let n = focus_notes(&part, &asked);
+        assert!(
+            n.iter()
+                .any(|x| x.contains("it read only part of the holder")),
             "{n:?}"
         );
         // A field with no size is not a dlaTrack fix: its own note, and no Not wired note.
