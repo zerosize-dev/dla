@@ -1,0 +1,33 @@
+Python holders the probe could not read are no longer "not reached", capture runs keep their last round, a capture that failed twice is parked
+
+A blind run on a real Python library with a `src/` layout stopped after 2 h 18 min with 41 budget
+minutes left and nothing more to do. 11 of the 13 targets the queue called "not reached" were never
+read. Five were lost because the census owner kept the `src.` prefix that the import path drops, so
+the probe asked the module for an attribute `src`. Six were instance attributes (`self._x = {}`),
+which no Python probe could read. Every Python capture run was killed by the time limit inside its
+last round, so no retention record was written, and eight open items waited on one for ever while the
+stop hook kept asking for it.
+
+- One helper maps a Python census owner to its import path for every layout (a `src/` layout without
+  `src/__init__.py` drops `src`). The Python agent writes a status for every probe, outside the column
+  cap: `ok`, module not loaded, attribute path failed (with the part and the exception), loaded with
+  no container, or `partial read`. Only a module that was not imported is `not_loaded`; a failed path,
+  a loaded module with nothing readable, or a cut read is `not_wired` with its own cause (`PathFailed`,
+  `Partial`), then falls back to the coverage verdict. The Node agent had the same holes (a loaded
+  module with only class fields, a binding of a module loaded before the agent, an ES module it cannot
+  check, a cut walk) and is fixed alike.
+- Instance attributes get an automatic `py-instance` probe: the agent finds the live instances of the
+  class and writes the sum of the attribute's sizes, with `.instances`, `.max`, `.reachable` and
+  `.bytes` beside it. A side column is never the holder's reading. Frozen objects, values with no
+  length or a read the deadline cut give `partial read`; no live instance is its own cause.
+- A partial or cut reading can show growth but never settles a target as flat. A path the tool could
+  not resolve settles after one run only when that run's coverage shows the writers' code ran;
+  otherwise it gets one retry with a changed driver, as before.
+- The Python agent measures what its checkpoints cost. When the time left would not hold another
+  round and the last checkpoint, it makes this checkpoint the last, takes the retention walk first and
+  ends the series (`SERIES STOPPED EARLY`). A short series never reads as flat. A retention walk the
+  time limit cut is marked `walk_cut` and is no capture for any reader.
+- A capture that wrote no usable file in two runs with the same driver, mode and `timeout_secs` is
+  parked. It leaves the stop hook's demand list while other work can be measured, stays in the final
+  gate and the status with its cause, and is asked for again after a changed driver, mode or
+  `timeout_secs`. A run cut by the run deadline or made with a `--timeout` override is no failure.
