@@ -358,19 +358,9 @@ fn candidates(ctx: &ToolCtx, ledger: &Ledger, rt: Runtime) -> Vec<Cand> {
 }
 
 /// Dotted module name of a Python source file (`ingest/registry.py` -> `ingest.registry`;
-/// a `src/` layout without `src/__init__.py` drops `src`).
+/// a `src/` layout without `src/__init__.py` drops `src`). See [`dla_census::model::python_module`].
 pub fn python_module(project: &Path, rel: &str) -> String {
-    let mut parts: Vec<&str> = rel.trim_end_matches(".py").split('/').collect();
-    if parts.last() == Some(&"__init__") {
-        parts.pop();
-    }
-    if parts.first() == Some(&"src")
-        && parts.len() > 1
-        && !project.join("src/__init__.py").is_file()
-    {
-        parts.remove(0);
-    }
-    parts.join(".")
+    dla_census::model::python_module(project, rel)
 }
 
 fn jvm_class_of(owner: &str) -> Option<(&str, &str)> {
@@ -422,12 +412,9 @@ fn targets_for(
             }
         }
         Runtime::Python => {
-            let m = python_module(project, file);
-            let rest = c
-                .owner
-                .strip_prefix(&format!("{m}."))
-                .unwrap_or(&c.owner)
-                .to_owned();
+            // The census owner keeps `src.` of a `src/` layout; the probe asks the interpreter
+            // for the import path, so module and qualname both come from the shared helper.
+            let (m, rest) = dla_census::model::python_import_owner(project, file, &c.owner);
             match c.kind.as_str() {
                 // A cached module-level function is read as a global: the wrapper's size is
                 // its `currsize`.

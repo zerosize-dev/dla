@@ -473,6 +473,23 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 ),
             );
         }
+        // Python: the agent says what each probe saw (`probe <path>: <status>`), outside the
+        // column cap, so a failed read is told from a module that never loaded.
+        let py_path = match &p.target {
+            dla_core::harness::ProbeTarget::PyGlobal { module, name } => {
+                Some(format!("{module}.{name}"))
+            }
+            dla_core::harness::ProbeTarget::PyAttr { module, qualname } => {
+                Some(format!("{module}.{qualname}"))
+            }
+            dla_core::harness::ProbeTarget::PyModule { module } => Some(module.clone()),
+            _ => None,
+        };
+        if let Some(path) = py_path
+            && let Some(v) = python_status_verdict(inp, f, &p.id, &path)
+        {
+            return v;
+        }
         let what = match &p.target {
             dla_core::harness::ProbeTarget::PyGlobal { module, name } => format!("{module}.{name}"),
             dla_core::harness::ProbeTarget::PyAttr { module, qualname } => {
@@ -583,6 +600,80 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
         );
     }
     coverage_verdict(inp, f)
+}
+
+/// The verdict of a Python probe with no column, from the statuses the agent wrote for it
+/// (`probe <path>: ok`, `module not imported`, `attribute path failed at <part>: <exception>`,
+/// `loaded, no container`). `None` when the agent wrote none for the path: nothing then says why
+/// there is no column, and the caller keeps the older reading. Only a module the workload did
+/// not import is `not_loaded`; a failed path or a loaded module with no readable holder is
+/// `not_wired` (the tool could not read it: not measured, never a miss), unless the coverage
+/// says the function did not run, and then it is that miss.
+fn python_status_verdict(
+    inp: &Inputs<'_>,
+    f: &FindingId,
+    probe: &str,
+    path: &str,
+) -> Option<TargetVerdict> {
+    use dla_core::harness::{
+        PY_NO_CONTAINER_MARK, PY_PROBE_OK_MARK, WIRING_NO_SIZE_MARK, WIRING_PATH_FAILED_MARK,
+    };
+    let prefix = format!("probe {path}: ");
+    let said: Vec<&str> = inp
+        .series
+        .limitations
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .collect();
+    if said.is_empty() {
+        return None;
+    }
+    let make = |verdict, detail: String| TargetVerdict {
+        finding: f.clone(),
+        verdict,
+        column: None,
+        detail,
+        declared: false,
+        writers: Vec::new(),
+    };
+    // A later checkpoint can read what an earlier one could not: the best status leads.
+    if said.contains(&PY_PROBE_OK_MARK) {
+        let mut v = coverage_verdict(inp, f);
+        v.detail = format!(
+            "probe {probe} ({path}) read its holder but no column of it was kept (see the limitations about dropped probe columns); {}",
+            v.detail
+        );
+        return Some(v);
+    }
+    let unread = |own: String| {
+        let cov = coverage_verdict(inp, f);
+        if matches!(
+            cov.verdict,
+            Verdict::NotExecuted | Verdict::WriterNotExecuted
+        ) {
+            let mut v = cov;
+            v.detail = format!("{own}; {}", v.detail);
+            return v;
+        }
+        make(Verdict::NotWired, format!("{own}; {}", cov.detail))
+    };
+    if said.iter().any(|w| w.starts_with(WIRING_PATH_FAILED_MARK)) {
+        let w = said
+            .iter()
+            .find(|w| w.starts_with(WIRING_PATH_FAILED_MARK))
+            .copied()
+            .unwrap_or_default();
+        return Some(unread(format!(
+            "probe {probe} ({path}) {w}; its holder was not read, so this target is not measured (the code may have run)"
+        )));
+    }
+    if said.iter().any(|w| w.starts_with(PY_NO_CONTAINER_MARK)) {
+        return Some(unread(format!(
+            "probe {probe} ({path}) {WIRING_NO_SIZE_MARK} (the module is loaded and holds no container the probe reads); its size was not read, so this target is not measured (the code may have run)"
+        )));
+    }
+    // Only a module the workload did not import is `not_loaded`: the caller says that.
+    None
 }
 
 /// The function enclosing a site: its name (`Class.method`), start line and end line, and

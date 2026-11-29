@@ -435,6 +435,7 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
             WiringCause::Untracked,
             WiringCause::NoSize,
             WiringCause::Unrecorded,
+            WiringCause::PathFailed,
         ] {
             let of_cause = || {
                 q.missed

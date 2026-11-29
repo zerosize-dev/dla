@@ -4294,3 +4294,13 @@ unattended run at a time and no builder beside it.
   read res.stack so a failed signal is said), tests a_shells_stdout_and_stderr_both_reach_the_process_log and
   the_stop_lines_are_written_after_the_process_is_gone (mutations seen failing), AB3 limits sentence. My checks: fmt,
   clippy, lib harness::run 57, harness_run 69 green. Snapshot WITH CI next; stop-hook snapshots meanwhile [skip ci].
+
+## 2026-11-29: AB on main, AC building
+- CI run 46209299958 on snapshot 1463c20: 15/15 green (Windows Gradle tests pass with the plain log handle).
+- Round AB on main as 47cd1d5 (commit-message-53), pushed main + dev/wonderful-mccarthy-algc5s.
+- Version 0.9.0-preview.20 as 6bfd392, pushed; release.yml triggered (publish true); waiter bt1ke3ga6 (u183/rel-wait.sh, tag preview.20).
+  After it: `bash $sp/u180/rig.sh v0.9.0-preview.20 6bfd392`.
+- Round AC workflow wf_09997918-764 (task wqd34rxiy) launched from u187/ac-build.js (fixed an apostrophe that broke a
+  JS string; brief points at 47cd1d5). Stop-hook snapshots while it builds: "[skip ci]".
+- After AC: verify myself, snapshot with CI, main, preview.21, blind reruns (b2-mcp rerun first).
+- preview.20 released (11 assets, target 6bfd392); rig refreshed (dla 0.9.0-preview.20, plugin from 6bfd392).

@@ -226,6 +226,20 @@ pub const WIRING_NO_SIZE_MARK: &str = "could not read the field";
 /// The text a `not_wired` detail carries when no `probe <path>:` limitation said why it read nothing.
 pub const WIRING_UNRECORDED_MARK: &str = "read nothing and no reason was recorded";
 
+/// The text a `not_wired` detail carries when the Python probe found its module loaded and the
+/// attribute path of the holder failed (the agent says it after `probe <path>: `).
+pub const WIRING_PATH_FAILED_MARK: &str = "attribute path failed";
+
+/// The text of the Python agent's status line for a module that was loaded and had no container the
+/// probe could read (`probe <module>: loaded, no container`).
+pub const PY_NO_CONTAINER_MARK: &str = "loaded, no container";
+
+/// The text of the Python agent's status line for a module the workload had not imported.
+pub const PY_NOT_IMPORTED_MARK: &str = "module not imported";
+
+/// The text of the Python agent's status line for a probe that read a holder.
+pub const PY_PROBE_OK_MARK: &str = "ok";
+
 /// Why a probe read nothing under the one verdict `not_wired`. Read it from the detail with
 /// [`WiringCause::of_detail`]; every text that explains the verdict takes its words from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,12 +250,17 @@ pub enum WiringCause {
     NoSize,
     /// The probe read nothing and no reason was recorded.
     Unrecorded,
+    /// Python: the module was loaded and the attribute path of the holder failed. The tool could
+    /// not resolve the path; it is no driver fault.
+    PathFailed,
 }
 
 impl WiringCause {
     /// The cause a `not_wired` detail says. An empty or unknown detail is [`Self::Unrecorded`].
     pub fn of_detail(detail: &str) -> Self {
-        if detail.contains(WIRING_NO_SIZE_MARK) {
+        if detail.contains(WIRING_PATH_FAILED_MARK) {
+            Self::PathFailed
+        } else if detail.contains(WIRING_NO_SIZE_MARK) {
             Self::NoSize
         } else if detail.contains(GO_UNTRACKED_MARK) {
             Self::Untracked
@@ -256,6 +275,9 @@ impl WiringCause {
             Self::Untracked => "not measured: the probe was never wired",
             Self::NoSize => "not measured: the probe cannot read a size of that field kind",
             Self::Unrecorded => "not measured: the probe read nothing and no reason was recorded",
+            Self::PathFailed => {
+                "not measured: the module loaded and the tool could not resolve the path of the holder"
+            }
         }
     }
 
@@ -267,6 +289,9 @@ impl WiringCause {
                 "the target needs another reading (a site or a count column), not another driver"
             }
             Self::Unrecorded => "read the limitations of the run for why the probe read nothing",
+            Self::PathFailed => {
+                "the tool could not resolve the holder's path (see the failed part in the limitations): it is no driver fix"
+            }
         }
     }
 }

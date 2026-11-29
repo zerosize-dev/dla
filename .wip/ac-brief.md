@@ -1,9 +1,9 @@
 # Round AC: Python holders the tool could not read, captures killed before their record, items that block forever
 
-Repository /home/user/dla on `main`, after round AB (its changes are staged or committed: read them first with
-`git diff --cached` or `git log -1 -p`). Build with
+Repository /home/user/dla on `main`, after round AB (commit 47cd1d5, followed by the version commit 6bfd392: read
+it first with `git show 47cd1d5`). Build with
 `export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_INCREMENTAL=0`.
-Disk is short (about 1.5 GB free) and the shared `target/` is the only target dir: run only the test targets you
+Disk is short (about 1.3 GB free) and the shared `target/` is the only target dir: run only the test targets you
 touch (the full suite runs in CI). No commit, push, stash, branch switch, worktree or `cargo clean`. No Claude or
 model names anywhere. Never name a third-party project, library, package or its APIs in code, tests, comments or
 docs: synthetic names only (pkg, Cache, Server, Registry). Every new test fails under a mutation of the new code:

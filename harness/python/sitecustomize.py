@@ -577,6 +577,26 @@ def _resolve(root, dotted):
     return obj
 
 
+class _PathFailed(Exception):
+    """An attribute path that could not be walked: `part` is the name that failed."""
+
+    def __init__(self, part, cause):
+        super().__init__(part)
+        self.part = part
+        self.cause = cause
+
+
+def _resolve_path(root, dotted):
+    """`_resolve`, naming the part that failed (`_PathFailed`)."""
+    obj = root
+    for part in str(dotted).split("."):
+        try:
+            obj = getattr(obj, part)
+        except BaseException as exc:
+            raise _PathFailed(part, exc) from None
+    return obj
+
+
 def _normalise_kind(raw):
     return str(raw or "").replace("_", "").replace("-", "").lower()
 
@@ -595,8 +615,10 @@ def _probes(limitations):
         specs = specs.get("probes", [])
     out = []
     not_loaded = []
+    statuses = []  # one `probe <path>: <status>` line per probe, outside the column cap
     deadline = time.monotonic() + _PROBE_DEADLINE_S
     for spec in specs:
+        path = None
         try:
             probe_id = spec.get("id")
             target = spec.get("target") if isinstance(spec.get("target"), dict) else spec
@@ -604,23 +626,43 @@ def _probes(limitations):
             if not kind.startswith("py"):
                 continue  # another runtime's probe
             modname = target.get("module")
+            path = str(modname)
             mark_phase(f"checkpoint: probe {probe_id} ({kind} {modname})")
             mod = _find_module(modname)
+            if kind == "pyglobal":
+                path = f"{modname}.{target.get('name')}"
+            elif kind == "pyattr":
+                path = f"{modname}.{target.get('qualname')}"
             if mod is None:
                 if str(modname) not in not_loaded:
                     not_loaded.append(str(modname))
-                out.append(_record(probe_id, modname, modname, None, "module not loaded by the workload at this checkpoint (a probe never imports it)"))
+                statuses.append(f"probe {path}: module not imported by the workload at this checkpoint (a probe never imports it)")
                 continue
             if kind == "pymodule":
-                out.extend(_module_probes(probe_id, modname, mod, deadline))
+                found = _module_probes(probe_id, modname, mod, deadline)
+                out.extend(found)
+                if found:
+                    statuses.append(f"probe {path}: ok")
+                elif time.monotonic() <= deadline:
+                    statuses.append(f"probe {path}: loaded, no container (the module holds no container the probe reads)")
             elif kind == "pyglobal":
                 name = target.get("name")
-                out.append(_record(probe_id, name, f"{modname}.{name}", getattr(mod, name)))
+                out.append(_record(probe_id, name, path, _resolve_path(mod, name)))
+                statuses.append(f"probe {path}: ok")
             elif kind == "pyattr":
                 qual = target.get("qualname")
-                out.append(_record(probe_id, qual, f"{modname}.{qual}", _resolve(mod, qual)))
+                out.append(_record(probe_id, qual, path, _resolve_path(mod, qual)))
+                statuses.append(f"probe {path}: ok")
+        except _PathFailed as exc:
+            statuses.append(f"probe {path}: attribute path failed at {exc.part!r}: {type(exc.cause).__name__}: {str(exc.cause)[:120]}")
         except BaseException as exc:
-            out.append({"id": spec.get("id") if isinstance(spec, dict) else None, "name": None, "path": None, "size": None, "reachable": None, "bytes": None, "error": repr(exc)})
+            if path is not None:
+                statuses.append(f"probe {path}: attribute path failed: {type(exc).__name__}: {str(exc)[:120]}")
+            else:
+                out.append({"id": spec.get("id") if isinstance(spec, dict) else None, "name": None, "path": None, "size": None, "reachable": None, "bytes": None, "error": repr(exc)})
+    for line in statuses:
+        if line not in limitations:
+            limitations.append(line)
     if not_loaded:
         shown = ", ".join(not_loaded[:5]) + (f" and {len(not_loaded) - 5} more" if len(not_loaded) > 5 else "")
         limitations.append(

@@ -68,6 +68,39 @@ pub fn module_path(rel: &str) -> String {
         .replace('/', ".")
 }
 
+/// Dotted import name of a Python source file (`ingest/registry.py` gives `ingest.registry`,
+/// `ingest/__init__.py` gives `ingest`). A `src/` layout without `src/__init__.py` drops `src`:
+/// the interpreter imports `pkg.m`, not `src.pkg.m`. The census owner of a holder keeps `src.`
+/// (see [`module_path`]); [`python_import_owner`] maps one to the other.
+pub fn python_module(project: &std::path::Path, rel: &str) -> String {
+    let mut parts: Vec<&str> = rel.trim_end_matches(".py").split('/').collect();
+    if parts.last() == Some(&"__init__") {
+        parts.pop();
+    }
+    if parts.first() == Some(&"src")
+        && parts.len() > 1
+        && !project.join("src/__init__.py").is_file()
+    {
+        parts.remove(0);
+    }
+    parts.join(".")
+}
+
+/// The import path of a Python census owner: `(module, qualname)`, with `owner` found in the
+/// file `rel` (`src/pkg/m.py`, owner `src.pkg.m.Cache.items` gives `("pkg.m", "Cache.items")`).
+/// The one place that maps a census owner to what the interpreter can import, for every layout:
+/// the module drops a leading `src` as [`python_module`] does, and so does the owner prefix. An
+/// owner that does not start with the module of its file is returned whole as the qualname.
+pub fn python_import_owner(project: &std::path::Path, rel: &str, owner: &str) -> (String, String) {
+    let module = python_module(project, rel);
+    let census = module_path(rel);
+    let rest = [census.as_str(), module.as_str()]
+        .iter()
+        .find_map(|m| owner.strip_prefix(&format!("{m}.")))
+        .unwrap_or(owner);
+    (module, rest.to_owned())
+}
+
 impl Raw {
     /// A holder with no tracked name, whole-project scope and no member-access rule.
     pub fn new(

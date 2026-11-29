@@ -1082,7 +1082,7 @@ pub fn focus_notes(
         .any(|m| unwired(m) && cause_of(m) != dla_core::harness::WiringCause::Untracked)
     {
         out.push(
-            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
+            "Not measured: the probe of some targets read nothing in an earlier harness and dlaTrack is not the fix (the probe cannot read a size of that field kind, the tool could not resolve the holder's path, or no reason was recorded). Those targets need another reading (a site or a count column); do not add dlaTrack for them.".to_owned(),
         );
     }
     if missed.values().any(|m| !unwired(m)) {

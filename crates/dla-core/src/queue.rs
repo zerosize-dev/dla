@@ -582,7 +582,13 @@ impl Index {
             .iter()
             .map(|r| r.driver_key.as_str())
             .collect();
-        if wired.len() >= 2 && missed.is_empty() {
+        // The Python path cause is the tool's: a changed driver cannot resolve a path the tool
+        // could not walk, so one run settles it (as not measured, never as "never wired").
+        let tool_cause = self.wiring_runs(id).iter().any(|r| {
+            crate::harness::WiringCause::of_detail(r.detail.as_deref().unwrap_or_default())
+                == crate::harness::WiringCause::PathFailed
+        });
+        if (wired.len() >= 2 || tool_cause) && missed.is_empty() {
             return Standing::Settled(Why::NotWired);
         }
         Standing::Pending
@@ -1853,6 +1859,17 @@ impl ReportFacts {
             }
             (_, Some(_)) => "; missed once, no focus harness".to_owned(),
             _ => match self.index.wiring_miss(id) {
+                Some(m)
+                    if self.index.standing(id) == Standing::Settled(Why::NotWired)
+                        && m.wiring_cause() == crate::harness::WiringCause::PathFailed =>
+                {
+                    format!(
+                        "; {} ({}): {}",
+                        m.wiring_cause().not_measured(),
+                        m.harness,
+                        m.wiring_cause().advice()
+                    )
+                }
                 Some(m) if self.index.standing(id) == Standing::Settled(Why::NotWired) => format!(
                     "; {} (read not_wired by two drivers, {} the last): {}",
                     m.wiring_cause().not_measured(),
