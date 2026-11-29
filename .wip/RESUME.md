@@ -4290,3 +4290,7 @@ unattended run at a time and no builder beside it.
   EACCES on `echo >&2` in retry(), set -e exits 1, the online retry never runs (log has no DLA-BUILD line; Maven passes as
   its offline attempt succeeds). Fix workflow wf_d138d360-332 (task wbrm3a0hc): Windows plain handle, non-Sent markers
   after the kill, sh stdout/stderr test, AB3 limits sentence. Then verify, snapshot WITH CI, wait, main.
+- Fix done (wf_d138d360-332): open_process_log (Unix append, Windows plain), non-Sent markers after the kill (I made it
+  read res.stack so a failed signal is said), tests a_shells_stdout_and_stderr_both_reach_the_process_log and
+  the_stop_lines_are_written_after_the_process_is_gone (mutations seen failing), AB3 limits sentence. My checks: fmt,
+  clippy, lib harness::run 57, harness_run 69 green. Snapshot WITH CI next; stop-hook snapshots meanwhile [skip ci].

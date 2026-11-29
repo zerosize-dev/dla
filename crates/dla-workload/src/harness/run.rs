@@ -578,38 +578,60 @@ fn stop_with_stack(
 ) {
     let plan = finish::stack_plan(cfg!(unix), spec.runtime);
     res.stack = plan;
-    match plan {
-        finish::StackAsk::Sent(sig) => {
-            finish::append_log(
-                &spec.log,
-                &format!("dla: {why}; asking for a stack with SIG{sig}"),
-            );
-            if !dla_core::proc::kill_group(pid, sig) {
-                res.stack = finish::StackAsk::Unsupported("the signal could not be sent");
-            } else {
-                let until = Instant::now() + finish::STACK_WAIT;
-                while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-                    thread::sleep(Duration::from_millis(20));
-                }
+    // Only the Sent line is written while the child lives (its stack output must follow it).
+    // The other marker lines come after the stop: a child with a plain log handle could write
+    // over them.
+    if let finish::StackAsk::Sent(sig) = plan {
+        finish::append_log(
+            &spec.log,
+            &format!("dla: {why}; asking for a stack with SIG{sig}"),
+        );
+        if !dla_core::proc::kill_group(pid, sig) {
+            res.stack = finish::StackAsk::Unsupported("the signal could not be sent");
+        } else {
+            let until = Instant::now() + finish::STACK_WAIT;
+            while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(20));
             }
         }
-        finish::StackAsk::Unsupported(reason) => finish::append_log(
-            &spec.log,
-            &format!("dla: {why}; no stack was asked: {reason}"),
-        ),
-        finish::StackAsk::None => {}
     }
-    finish::append_log(&spec.log, "dla: stopped the process group");
     // The exit status of a stopped process is never read into `res.code`.
     kill_group(pid);
     let _ = child.kill();
     let _ = child.wait();
+    // `res.stack`, not `plan`: a signal that could not be sent is said here too.
+    if let finish::StackAsk::Unsupported(reason) = res.stack {
+        finish::append_log(
+            &spec.log,
+            &format!("dla: {why}; no stack was asked: {reason}"),
+        );
+    }
+    finish::append_log(&spec.log, "dla: stopped the process group");
 }
 
 /// Kills the process group of `pid` (`dla_core::proc`: `kill -s KILL -- -pgid`, or
 /// `taskkill /T /F` on Windows).
 fn kill_group(pid: u32) {
     let _ = dla_core::proc::kill_group(pid, "KILL");
+}
+
+/// Starts the process log empty and returns the handle the child gets for its output.
+///
+/// On Unix the handle appends, so the runner's marker lines and the process never overwrite
+/// each other. On Windows an append-only handle has no plain write right, and a POSIX shell
+/// there writes at an explicit offset and is refused; the child gets a plain write handle and
+/// the runner writes its lines after the process has stopped.
+fn open_process_log(path: &Path) -> std::io::Result<File> {
+    let plain = File::create(path)?;
+    #[cfg(unix)]
+    {
+        drop(plain);
+        fs::OpenOptions::new().append(true).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(plain)
+    }
 }
 
 /// Spawns, registers, samples and waits for one process; kills its group at the timeout.
@@ -622,13 +644,7 @@ fn exec(ctx: &ToolCtx, spec: &ExecSpec<'_>) -> Result<ExecResult, Refusal> {
     if let Some(dir) = spec.log.parent() {
         fs::create_dir_all(dir).map_err(|e| io_refusal(dir, e))?;
     }
-    // The log is started empty, then written through append handles only: the process and the
-    // runner (its marker lines) never overwrite each other.
-    File::create(&spec.log).map_err(|e| io_refusal(&spec.log, e))?;
-    let mut log = fs::OpenOptions::new()
-        .append(true)
-        .open(&spec.log)
-        .map_err(|e| io_refusal(&spec.log, e))?;
+    let mut log = open_process_log(&spec.log).map_err(|e| io_refusal(&spec.log, e))?;
     let (env, reused) = with_reused_env(&spec.env);
     if let Some((harness, names)) = &reused {
         use std::io::Write as _;
@@ -6195,6 +6211,105 @@ mod tests {
             res.spawn_error
         );
         assert!(!marker.exists(), "the process ran");
+    }
+
+    fn sh_on_path() -> bool {
+        Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn plain_ctx(dir: &Path) -> ToolCtx {
+        let ctx = ToolCtx {
+            project: dir.to_path_buf(),
+            run_dir: dir.join(".dla/r1"),
+            run_id: "r1".into(),
+            source_commit: "abc".into(),
+            data_flag: None,
+            worker: None,
+        };
+        fs::create_dir_all(&ctx.run_dir).unwrap();
+        dla_core::state::RunState::init(dir.to_str().unwrap(), Some("s"), 3600, None, now_utc())
+            .unwrap()
+            .save(&ctx.run_dir)
+            .unwrap();
+        ctx
+    }
+
+    fn sh_spec<'a>(
+        dir: &Path,
+        script: &str,
+        secs: u64,
+        runtime: Option<dla_core::runtime::Runtime>,
+    ) -> ExecSpec<'a> {
+        ExecSpec {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: dir.to_path_buf(),
+            env: Vec::new(),
+            log: dir.join("out.log"),
+            stderr_log: None,
+            timeout: Duration::from_secs(secs),
+            sample: false,
+            command: "sh",
+            vgdb: None,
+            finish: None,
+            runtime,
+        }
+    }
+
+    /// On Windows a POSIX shell cannot write through an append-only handle; this runs there
+    /// too. On Linux the defect cannot show: an append handle is writable by a shell.
+    #[test]
+    fn a_shells_stdout_and_stderr_both_reach_the_process_log() {
+        if !sh_on_path() {
+            eprintln!("skipped: no sh on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spec = sh_spec(
+            dir.path(),
+            "echo dla-out; echo dla-err >&2; echo dla-end",
+            20,
+            None,
+        );
+        let res = exec(&plain_ctx(dir.path()), &spec).unwrap();
+        assert!(res.spawn_error.is_none(), "{:?}", res.spawn_error);
+        let log = fs::read_to_string(&spec.log).unwrap();
+        let at = |n: &str| log.find(n).unwrap_or_else(|| panic!("{n} in {log:?}"));
+        assert!(at("dla-out") < at("dla-err"), "{log:?}");
+        assert!(at("dla-err") < at("dla-end"), "{log:?}");
+    }
+
+    /// The child keeps writing until it is killed, so a marker written before the kill would
+    /// be followed by more of its lines.
+    #[test]
+    fn the_stop_lines_are_written_after_the_process_is_gone() {
+        if !sh_on_path() {
+            eprintln!("skipped: no sh on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Rust has no stack on signal: the Unsupported marker is written on every platform.
+        let spec = sh_spec(
+            dir.path(),
+            "while :; do echo tick; sleep 0.05; done",
+            1,
+            Some(dla_core::runtime::Runtime::Rust),
+        );
+        let res = exec(&plain_ctx(dir.path()), &spec).unwrap();
+        assert!(res.timed_out, "the child was to be stopped");
+        let log = fs::read_to_string(&spec.log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        let n = lines.len();
+        assert!(n >= 3, "{log:?}");
+        assert!(
+            lines[0].starts_with("tick") || lines[0].contains("tick"),
+            "{log:?}"
+        );
+        assert!(lines[n - 2].contains("no stack was asked"), "{log:?}");
+        assert_eq!(lines[n - 1], "dla: stopped the process group", "{log:?}");
+        assert!(lines[..n - 2].iter().all(|l| *l == "tick"), "{log:?}");
     }
 
     #[test]
