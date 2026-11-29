@@ -29,6 +29,7 @@ class FakeAgent:
 
     def __init__(self):
         self.notes = []
+        self.note_at = []
         self.scopes = []
         self.checkpoints = 0
         self.traced_after_checkpoint = None
@@ -40,6 +41,7 @@ class FakeAgent:
 
     def note(self, text):
         self.notes.append(text)
+        self.note_at.append(self.checkpoints)  # the checkpoints taken when the note was made
 
     def checkpoint(self, _x, last=False):
         self.checkpoints += 1
@@ -200,6 +202,10 @@ class Frozen(unittest.TestCase):
         self.assertEqual(len(cuts), 2, agent.notes)
         self.assertTrue(cuts[0].startswith("the test loop cut its rounds from 7 to 4: "), cuts[0])
         self.assertTrue(cuts[1].startswith("the test loop cut its rounds from 4 to 3: "), cuts[1])
+        # The cut to two traced rounds comes after the second checkpoint (the first traced one was timed),
+        # not after the first (the warm-up's), when the forecast is still a guess.
+        at = {n: agent.note_at[i] for i, n in enumerate(agent.notes) if n in cuts}
+        self.assertEqual(at[cuts[1]], 2, at)
         self.assertIn("only 2 traced rounds fit", cuts[1])
         self.assertNotIn("traced rounds fit", cuts[0], "three traced rounds still fit the floor")
 

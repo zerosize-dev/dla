@@ -138,7 +138,7 @@ other workers do not count as a change).
   or open items still undispositioned, it opens the item "worker <w> stalled: ..." instead. The worker's
   open findings block the report either way. Resolve the worker's open findings yourself: `dla ledger close-rest` for the candidates its queue has finished with (a pending one in an open queue is measured first, as for the core's own), else with reasons and remedies
   (`--as unresolved --reason not_exercised` when nothing measured it, the reason `dla run status` prints; `inconclusive` when
-  the worker measured it; `env_unavailable` only when an environment failure stopped it), and tell the user a new run scoped to that
+  the worker measured it; `env_unavailable` only when an environment failure stopped it, and on a finding in an open queue only after a failed run of a harness that declared it), and tell the user a new run scoped to that
   runtime would cover it. A stalled worker is not restarted in the same run.
 - Record: `dla ledger resolve <O> --as unresolved --reason ... --remedy "start a new run for the <runtime> runtime"`.
 

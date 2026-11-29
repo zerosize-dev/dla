@@ -248,15 +248,72 @@ fn strip_annotation(text: &str) -> &str {
     t
 }
 
-/// Classifies the annotation of a class-body name by its root type.
+/// The members of a union annotation (`A | B`, `Union[A, B]`, `Optional[A]`), nested ones
+/// included; any other annotation is its own single member.
+fn union_members<'a>(text: &'a str, out: &mut Vec<&'a str>, depth: u8) {
+    let t = text.trim().trim_matches(['"', '\'']).trim();
+    let alts = split_top(t, '|');
+    let inner = t
+        .find('[')
+        .and_then(|i| t.strip_suffix(']').map(|u| &u[i + 1..]));
+    if depth < 6 && alts.len() > 1 {
+        for a in alts {
+            union_members(a, out, depth + 1);
+        }
+    } else if depth < 6
+        && let Some(i) = inner.filter(|_| matches!(annotation_name(t), "Union" | "Optional"))
+    {
+        for a in split_top(i, ',') {
+            union_members(a, out, depth + 1);
+        }
+    } else {
+        out.push(t);
+    }
+}
+
+/// True for the name of a collection type.
+fn container_type(name: &str) -> bool {
+    matches!(
+        name,
+        "dict"
+            | "list"
+            | "set"
+            | "deque"
+            | "defaultdict"
+            | "OrderedDict"
+            | "Counter"
+            | "ChainMap"
+            | "Mapping"
+            | "MutableMapping"
+            | "Sequence"
+            | "MutableSequence"
+            | "MutableSet"
+            | "Dict"
+            | "List"
+            | "Set"
+            | "Deque"
+            | "DefaultDict"
+            | "Queue"
+            | "SimpleQueue"
+            | "bytearray"
+            | "array"
+    )
+}
+
+/// Classifies the annotation of a class-body name by its root type; a union is a collection
+/// when any of its members is one.
 fn annotation_holder(text: &str) -> Ann {
+    let mut members = Vec::new();
+    union_members(text, &mut members, 0);
+    if members
+        .iter()
+        .any(|m| container_type(annotation_name(strip_annotation(m))))
+    {
+        return Ann::Container;
+    }
     let t = strip_annotation(text);
     match annotation_name(t) {
         "ClassVar" | "Final" => Ann::ClassLevel,
-        "dict" | "list" | "set" | "deque" | "defaultdict" | "OrderedDict" | "Counter"
-        | "ChainMap" | "Mapping" | "MutableMapping" | "Sequence" | "MutableSequence"
-        | "MutableSet" | "Dict" | "List" | "Set" | "Deque" | "DefaultDict" | "Queue"
-        | "SimpleQueue" | "bytearray" | "array" => Ann::Container,
         "str" | "bytes" | "tuple" | "Tuple" => Ann::Text,
         "int" | "float" | "bool" | "complex" | "Literal" | "datetime" | "date" | "time"
         | "timedelta" | "Path" | "PurePath" | "Callable" | "Any" | "None" | "NoneType"
@@ -311,6 +368,30 @@ enum Declared {
     ClassAttr,
 }
 
+/// True for a `field(..)` or `Field(..)` call.
+fn is_field_call(v: Node<'_>, src: &str) -> bool {
+    v.kind() == "call"
+        && matches!(
+            field_text(v, "function", src)
+                .unwrap_or("")
+                .rsplit('.')
+                .next(),
+            Some("field" | "Field")
+        )
+}
+
+/// A `field(..)` call whose default is a collection: `default_factory=list`, a lambda that
+/// returns one, or a collection literal as `default`.
+fn field_default_container(v: Node<'_>, src: &str) -> Option<(&'static str, Holder)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| {
+        Regex::new(r"(?:\bdefault_factory\s*=\s*(?:lambda\s*:\s*)?(?:[\w.]*\.)?(?:dict|list|set|deque|defaultdict|OrderedDict|Counter|ChainMap|WeakValueDictionary|WeakKeyDictionary|WeakSet|bytearray|array|Queue|SimpleQueue|LifoQueue|PriorityQueue)\b|\bdefault_factory\s*=\s*lambda\s*:\s*[\[{]|\bdefault\s*=\s*[\[{])").expect("static")
+    });
+    let args = field_text(v, "arguments", src)?;
+    r.is_match(args)
+        .then_some(("container", Holder::StaticGlobal))
+}
+
 fn declared(
     dataclass: bool,
     ann: &str,
@@ -318,13 +399,25 @@ fn declared(
     value: Option<Node<'_>>,
     src: &str,
 ) -> Declared {
-    let listed = value.and_then(|v| value_class(v, src, name, true, false));
+    // A `field(..)` call says nothing of the shape except by a collection as its default.
+    let listed = value.and_then(|v| {
+        if is_field_call(v, src) {
+            field_default_container(v, src)
+        } else {
+            value_class(v, src, name, true, false)
+        }
+    });
+    let field_call = value.is_some_and(|v| is_field_call(v, src));
     let shape = annotation_holder(ann);
     match shape {
         Ann::ClassLevel => return Declared::ClassAttr,
         Ann::Scalar => {
             return if listed.is_some_and(|(k, _)| k == "container") {
-                Declared::ClassAttr
+                if field_call {
+                    Declared::Field
+                } else {
+                    Declared::ClassAttr
+                }
             } else {
                 Declared::Drop
             };
@@ -335,16 +428,6 @@ fn declared(
         }
         _ => {}
     }
-    let field_call = value.is_some_and(|v| {
-        v.kind() == "call"
-            && matches!(
-                field_text(v, "function", src)
-                    .unwrap_or("")
-                    .rsplit('.')
-                    .next(),
-                Some("field" | "Field")
-            )
-    });
     if value.is_none() || field_call || dataclass {
         Declared::Field
     } else {
@@ -767,17 +850,45 @@ mod tests {
     #[test]
     fn a_field_that_holds_one_value_is_dropped_and_a_text_field_needs_a_growth_shape() {
         let src = "class S:\n    n: int = Field(default=0)\n    ok: bool\n    kind: Kind\n    code: str = Field(default='')\n    buf: str\n    buf2: str\n    def add(self, x):\n        self.buf += x\ns = S()\n";
-        assert_eq!(
-            owners(src, "instance-field"),
-            ["pkg.reg.S.code", "pkg.reg.S.buf"]
-        );
-        assert_eq!(members(src).len(), 2, "{:?}", run(src));
+        // `code: str = Field(default='')` is dropped: a `Field(..)` call says nothing of the
+        // shape unless its default is a collection, so the text annotation decides.
+        assert_eq!(owners(src, "instance-field"), ["pkg.reg.S.buf"]);
+        assert_eq!(members(src).len(), 1, "{:?}", run(src));
         // A self-referential rebind counts as growth as well.
         let rebind = "class S:\n    buf: str\n    def add(self, x):\n        self.buf = self.buf + x\ns = S()\n";
         assert_eq!(owners(rebind, "instance-field"), ["pkg.reg.S.buf"]);
         // A scalar annotation does not drop a name that is given a collection.
         let kept = "class S:\n    n: int = []\ns = S()\n";
         assert_eq!(owners(kept, "class-attr"), ["pkg.reg.S.n"]);
+    }
+
+    #[test]
+    fn a_field_call_counts_only_through_a_collection_default() {
+        // No collection default: a text or scalar field with a `Field(..)` or `field(..)` call
+        // is dropped, a text field unless the file rebinds it from itself.
+        let none = "class S:\n    a: str | None = Field(None, description='x')\n    b: str = Field(description='x')\n    c: int = field(default=0)\n    d: Any = field(default=None)\ns = S()\n";
+        assert!(members(none).is_empty(), "{:?}", run(none));
+        let grows = "class S:\n    a: str = Field(description='x')\n    def add(self, x):\n        self.a += x\ns = S()\n";
+        assert_eq!(owners(grows, "instance-field"), ["pkg.reg.S.a"]);
+        // A collection default keeps a scalar or text annotation.
+        let kept = "class S:\n    a: Any = field(default_factory=list)\n    b: str = Field(default_factory=dict)\n    c: int = Field(default=[])\n    d: Any = field(default_factory=lambda: [])\ns = S()\n";
+        assert_eq!(
+            owners(kept, "instance-field"),
+            ["pkg.reg.S.a", "pkg.reg.S.b", "pkg.reg.S.c", "pkg.reg.S.d"],
+            "{:?}",
+            run(kept)
+        );
+    }
+
+    #[test]
+    fn a_union_with_a_collection_member_is_a_collection() {
+        let src = "class S(Model):\n    a: str | list[str]\n    b: Union[int, List[int]]\n    c: Optional[Union[str, dict]]\n    d: int | None\n    e: Union[int, str]\ns = S()\n";
+        assert_eq!(
+            owners(src, "instance-field"),
+            ["pkg.reg.S.a", "pkg.reg.S.b", "pkg.reg.S.c"],
+            "{:?}",
+            run(src)
+        );
     }
 
     #[test]

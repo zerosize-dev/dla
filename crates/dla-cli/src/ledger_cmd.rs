@@ -1088,8 +1088,6 @@ fn refuse_env_unshown(
     let Err(not) = gate::env_shown(view, id) else {
         return Ok(());
     };
-    let python = runtime == "python";
-    let run = not.harness().map_or("<H>".to_owned(), ToOwned::to_owned);
     Err(Failure::refuse(
         core_codes::ENV_NOT_SHOWN,
         format!(
@@ -1097,15 +1095,28 @@ fn refuse_env_unshown(
             not.why()
         ),
         "a failed run of a harness that declared it, or a driver that reaches it",
-        format!(
-            "fill and run {run} (dla harness run {run} --mode both); if setup or every unit fails, the run records it and env_unavailable is accepted; if the unit ran and the code did not, a focus harness settles it as not reached{}",
-            if python {
-                "; for a per-connection object build the pair in setup (references/python.md, Connected pairs)"
-            } else {
-                ""
-            }
-        ),
+        env_not_shown_fix(&not, id, runtime == "python"),
     ))
+}
+
+/// The fix of an `env-not-shown` refusal: the harness to run, or, when none declared the
+/// finding, how to make one first.
+fn env_not_shown_fix(not: &gate::EnvNotShown, id: &FindingId, python: bool) -> String {
+    let lang = if python { "python" } else { "<lang>" };
+    let first = match not.harness() {
+        Some(h) => format!("fill and run {h} (dla harness run {h} --mode both)"),
+        None => format!(
+            "make a harness for it (dla harness gen --lang {lang} --driver --probe {id}), fill it, and run it (dla harness run <H> --mode both)"
+        ),
+    };
+    format!(
+        "{first}; if setup or every unit fails, the run records it and env_unavailable is accepted; if the unit ran and the code did not, a focus harness settles it as not reached{}",
+        if python {
+            "; for a per-connection object build the pair in setup (references/python.md, Connected pairs)"
+        } else {
+            ""
+        }
+    )
 }
 
 /// Refuses `--reason time_budget` while more time is left than the shared floor,
@@ -2212,4 +2223,30 @@ fn check_site_line(ctx: &Ctx, flag: &str, site: &str, owner: Option<&str>) -> Re
             shown.join(" | ")
         )
     }])
+}
+
+#[cfg(test)]
+mod env_fix_tests {
+    use super::*;
+
+    // With no harness that declared the finding there is none to run: the fix says how to make
+    // one, and never shows a placeholder as the harness to run first.
+    #[test]
+    fn the_fix_of_a_finding_no_harness_declared_makes_a_harness_first() {
+        let id: FindingId = "F7".parse().unwrap();
+        let fix = env_not_shown_fix(&gate::EnvNotShown::NoHarnessDeclared, &id, true);
+        assert!(
+            fix.contains("dla harness gen --lang python --driver --probe F7")
+                && !fix.contains("fill and run <H>")
+                && fix.contains("dla harness run <H> --mode both"),
+            "{fix}"
+        );
+        // A harness that declared it is the one named.
+        let fix = env_not_shown_fix(&gate::EnvNotShown::NeverRun("H2".into()), &id, false);
+        assert!(
+            fix.starts_with("fill and run H2 (dla harness run H2 --mode both)")
+                && !fix.contains("harness gen"),
+            "{fix}"
+        );
+    }
 }

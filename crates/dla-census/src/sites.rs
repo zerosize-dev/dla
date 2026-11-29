@@ -666,8 +666,9 @@ fn new_fn() -> &'static Regex {
 }
 
 /// True when `line` uses the holder `name` as a value: read as a bare right-hand side,
-/// passed as a call argument other than to `len`, `isinstance`, `str`, `bool` or `id`, or
-/// returned. Member access, an index, a call on it and a plain assignment to it are not.
+/// passed as a call argument other than to `len`, `isinstance`, `str`, `bool` or `id`,
+/// returned, or stored as a dict value, a list item, a spread or an operand of `or`, `and`
+/// or a conditional expression. Member access, an index, a call on it and a plain assignment to it are not.
 fn uses_as_value(line: &str, name: &str) -> bool {
     let b = line.as_bytes();
     line.match_indices(name).any(|(at, _)| {
@@ -695,7 +696,8 @@ fn uses_as_value(line: &str, name: &str) -> bool {
         if let Some(pre) = before.strip_suffix('=') {
             return !pre.ends_with(['=', '!', '<', '>']);
         }
-        if before.ends_with(['[', '{', ',']) {
+        // A list or dict item, a dict value, a lambda body, a spread (`*x`, `**x`).
+        if before.ends_with(['[', '{', ',', ':', '*']) {
             return true;
         }
         if let Some(open) = before.strip_suffix('(') {
@@ -715,7 +717,7 @@ fn uses_as_value(line: &str, name: &str) -> bool {
         before
             .rsplit(|c: char| !is_word_byte(c as u8) || !c.is_ascii())
             .next()
-            .is_some_and(|w| matches!(w, "return" | "yield" | "await"))
+            .is_some_and(|w| matches!(w, "return" | "yield" | "await" | "or" | "and" | "else"))
     })
 }
 
@@ -1537,6 +1539,8 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
     let mut removers: Vec<SiteFact> = Vec::new();
     let mut replacing: Vec<String> = Vec::new();
     let mut scoped: Vec<String> = Vec::new();
+    // A census site the credibility rule drops: it may still write or read the holder.
+    let mut dropped = false;
     for site in census_sites {
         let Some((rel, line)) = site_parts(site) else {
             continue;
@@ -1545,6 +1549,7 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         let stmt = sfc.statement(line);
         let chain = sfc.chain(line);
         if !credible(&chain, &stmt, sfc) {
+            dropped = true;
             continue;
         }
         let evs = events(&stmt, &name);
@@ -1618,7 +1623,8 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
                 .filter(|e| matches!(e.kind, Ev::Reset | Ev::Reassign))
                 .all(|e| {
                     e.kind == Ev::Reset
-                        || replaces_whole(sfc, &chain, &stmt, &name, owner_name, &e.rhs)
+                        || (!e.compound
+                            && replaces_whole(sfc, &chain, &stmt, &name, owner_name, &e.rhs))
                 })
             {
                 replacing.push(site.clone());
@@ -1715,6 +1721,8 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
     if !replacing.is_empty() && writers.iter().all(|w| replacing.contains(&w.site)) {
         facts.aliased = proj.aliased(fam, &name);
     }
+    // A dropped site may grow the old value: whole-value replacement is then not certain.
+    facts.aliased |= dropped && !replacing.is_empty();
     let listed = |v: Vec<String>| -> Vec<String> {
         v.into_iter()
             .filter(|s| writers.iter().any(|w| &w.site == s))

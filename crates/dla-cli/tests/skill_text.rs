@@ -1523,6 +1523,8 @@ fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_una
         "daemon=True",
         "a warning before exit means the collector freed it",
         "means something held it until shutdown",
+        "a freeze after instances were first read writes no sum",
+        "catches `concurrent.futures.TimeoutError`",
     ] {
         assert!(python.contains(want), "python.md lacks: {want}");
     }
@@ -1536,6 +1538,10 @@ fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_una
         );
         assert!(!text.contains("a peer"), "{name} still names a peer");
     }
+    assert!(
+        recovery.contains("only after a failed run of a harness that declared it)"),
+        "recovery.md lacks the failed-run qualifier on the stalled-worker reason"
+    );
     assert!(
         recovery.contains("accepted after a run of a harness that declared it failed"),
         "recovery.md lacks the failed-run rule"

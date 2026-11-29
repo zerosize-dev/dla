@@ -595,6 +595,26 @@ fn a_holder_is_aliased_when_another_name_can_reach_its_value() {
             "a return value",
             "    def view(self):\n        return self.tokens\n",
         ),
+        (
+            "a dict value",
+            "    def snap(self):\n        return {\"k\": self.tokens}\n",
+        ),
+        (
+            "a spread",
+            "    def spread(self):\n        return [*self.tokens, 1]\n",
+        ),
+        (
+            "an operand of or",
+            "    def pick(self, o):\n        t = o or self.tokens\n        t[1] = 2\n",
+        ),
+        (
+            "a conditional branch",
+            "    def pick(self, o):\n        t = o if o else self.tokens\n        t[1] = 2\n",
+        ),
+        (
+            "a lambda body",
+            "    def later(self):\n        return lambda: self.tokens\n",
+        ),
     ] {
         let src = plain.replace(
             "\nsession = Session()\n",
@@ -696,4 +716,32 @@ fn a_right_hand_side_that_names_the_owner_object_is_not_a_replacement() {
             vec!["pkg/Registry.java:11".into()]
         )
     );
+}
+
+#[test]
+fn a_compound_assignment_that_reads_the_old_value_is_not_a_replacement() {
+    let src = "class Buf:\n    def __init__(self):\n        self.data = []\n\n    def swap(self):\n        self.fresh = []\n\n    def twice(self):\n        self.data *= 2\n\nbuf = Buf()\n";
+    let es = entries(&[("pkg/b.py", src)], Runtime::Python);
+    let (writers, replaced) = replacing(&es, "Buf.data");
+    assert_eq!(writers, ["pkg/b.py:9"]);
+    assert!(replaced.is_empty(), "{replaced:?}");
+    // A plain assignment of a value built apart still replaces the whole value.
+    let plain = src.replace("self.data *= 2", "self.data = list(range(3))");
+    let es = entries(&[("pkg/b.py", &plain)], Runtime::Python);
+    assert_eq!(replacing(&es, "Buf.data").1, ["pkg/b.py:9"]);
+}
+
+#[test]
+fn a_site_the_credibility_rule_drops_keeps_a_replaced_holder_ranked() {
+    // `reset` replaces the list; the append in the other file reaches it through a name the
+    // census cannot tie to the holder, so it is dropped from the writers.
+    let a = "class Log:\n    def __init__(self):\n        self.items = []\n\n    def reset(self):\n        fresh = [0]\n        self.items = fresh\n\nlog = Log()\n";
+    let b = "from a import log\n\n\ndef handle(e):\n    log.items.append(e)\n";
+    let es = entries(&[("pkg/a.py", a), ("pkg/b.py", b)], Runtime::Python);
+    let e = entry(&es, "Log.items");
+    assert_eq!(e.facts.replacing_sites, ["pkg/a.py:7"], "{:?}", e.facts);
+    assert!(e.facts.aliased, "{:?}", e.facts);
+    // Without the other file the replacement stands and nothing is aliased.
+    let es = entries(&[("pkg/a.py", a)], Runtime::Python);
+    assert!(!entry(&es, "Log.items").facts.aliased);
 }

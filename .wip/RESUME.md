@@ -4382,3 +4382,12 @@ unattended run at a time and no builder beside it.
   auth_context_var + request_ctx; win32 entries still ranked before path_and_guard (re-run after refix).
 - Stopped the full checks run (cli at 32/84 targets, 0 failed); rerun the full suite after the refix.
 - Known limit to record: class-level container default shadowed per instance is read through the class.
+- Refix wf_26d6b180-56c done (tasks/w82s0gobu.output): all 26 handled (R8/R12 partly, R26 SKILL.md not changed: size budget).
+  Static acceptance unchanged (66 pass, 39/40 flagged, 314 candidates). Real tree static (u190/real/new2): listed 250->161,
+  eligible 23->18, not_ranked 4 (2 win32 path+guard, 2 scoped ctxvars), scalar Field fields dropped.
+- OWNER ASKED (2026-11-29): "when is a sure time to stop? are we achieving anything? change the approach". I answered:
+  loop not converging; proposed funnel measurement (grade set B, per-leak stage), oracle test (location given),
+  feature freeze, fresh held-out set; finish line: >=2 of 5 fresh held-out found+confirmed (top 3) within ~3 days,
+  else ship as a measurement tool with the measured find rate. WAITING for owner: (1) may I grade set B now?
+  (2) accept finish line? NO new round, NO blind rerun until the owner answers. Landing AD on main after CI is fine.
+- Final checks running: u190/checks2.sh -> u190/checks2/summary.txt (task bvle77w3n). Then snapshot WITH CI -> main.

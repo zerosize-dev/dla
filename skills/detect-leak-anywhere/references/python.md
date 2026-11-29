@@ -168,8 +168,8 @@ Archetype rows (what to look for, how to confirm, how to rule out): read `refere
   attribution, not for the trend: tracemalloc with several frames, memray and the chain search slow the
   points that take them.
 - A capture run of a test loop runs the warm-up untraced, then traces three rounds of a smaller set of files (one
-  per directory first, then the cheapest). The summary says how many files ran; growth in the files it left out is
-  not seen. The first traced round is the base, so a cache that fills in it is not growth. The alloc files and
+  per directory first, then the cheapest). The summary says `ran M of K test files`; when M is less than K, growth in the files it left out is
+  not seen, and files dropped before tracing are counted separately. The first traced round is the base, so a cache that fills in it is not growth. The alloc files and
   `py.traced` count blocks made after tracing started. With fewer than three traced rounds the loop says so and
   no verdict is drawn.
 - An unclosed object in the detector pass is sited at the line that made it: a warning before exit means the
@@ -239,8 +239,9 @@ A holder kept per thread (a `threading.local`, or a container filled in the `__i
   verdict; read the range of `.instances`.
 - Limits: an object frozen with `gc.freeze` is not scanned, so an instance among them is missing. Objects frozen
   before any instance of the class existed hide nothing; a freeze while an instance was alive (or while another
-  thread of the program was running) makes the read partial: the sum is written with the line `partial read`, its
-  growth counts, a flat sum is `not_wired` (not measured), and objects frozen with no instance found say
+  thread of the program was running) makes the read partial: when the freeze came before the first read, the sum is
+  written with the line `partial read`, its growth counts, a flat sum is `not_wired` (not measured); when objects
+  were frozen after instances were first read, no sum is written (a partial sum would hide growth); objects frozen with no instance found say
   `partial read` too (do not call `gc.freeze` after the driver builds instances); when some instances hold a value with
   no readable length, the sum of the others is written with `partial read` (growth counts, a flat sum is not
   measured), and when all of them do, no sum is written and the read is "could not read the field"; a class made inside a function has no module-level name and is not found; an
@@ -257,7 +258,7 @@ driver that calls registration methods directly never makes the object, so the t
    that makes a client and a server over in-memory streams. Read it and use it; do not write a transport.
 2. In `setup`, build the pair once, do its start-up handshake, keep it in `_state` and keep it open to the last
    checkpoint (an instance probe needs the live object). Do not call `gc.freeze` after the pair is built: the
-   thread that runs the pair is alive at that call, so the read turns partial.
+   thread that runs the pair is alive at that call, so the read turns partial (a freeze after instances were first read writes no sum).
 3. In `unit(i, key)`, send one request through the pair; derive the id, name or payload from `key`.
 4. Vary the connection with `dla_choice`: the long-lived pair, a short pair that is closed, a short pair that is
    dropped without a close. A holder that is added at connect and removed at close shows a miss only in the second
@@ -265,7 +266,7 @@ driver that calls registration methods directly never makes the object, so the t
 5. Async code: start ONE thread in `setup` with `daemon=True` that owns an event loop (`loop.run_forever`). Make one
    coroutine that enters the helper's `async with`, sets a ready event, then waits on a stop event (enter and exit
    stay in one task, which task groups and cancel scopes need). Each unit calls
-   `asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)` and catches `TimeoutError` (a request the server
+   `asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)` and catches `concurrent.futures.TimeoutError` (the builtin `TimeoutError` only from Python 3.11) (a request the server
    never answers is the point: it leaves its entry). A thread that is not a daemon keeps the process alive after
    the run, and the run is killed. Do not use `asyncio.run` per unit: the pair dies in every unit and the holder
    shows no growth.

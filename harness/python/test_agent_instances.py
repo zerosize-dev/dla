@@ -405,7 +405,8 @@ import typing
 class Model:
     # A base that moves an annotated field to the instances: the class keeps no value for it.
     def __init_subclass__(cls):
-        for name in list(cls.__dict__.get("__annotations__", {})):
+        # `cls.__annotations__` (not the class dictionary): Python 3.14 makes the annotations on demand.
+        for name in list(cls.__annotations__):
             if name in cls.__dict__:
                 delattr(cls, name)
 

@@ -168,6 +168,8 @@ class HeapWalkTests(unittest.TestCase):
             import gc, json, tracemalloc
             import big
             import sitecustomize as agent
+            # Take the interpreter's free list of lists empty first: an object made from it has no traceback.
+            drain = [[i] for i in range(500)]
             keep = big.copies(50) + [big.make(i) for i in range(50)]
             find = agent._site_finder()
             rows = []

@@ -89,9 +89,10 @@ pub fn mark_for(entries: &mut [CensusEntry], files: &[SourceFile], host: &str) {
             _ => go_file(f),
         };
         for (i, line) in sites {
+            // A whole-file signal that still runs here leaves the branch to be read.
             let found = match (&whole, f.lang) {
-                (Some(w), _) => Some(w.clone()),
-                (None, Lang::Python) => python_branch(f, line),
+                (Some(w), _) if w.0 & h == 0 => Some(w.clone()),
+                (_, Lang::Python) => python_branch(f, line),
                 _ => None,
             };
             if let Some((only, signal)) = found
@@ -218,9 +219,6 @@ fn path_and_guard(f: &SourceFile, root: Node<'_>) -> Option<(u8, String)> {
 /// The systems an `if` test is true on, when it is a test the reader knows.
 fn eval_test(t: &str) -> Option<u8> {
     let t = unparen(t.trim());
-    if let Some(rest) = t.strip_prefix("not ") {
-        return eval_test(rest).map(|s| ALL & !s);
-    }
     for (kw, union) in [(" or ", true), (" and ", false)] {
         let parts = split_top(t, kw);
         if parts.len() > 1 {
@@ -231,6 +229,10 @@ fn eval_test(t: &str) -> Option<u8> {
             }
             return Some(acc);
         }
+    }
+    // `not` binds tighter than `and` and `or`: it takes the operand that follows it.
+    if let Some(rest) = t.strip_prefix("not ") {
+        return eval_test(rest).map(|s| ALL & !s);
     }
     static CMP: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static STARTS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -282,7 +284,9 @@ fn eval_test(t: &str) -> Option<u8> {
 
 fn system_of(name: &str) -> Option<u8> {
     match name.to_ascii_lowercase().as_str() {
-        "win32" | "windows" | "cygwin" | "msys" | "nt" => Some(WIN),
+        // `cygwin` and `msys` are not native Windows: a test that names them is unknown, since
+        // its inverse (`!=`, `not in`, an `else`) would run on native Windows.
+        "win32" | "windows" | "nt" => Some(WIN),
         "linux" | "linux2" => Some(LIN),
         "darwin" | "macos" => Some(MAC),
         "posix" => Some(LIN | MAC),
@@ -613,6 +617,45 @@ mod tests {
     }
 
     #[test]
+    fn not_takes_only_the_operand_that_follows_it() {
+        // `(not A) or B` and `(not A) and B`, not `not (A or B)`.
+        let src = "import sys\nif not sys.platform == 'win32' or sys.platform == 'linux':\n    A = []\nif not sys.platform == 'win32' and sys.platform != 'darwin':\n    B = []\nif not (sys.platform == 'win32' or sys.platform == 'linux'):\n    C = []\n";
+        let f = file("pkg/n.py", Lang::Python, src);
+        let on = |line, host| mark_one(&f, line, host).is_some();
+        // Runs on linux and macOS.
+        assert!(!on(3, "linux") && !on(3, "macos") && on(3, "windows"));
+        // Runs on linux only.
+        assert!(!on(5, "linux") && on(5, "macos") && on(5, "windows"));
+        // A parenthesised group stays one operand: runs on macOS only.
+        assert!(on(7, "linux") && !on(7, "macos") && on(7, "windows"));
+    }
+
+    #[test]
+    fn cygwin_and_msys_are_not_native_windows() {
+        // The inverse of a test on `cygwin` runs on native Windows, in `!=`, `not in` and `else`.
+        let src = "import sys\nif sys.platform != 'cygwin':\n    A = []\nif sys.platform not in ('cygwin', 'msys'):\n    B = []\nif sys.platform == 'cygwin':\n    import ctypes\nelse:\n    C = []\n";
+        let f = file("pkg/c.py", Lang::Python, src);
+        for line in [3, 5, 9] {
+            assert!(mark_one(&f, line, "windows").is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_platform_branch_is_read_in_a_file_that_runs_here() {
+        // `import fcntl` is for linux and macOS: it does not mark the file on linux, and the
+        // branch for macOS in the same file still marks its holder there.
+        let src =
+            "import fcntl\nimport sys\n_ALL = []\nif sys.platform == 'darwin':\n    _MAC = []\n";
+        let f = file("pkg/m.py", Lang::Python, src);
+        let got = mark_one(&f, 5, "linux").expect("branch marked on linux");
+        assert_eq!(got.only_on, ["macos"]);
+        assert!(mark_one(&f, 3, "linux").is_none());
+        assert!(mark_one(&f, 5, "macos").is_none());
+        // A whole-file signal that excludes the host still wins.
+        assert!(mark_one(&f, 3, "windows").is_some());
+    }
+
+    #[test]
     fn a_path_word_alone_is_not_enough() {
         // Portable code under `win32/` and a `windows` directory are not foreign.
         let f = file(
@@ -641,7 +684,11 @@ mod tests {
         assert!(got.signal.contains("lives under win32"), "{}", got.signal);
         assert!(mark_one(&f, 7, "windows").is_none());
         // The file name is a path word too.
-        let f = file("src/pkg/darwin.py", Lang::Python, &src.replace("'win32'", "'darwin'"));
+        let f = file(
+            "src/pkg/darwin.py",
+            Lang::Python,
+            &src.replace("'win32'", "'darwin'"),
+        );
         assert!(mark_one(&f, 7, "linux").is_some() && mark_one(&f, 7, "macos").is_none());
     }
 
@@ -650,10 +697,22 @@ mod tests {
         // A guard for another system than the path names, a guard that only sets a value, a
         // `windows` directory (a word of user interfaces too) and a guard with no path word.
         let cases = [
-            ("src/pkg/win32/util.py", "import sys\nif sys.platform == 'darwin':\n    import fcntl\n_BUF = []\n"),
-            ("src/pkg/win32/util.py", "import sys\nif sys.platform == 'win32':\n    SEP = '\\\\'\n_BUF = []\n"),
-            ("ui/windows/main.py", "import sys\nif sys.platform == 'win32':\n    import ctypes\n_BUF = []\n"),
-            ("pkg/util.py", "import sys\nif sys.platform == 'win32':\n    import ctypes\n_BUF = []\n"),
+            (
+                "src/pkg/win32/util.py",
+                "import sys\nif sys.platform == 'darwin':\n    import fcntl\n_BUF = []\n",
+            ),
+            (
+                "src/pkg/win32/util.py",
+                "import sys\nif sys.platform == 'win32':\n    SEP = '\\\\'\n_BUF = []\n",
+            ),
+            (
+                "ui/windows/main.py",
+                "import sys\nif sys.platform == 'win32':\n    import ctypes\n_BUF = []\n",
+            ),
+            (
+                "pkg/util.py",
+                "import sys\nif sys.platform == 'win32':\n    import ctypes\n_BUF = []\n",
+            ),
         ];
         for (rel, src) in cases {
             let f = file(rel, Lang::Python, src);

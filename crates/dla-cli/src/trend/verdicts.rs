@@ -364,7 +364,7 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
     // (live instances, largest instance, sampled walk) are its context: they do not stand for the
     // holder when the sum itself did not pass.
     let side_of_unpassed_sum = |c: &ColumnTrend| {
-        instance_probe_path(m, &c.name).is_some_and(|path| {
+        side_column_path(inp, m, &c.name).is_some_and(|path| {
             let sum = format!("probe:{path}");
             c.name != sum
                 && inp
@@ -435,7 +435,8 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
             // The side columns of an instance probe (the number of live instances, the largest
             // instance, the sampled walk) are the reading's own context, not the holder: a sum
             // that stayed flat over a changing set of instances is said as such below.
-            if instance_probe_path(m, &c.name).is_some_and(|path| c.name != format!("probe:{path}"))
+            if side_column_path(inp, m, &c.name)
+                .is_some_and(|path| c.name != format!("probe:{path}"))
             {
                 continue;
             }
@@ -463,14 +464,15 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
         }
         // An instance probe whose read could not be made at some points wrote values only for the
         // points it could read: a flat reading of those is not a measurement of the run.
-        if let Some(v) = partial_instance_verdict(
-            inp,
-            m,
-            f,
-            &probe_cols,
+        // The same when the scan guard left the index unbuilt at some points: those are the late
+        // ones, so a flat sum of the early points is not a measurement of the run.
+        for mark in [
             dla_core::harness::WIRING_NO_SIZE_MARK,
-        ) {
-            return v;
+            dla_core::harness::PY_INSTANCE_UNBUILT_MARK,
+        ] {
+            if let Some(v) = partial_instance_verdict(inp, m, f, &probe_cols, mark) {
+                return v;
+            }
         }
         // A holder that stayed flat says nothing when the lines that add to it never ran in the
         // run: the coverage of the run is asked, and its answer replaces the flat reading.
@@ -847,8 +849,8 @@ fn instance_status_verdict(
     class: &str,
 ) -> Option<TargetVerdict> {
     use dla_core::harness::{
-        PY_NO_INSTANCE_MARK, WIRING_NO_SIZE_MARK, WIRING_PARTIAL_MARK, WIRING_PATH_FAILED_MARK,
-        not_wired_remedy,
+        PY_INSTANCE_UNBUILT_MARK, PY_NO_INSTANCE_MARK, WIRING_NO_SIZE_MARK, WIRING_PARTIAL_MARK,
+        WIRING_PATH_FAILED_MARK, not_wired_remedy,
     };
     let prefix = format!("probe {path}: ");
     let said: Vec<&str> = inp
@@ -878,6 +880,10 @@ fn instance_status_verdict(
     } else if let Some(w) = said.iter().find(|w| w.starts_with(WIRING_NO_SIZE_MARK)) {
         format!(
             "probe {probe} ({path}) {w}; its size was not read, so this target is not measured (the code may have run)"
+        )
+    } else if said.iter().any(|w| w.starts_with(PY_INSTANCE_UNBUILT_MARK)) {
+        format!(
+            "probe {probe} ({path}) {PY_INSTANCE_UNBUILT_MARK} at some checkpoints (time limit), so a flat sum covers only the points read and this target is not measured (the code may have run)"
         )
     } else if said.iter().any(|w| w.starts_with(PY_NO_INSTANCE_MARK)) {
         let target = dla_core::harness::ProbeTarget::PyInstance {
@@ -941,6 +947,19 @@ fn instance_probe_path(m: &HarnessManifest, column: &str) -> Option<String> {
                 .any(|s| name.strip_suffix(s) == Some(path.as_str())))
         .then_some(path)
     })
+}
+
+/// The path of the instance probe whose side column `column` is, or whose primary column it is.
+/// `.bytes` is a side column only of a summed read (the series then has `.instances`): a
+/// non-summed probe writes `.bytes` as an ordinary column of its holder.
+fn side_column_path(inp: &Inputs<'_>, m: &HarnessManifest, column: &str) -> Option<String> {
+    let path = instance_probe_path(m, column)?;
+    let summed = inp
+        .series
+        .columns
+        .iter()
+        .any(|c| c.name == format!("probe:{path}.instances"));
+    (summed || column != format!("probe:{path}.bytes")).then_some(path)
 }
 
 /// First and last post-warm-up value of a column of the series, when it has at least one.
@@ -2595,6 +2614,67 @@ mod tests {
             "{}",
             v[0].detail
         );
+    }
+
+    // A class-read `py-attr` (not summed: no `.instances` column) writes `.bytes` as an ordinary
+    // column of its holder. A flat count with growing bytes is growth, never a flat reading.
+    #[test]
+    fn a_class_read_py_attr_with_growing_bytes_grew() {
+        let s = scene();
+        let m = manifest(attr_probe(), &["F1"]);
+        let ramp =
+            |a: f64, step: f64| -> Vec<f64> { (0..9).map(|i| a + step * f64::from(i)).collect() };
+        let v = verdicts(
+            &s,
+            &m,
+            vec![
+                Col::gauge("probe:a.Model.rows", &[5.0; 9]),
+                Col::counter("probe:a.Model.rows.bytes", &ramp(100.0, 100.0)),
+            ],
+            |c| tie(c, 1),
+        );
+        assert_eq!(v[0].verdict, Verdict::Grew, "{v:?}");
+        assert_eq!(v[0].column.as_deref(), Some("probe:a.Model.rows.bytes"));
+    }
+
+    // The scan guard leaves the index unbuilt at the late checkpoints: a flat sum of the early
+    // points is not a measurement of the run, while growth in the points read still counts.
+    #[test]
+    fn a_flat_sum_with_unbuilt_index_points_is_not_measured() {
+        let s = scene();
+        let m = manifest(attr_probe(), &["F1"]);
+        let unbuilt =
+            ["probe a.Model.rows: instance index not built at this point: nothing measured"];
+        let flat = || {
+            vec![
+                Col::gauge("probe:a.Model.rows", &[5.0; 9]),
+                Col::gauge("probe:a.Model.rows.instances", &[1.0; 9]),
+            ]
+        };
+        let v = verdicts_lim(&s, &m, flat(), |c| tie(c, 1), None, &unbuilt);
+        assert_eq!(v[0].verdict, Verdict::NotWired, "{v:?}");
+        assert!(
+            v[0].detail.contains("not built at some checkpoints"),
+            "{}",
+            v[0].detail
+        );
+        // Without the line the same flat column is a flat reading.
+        let v = verdicts(&s, &m, flat(), |c| tie(c, 1));
+        assert_eq!(v[0].verdict, Verdict::Constant, "{v:?}");
+        // Growth in the points read is still growth.
+        let ramp: Vec<f64> = (0..9).map(|i| 10.0 + 10.0 * f64::from(i)).collect();
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![
+                Col::counter("probe:a.Model.rows", &ramp),
+                Col::gauge("probe:a.Model.rows.instances", &[1.0; 9]),
+            ],
+            |c| tie(c, 1),
+            None,
+            &unbuilt,
+        );
+        assert_eq!(v[0].verdict, Verdict::Grew, "{v:?}");
     }
 
     // A `py-attr` that was read from the instances and found none says so with the instance
