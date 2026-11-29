@@ -4331,3 +4331,5 @@ unattended run at a time and no builder beside it.
 - Re-run 1 of 46250957622: alloc_test passed, but dla-sample tests/os_fd.rs a_child_with_a_socket_a_pipe_and_dev_null failed (os.fds 6 vs 5, fd.pipe 3; crate untouched by AC). Task 110: second flake. Re-run 2 queued.
 - Flake fix workflow wf_fe9a3728-023 (task wi31lcxpo, brief u188/flake-brief.md: alloc_test os.rss_file + dla-sample os_fd sum race) running in the working tree; NOT part of the AC commit (AC goes to main from snapshot ae3f252's tree). Must finish before b2-mcp-2 starts (no builder beside a run).
 - CI re-run 2 waiter bytcibsgs.
+- Re-run 2 of 46250957622 failed os_fd again (same 6 vs 5): pre-exec CLOEXEC pipe on a loaded runner; flake fix B covers it. Flake fixes checked by me (fmt, clippy ws, sample lib 101, os_fd x3, workload lib 304, harness_run 83, alloc_test 6).
+- Snapshot WITH CI 09cf249 = AC + flake fixes (msg 55 at wip-notes/commit-message-55.txt). When green: on main, commit-snapshot-tree.sh ae3f252... msg54 (AC), then commit-snapshot-tree.sh 09cf249... msg55 (flakes); push main + dev; then Version preview.21.
