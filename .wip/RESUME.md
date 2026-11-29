@@ -4311,3 +4311,7 @@ unattended run at a time and no builder beside it.
 - Fix pass wf_4c0f949a-730 (task wwewujllg) from u187/ac-fix.js with brief u187/ac-fix-brief.md (rules R1-R6, M1, M2):
   agent-side fixer, then gate-side fixer, then 4 parallel read-only lenses x up to 2 rounds, then a mutation check.
   After it: verify myself (diff read, lib + touched targets, real interpreter src-layout check), snapshot with CI.
+- Fix pass 1 wf_4c0f949a-730 done: F1-F13 + M1/M2 fixed (new WiringCause::Partial "partial read"; R3 proof = writer
+  line count > 0, else a second driver). Review r1: 10 (all fixed), r2: 16 (5 serious fixed, unreviewed; 11 minor open
+  in u187/ac-round2-minor.md). Mutation check 6/6 caught. Result u187/ac-fix-result.json.
+- Fix pass 2 from u187/ac-fix2.js: minors, then review rounds 3-5 until no problem, then 8-test mutation check.
