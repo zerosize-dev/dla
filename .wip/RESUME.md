@@ -4285,3 +4285,8 @@ unattended run at a time and no builder beside it.
   harness_junit gradle): Gradle could not resolve its plugin and junit artifacts (offline then online). AB touches no
   JVM code; main preview.19 Windows passed the same tests. Re-ran the failed job (rerun_failed_jobs); waiter
   bnyb7u4ya -> u188/ci2. ac-brief change 1 now says: extend AB's WiringCause enum with a Python path-failed cause.
+- Rerun (attempt 2) failed the same way: NOT a network flake. CAUSE (AB bug): exec opens the child log with
+  OpenOptions::append(true); on Windows that handle lacks FILE_WRITE_DATA, the MSYS sh running dla-junit-build.sh gets
+  EACCES on `echo >&2` in retry(), set -e exits 1, the online retry never runs (log has no DLA-BUILD line; Maven passes as
+  its offline attempt succeeds). Fix workflow wf_d138d360-332 (task wbrm3a0hc): Windows plain handle, non-Sent markers
+  after the kill, sh stdout/stderr test, AB3 limits sentence. Then verify, snapshot WITH CI, wait, main.
