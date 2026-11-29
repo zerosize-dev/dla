@@ -4536,11 +4536,13 @@ fn python_attr_probe_reads_a_field_a_base_class_moved_to_the_instances() {
     }
     // `Item.rows` is annotated in the class body, but the base class removes it from the class
     // dictionary and every instance holds its own: a class read finds nothing, the instances do.
-    // `Shared.table` is a class value and is read through the class.
+    // `Shared.table` is a class value and is read through the class. The base class asks the class
+    // for its own annotations (`cls.__annotations__`): from Python 3.14 the class dictionary holds
+    // only a function that makes them, so a dictionary lookup finds none and would remove nothing.
     let lib = r#"
 class Model:
     def __init_subclass__(cls):
-        for name in list(cls.__dict__.get("__annotations__", {})):
+        for name in list(cls.__annotations__):
             if name in cls.__dict__:
                 delattr(cls, name)
     def __init__(self):
