@@ -48,6 +48,45 @@ const FUNCTIONS: &[&str] = &[
     "generator_function_declaration",
 ];
 
+/// How a file writes comments, chosen from its language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    /// Python: `#` starts a comment, `//` is floor division.
+    Python,
+    /// Java, Kotlin, Go, Rust, JavaScript, TypeScript, C and C++: `//` and `/* */` are comments,
+    /// `#` is text.
+    CLike,
+    /// No known language: `//` and `#` (unless after a `.`) start a comment.
+    Unknown,
+}
+
+impl Style {
+    /// The style of a language, `Unknown` when there is none.
+    pub fn of(lang: Option<Lang>) -> Style {
+        match lang {
+            Some(Lang::Python) => Style::Python,
+            Some(_) => Style::CLike,
+            None => Style::Unknown,
+        }
+    }
+
+    /// The style of a file by its path.
+    pub fn of_path(path: &Path) -> Style {
+        Style::of(Lang::from_path(path))
+    }
+
+    /// True when `c`, with `rest` after it and `prev` before it, starts a comment to the line end.
+    fn line_comment(self, c: char, rest: &str, prev: Option<char>) -> bool {
+        match self {
+            Style::Python => c == '#',
+            Style::CLike => c == '/' && rest.starts_with('/'),
+            Style::Unknown => {
+                (c == '/' && rest.starts_with('/')) || (c == '#' && prev != Some('.'))
+            }
+        }
+    }
+}
+
 /// One line of source: its 1-based number and its text, trimmed and cut.
 pub type Shown = (u32, String);
 
@@ -95,18 +134,21 @@ fn starts_function(t: &str) -> bool {
 }
 
 /// The index of the line that leaves early in the block that starts at `lines[at]` (an `if`):
-/// its own line after the condition, or a deeper line before the next line at its own
-/// indentation, holds a leaving word. `before` is the index the writer is at; a block that
-/// reaches it does not count.
-fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
+/// the rest of its condition lines after the condition, or a deeper line before the next line at
+/// its own indentation, holds a leaving word. `before` is the index the writer is at; a block
+/// that reaches it does not count.
+fn leave_line(lines: &[&str], at: usize, before: usize, style: Style) -> Option<usize> {
     let base = indent(lines[at]);
-    let mut i = at;
-    let leaves = |t: &str| words(&live(t)).any(|w| LEAVES.contains(&w));
-    // The rest of the `if` line: `if x { return; }`, `if x: return`, `if (c) return;`.
-    if leaves(&split_if(lines[at]).tail) {
-        return Some(at);
+    let cond = condition_end(lines, at, style);
+    let leaves = |t: &str| words(&live(t, style)).any(|w| LEAVES.contains(&w));
+    if cond.last >= before {
+        return None;
     }
-    i += 1;
+    // The rest of the `if` line: `if x { return; }`, `if x: return`, `if (c) return;`.
+    if leaves(&split_if(&cond.text, style).tail) {
+        return Some(cond.last);
+    }
+    let mut i = cond.last + 1;
     while i < before {
         let t = lines[i].trim();
         if t.is_empty() {
@@ -125,48 +167,85 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
 }
 
 /// Reads a text from left to right and knows quotes (`'`, `"` and a backtick, with a backslash
-/// escape). Gives the text up to the first comment outside quotes (`//`, or `#` unless a `.`
-/// comes before it, as in the private name `this.#done`) with the inside of each quote
-/// blanked: the same byte length per character, so an index of the result is an index of the
-/// text. A lifetime such as `'a` reads as an open quote and a Python triple quote is not known.
-fn scan(t: &str) -> String {
+/// escape). Gives the text up to the first comment outside quotes (by [`Style`]) with the inside
+/// of each quote and each `/* */` on the line blanked: the same byte length per character, so an
+/// index of the result is an index of the text. A `'` or `"` that does not close on the line
+/// (a regular expression `/"/`, a lifetime `'a`) is read as a plain character; a backtick may
+/// stay open. A Python triple quote across lines is not known.
+fn scan(t: &str, style: Style) -> String {
     let mut out = String::with_capacity(t.len());
-    let mut quote: Option<char> = None;
+    let mut from = 0;
+    loop {
+        let (piece, open) = scan_pass(&t[from..], style);
+        match open {
+            Some((at, q)) if q != '`' => {
+                out.push_str(&piece[..at]);
+                out.push(q);
+                from += at + 1;
+            }
+            _ => {
+                out.push_str(&piece);
+                return out;
+            }
+        }
+    }
+}
+
+/// One pass of [`scan`]: the masked text, and the byte index and character of a quote that is
+/// still open at the end of the text.
+fn scan_pass(t: &str, style: Style) -> (String, Option<(usize, char)>) {
+    let mut out = String::with_capacity(t.len());
+    let mut quote: Option<(usize, char)> = None;
     let mut escaped = false;
     let mut prev: Option<char> = None;
-    let mut chars = t.chars().peekable();
-    while let Some(c) = chars.next() {
-        let blank = |out: &mut String| out.extend(std::iter::repeat_n(' ', c.len_utf8()));
-        if let Some(q) = quote {
+    let mut i = 0;
+    while i < t.len() {
+        let Some(c) = t[i..].chars().next() else {
+            break;
+        };
+        let n = c.len_utf8();
+        let rest = &t[i + n..];
+        if let Some((_, q)) = quote {
             if escaped {
                 escaped = false;
-                blank(&mut out);
+                out.extend(std::iter::repeat_n(' ', n));
             } else if c == '\\' {
                 escaped = true;
-                blank(&mut out);
+                out.extend(std::iter::repeat_n(' ', n));
             } else if c == q {
                 quote = None;
                 out.push(c);
             } else {
-                blank(&mut out);
+                out.extend(std::iter::repeat_n(' ', n));
             }
-        } else if (c == '/' && chars.peek() == Some(&'/')) || (c == '#' && prev != Some('.')) {
+        } else if style.line_comment(c, rest, prev) {
             break;
+        } else if style == Style::CLike && c == '/' && rest.starts_with('*') {
+            // A block comment that closes on the line is blanked; one that does not cuts it.
+            let Some(end) = rest[1..].find("*/") else {
+                break;
+            };
+            let total = n + 1 + end + 2;
+            out.extend(std::iter::repeat_n(' ', total));
+            i += total;
+            prev = None;
+            continue;
         } else {
             if matches!(c, '\'' | '"' | '`') {
-                quote = Some(c);
+                quote = Some((i, c));
             }
             out.push(c);
         }
         prev = Some(c);
+        i += n;
     }
-    out
+    (out, quote)
 }
 
 /// The part of a text that runs: without the comment, with the inside of quotes left out of the
 /// words, and cut at the first `else` word.
-fn live(t: &str) -> String {
-    let mut m = scan(t);
+fn live(t: &str, style: Style) -> String {
+    let mut m = scan(t, style);
     for (i, _) in m.match_indices("else") {
         let before = m[..i].chars().next_back();
         let after = m[i + 4..].chars().next();
@@ -221,39 +300,56 @@ fn line_no(i: usize) -> u32 {
 }
 
 /// The most lines joined to an `if` line whose condition spans lines.
-const JOIN: usize = 4;
+const JOIN: usize = 8;
 
-/// The `if` line `lines[at]`, trimmed; when it opens more parentheses than it closes, the next
-/// lines (trimmed, comments cut, one space between) are joined until they balance, at most
-/// [`JOIN`] more lines.
-fn join_condition(lines: &[&str], at: usize) -> String {
-    let open = |t: &str| {
-        scan(t).chars().fold(0i32, |d, c| match c {
-            '(' => d + 1,
-            ')' => d - 1,
-            _ => d,
-        })
-    };
-    let first = lines[at].trim();
-    if open(first) <= 0 {
-        return first.to_owned();
-    }
-    let mut text = first[..scan(first).len()].trim_end().to_owned();
-    for next in lines.iter().skip(at + 1).take(JOIN) {
-        let code = next[..scan(next).len()].trim();
-        if !code.is_empty() {
-            text.push(' ');
-            text.push_str(code);
-        }
-        if open(&text) <= 0 {
+/// The condition of an `if` line, as far as it runs over lines.
+struct Cond {
+    /// The `if` line and the joined lines, comments cut, trimmed, one space between.
+    text: String,
+    /// Index of the last line joined (the `if` line itself when none was).
+    last: usize,
+}
+
+/// True when a text (comment cut) has balanced parentheses and its condition ends: it ends with
+/// `{` or `:`, or a statement follows the condition on the same text.
+fn condition_complete(text: &str, style: Style) -> bool {
+    let m = scan(text, style);
+    let depth = m.chars().fold(0i32, |d, c| match c {
+        '(' => d + 1,
+        ')' => d - 1,
+        _ => d,
+    });
+    depth <= 0 && (m.trim_end().ends_with(['{', ':']) || !split_if(text, style).tail.is_empty())
+}
+
+/// Finds where the condition of the `if` line `lines[at]` ends. While it is not complete, the
+/// next line is joined when it is indented deeper than the `if` or starts with `)`, `{` or `]`,
+/// at most [`JOIN`] more lines.
+fn condition_end(lines: &[&str], at: usize, style: Style) -> Cond {
+    let code = |l: &str| l[..scan(l, style).len()].trim().to_owned();
+    let mut text = code(lines[at]);
+    let mut last = at;
+    let base = indent(lines[at]);
+    while last - at < JOIN && !condition_complete(&text, style) {
+        let Some(next) = lines.get(last + 1) else {
+            break;
+        };
+        let t = next.trim();
+        if t.is_empty() || !(indent(next) > base || t.starts_with([')', '{', ']'])) {
             break;
         }
+        let c = code(next);
+        if !c.is_empty() {
+            text.push(' ');
+            text.push_str(&c);
+        }
+        last += 1;
     }
-    text
+    Cond { text, last }
 }
 
 /// The walk of [`guard_lines`]; with `only_early` only the `if` blocks that leave early are kept.
-fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool) -> Vec<Found> {
+fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool, style: Style) -> Vec<Found> {
     let lines: Vec<&str> = src.lines().collect();
     let Some(row) = (line as usize).checked_sub(1).filter(|r| *r < lines.len()) else {
         return Vec::new();
@@ -288,11 +384,11 @@ fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool) -> Vec<Fo
             cur = ind;
         } else if ind == cur
             && is_if(t)
-            && let Some(at) = leave_line(&lines, i, row)
+            && let Some(at) = leave_line(&lines, i, row, style)
         {
             out.push(Found {
                 line: line_no(i),
-                text: cut(&join_condition(&lines, i)),
+                text: cut(&condition_end(&lines, i, style).text),
                 leaves: Some(line_no(at)),
             });
         }
@@ -302,8 +398,8 @@ fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool) -> Vec<Fo
 
 /// The guard lines of `line` (1-based) in `src`, nearest first. `start` is the 1-based line of
 /// the start of the function around it when known; the walk stops there.
-pub fn guard_lines(src: &str, line: u32, start: Option<u32>) -> Vec<Shown> {
-    walk_up(src, line, start, false)
+pub fn guard_lines(src: &str, line: u32, start: Option<u32>, style: Style) -> Vec<Shown> {
+    walk_up(src, line, start, false, style)
         .into_iter()
         .map(|f| (f.line, f.text))
         .collect()
@@ -335,8 +431,8 @@ fn is_chained(text: &str) -> bool {
 }
 
 /// Where the condition of a one-line `if` ends in a masked text: the first `: ` at bracket
-/// depth 0 (Python `if c: stmt`), else the first `{` at paren depth 0 (`if (c) { stmt }`).
-fn one_line_cut(m: &str) -> Option<usize> {
+/// depth 0, or for Python any `:` not followed by `=` (`if c: stmt`, `if c:stmt`), else the first `{` at paren depth 0 (`if (c) { stmt }`).
+fn one_line_cut(m: &str, style: Style) -> Option<usize> {
     let mut depth = 0i32;
     let mut colon = None;
     let mut brace = None;
@@ -359,7 +455,16 @@ fn one_line_cut(m: &str) -> Option<usize> {
                 depth += 1;
             }
             '}' => depth -= 1,
-            ':' if depth == 0 && colon.is_none() && b.get(k + 1).is_some_and(|n| n.1 == ' ') => {
+            ':' if depth == 0
+                && colon.is_none()
+                && b.get(k + 1).is_some_and(|n| {
+                    if style == Style::Python {
+                        n.1 != '='
+                    } else {
+                        n.1 == ' '
+                    }
+                }) =>
+            {
                 colon = Some(i);
             }
             _ => {}
@@ -384,7 +489,7 @@ struct Split {
 /// condition starts with `(` and a statement follows the `)` that closes it
 /// (`if (c) return x;`); (3) a one-line `if c: stmt`, `if c { stmt }` or `if (c) { stmt }`;
 /// (4) the whole text is the condition.
-fn split_if(text: &str) -> Split {
+fn split_if(text: &str, style: Style) -> Split {
     let t = text.trim().trim_start_matches('}').trim_start();
     let t = t.strip_prefix("else").map_or(t, str::trim_start);
     let t = t
@@ -392,7 +497,7 @@ fn split_if(text: &str) -> Split {
         .or_else(|| t.strip_prefix("if"))
         .unwrap_or(t)
         .trim();
-    let m = scan(t);
+    let m = scan(t, style);
     let t = t[..m.len()].trim_end();
     let m = &m[..t.len()];
     let whole = |condition: &str| Split {
@@ -405,19 +510,21 @@ fn split_if(text: &str) -> Split {
     if m.starts_with('(')
         && let Some(close) = closing_paren(m)
     {
-        let rest = t[close + 1..].trim_start();
-        let word = rest
+        let skip = m[close + 1..].len() - m[close + 1..].trim_start().len();
+        let rest = &t[close + 1 + skip..];
+        let word = m[close + 1 + skip..]
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .next()
             .unwrap_or("");
-        if rest.starts_with(char::is_alphabetic) && !OPERATOR_WORDS.contains(&word) {
+        if m[close + 1 + skip..].starts_with(char::is_alphabetic) && !OPERATOR_WORDS.contains(&word)
+        {
             return Split {
                 condition: t[..=close].to_owned(),
                 tail: rest.to_owned(),
             };
         }
     }
-    if let Some(i) = one_line_cut(m) {
+    if let Some(i) = one_line_cut(m, style) {
         return Split {
             condition: t[..i].trim().to_owned(),
             tail: t[i + 1..].to_owned(),
@@ -427,8 +534,8 @@ fn split_if(text: &str) -> Split {
 }
 
 /// The condition of an `if` line: `if (a && b) {` and `if a && b:` give `a && b`.
-fn condition_of(text: &str) -> String {
-    let t = split_if(text).condition;
+fn condition_of(text: &str, style: Style) -> String {
+    let t = split_if(text, style).condition;
     let inner = t
         .strip_prefix('(')
         .and_then(|r| r.strip_suffix(')'))
@@ -448,13 +555,13 @@ fn condition_of(text: &str) -> String {
 
 /// The `if` blocks before `line` (1-based) in `src` that leave early (the `leaves_early` case of
 /// [`guard_lines`]), nearest first, at most [`MAX_GUARDS`]. `start` is as for [`guard_lines`].
-pub fn early_exit_blocks(src: &str, line: u32, start: Option<u32>) -> Vec<EarlyExit> {
-    walk_up(src, line, start, true)
+pub fn early_exit_blocks(src: &str, line: u32, start: Option<u32>, style: Style) -> Vec<EarlyExit> {
+    walk_up(src, line, start, true, style)
         .into_iter()
         .filter_map(|f| {
             Some(EarlyExit {
                 line: f.line,
-                condition: condition_of(&f.text),
+                condition: condition_of(&f.text, style),
                 leaves: f.leaves?,
                 chained: is_chained(&f.text),
             })
@@ -469,7 +576,7 @@ pub fn early_exits_of(project: &Path, file: &str, line: u32) -> Vec<EarlyExit> {
         return Vec::new();
     };
     let start = function_start(&src, Path::new(file), line);
-    early_exit_blocks(&src, line, start)
+    early_exit_blocks(&src, line, start, Style::of_path(Path::new(file)))
 }
 
 /// The 1-based first line of the innermost function that holds `line` of the file, read with
@@ -504,7 +611,7 @@ pub fn guards_of(project: &Path, file: &str, line: u32) -> Vec<Shown> {
         return Vec::new();
     };
     let start = function_start(&src, Path::new(file), line);
-    guard_lines(&src, line, start)
+    guard_lines(&src, line, start, Style::of_path(Path::new(file)))
 }
 
 /// The sentence that says what a unit must do for a writer line that did not run.
@@ -544,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_condition_that_opens_the_block_of_the_line_is_a_guard() {
-        let g = guard_lines(RUST, 8, Some(2));
+        let g = guard_lines(RUST, 8, Some(2), Style::Unknown);
         assert_eq!(g.len(), 2, "{g:?}");
         assert_eq!(g[0].0, 6);
         assert!(g[0].1.starts_with("if let Err(Refused::Full"));
@@ -556,7 +663,7 @@ mod tests {
 
     #[test]
     fn an_if_that_returns_early_above_the_line_is_a_guard_and_a_closed_block_below_is_not() {
-        let g = guard_lines(GO, 7, Some(1));
+        let g = guard_lines(GO, 7, Some(1), Style::Unknown);
         assert_eq!(g.len(), 1, "{g:?}");
         assert_eq!(g[0].0, 2);
         assert!(g[0].1.contains("m.delegate.Load()"));
@@ -565,7 +672,7 @@ mod tests {
     #[test]
     fn a_walk_with_no_known_function_start_stops_at_a_function_header() {
         let src = "def before():\n    if x:\n        return 1\n\ndef put(self, v):\n    if self.ready:\n        return\n    for a in b:\n        self.items.append(v)\n";
-        let g = guard_lines(src, 9, None);
+        let g = guard_lines(src, 9, None, Style::Unknown);
         let lines: Vec<u32> = g.iter().map(|(l, _)| *l).collect();
         // The `for` above the line, the early return before it; nothing from `before`.
         assert_eq!(lines, [8, 6], "{g:?}");
@@ -575,10 +682,10 @@ mod tests {
     fn a_block_that_is_not_a_condition_and_a_closed_loop_beside_the_line_are_not_guards() {
         // `with` encloses the line but decides nothing.
         let py = "def put(self, v):\n    with self.lock:\n        self.items.append(v)\n";
-        assert!(guard_lines(py, 3, Some(1)).is_empty());
+        assert!(guard_lines(py, 3, Some(1), Style::Unknown).is_empty());
         // The loop above is closed before the `if` that encloses the line.
         let rs = "fn f() {\n    for x in y {\n        g(x);\n    }\n    if a {\n        w.push(1);\n    }\n}\n";
-        let g = guard_lines(rs, 6, Some(1));
+        let g = guard_lines(rs, 6, Some(1), Style::Unknown);
         assert_eq!(g, [(5, "if a {".to_owned())], "{g:?}");
     }
 
@@ -589,14 +696,14 @@ mod tests {
             s.push_str(&format!("{}if c{d} {{\n", "    ".repeat(d + 1)));
         }
         s.push_str(&format!("{}x.push(1);\n", "    ".repeat(9)));
-        let g = guard_lines(&s, 10, Some(1));
+        let g = guard_lines(&s, 10, Some(1), Style::Unknown);
         assert_eq!(g.len(), MAX_GUARDS, "{g:?}");
         assert_eq!(g[0].0, 9);
         let long = format!(
             "fn f() {{\n    if {} {{\n        x.push(1);\n    }}\n}}\n",
             "a".repeat(300)
         );
-        let g = guard_lines(&long, 3, Some(1));
+        let g = guard_lines(&long, 3, Some(1), Style::Unknown);
         assert!(g[0].1.chars().count() <= CUT, "{g:?}");
         assert!(g[0].1.ends_with("..."));
     }
@@ -631,7 +738,7 @@ mod tests {
     #[test]
     fn an_early_exit_block_names_its_condition_and_the_line_that_leaves() {
         let py = "def release(self, k):\n    if self.closing:\n        log()\n        return\n    del self._rows[k]\n";
-        let e = early_exit_blocks(py, 5, Some(1));
+        let e = early_exit_blocks(py, 5, Some(1), Style::Unknown);
         assert_eq!(
             e,
             [EarlyExit {
@@ -644,7 +751,7 @@ mod tests {
         // The conditions of the block the line sits in are not early exits.
         let rs =
             "fn f() {\n    if (a > 1) { return; }\n    if b {\n        w.remove(1);\n    }\n}\n";
-        let e = early_exit_blocks(rs, 4, Some(1));
+        let e = early_exit_blocks(rs, 4, Some(1), Style::Unknown);
         assert_eq!(e.len(), 1, "{e:?}");
         assert_eq!(
             (e[0].line, e[0].condition.as_str(), e[0].leaves),
@@ -652,41 +759,64 @@ mod tests {
         );
         // An `if` that does not leave, and a remover with no `if`, give none.
         let none = "def r(self, k):\n    if self.x:\n        log()\n    del self._rows[k]\n";
-        assert!(early_exit_blocks(none, 4, Some(1)).is_empty());
-        assert!(early_exit_blocks("def r(k):\n    del d[k]\n", 2, Some(1)).is_empty());
+        assert!(early_exit_blocks(none, 4, Some(1), Style::Unknown).is_empty());
+        assert!(
+            early_exit_blocks("def r(k):\n    del d[k]\n", 2, Some(1), Style::Unknown).is_empty()
+        );
     }
 
     #[test]
     fn a_condition_is_read_out_of_an_if_line_of_every_style() {
-        assert_eq!(condition_of("if self.closing:"), "self.closing");
-        assert_eq!(condition_of("if (x == null) {"), "x == null");
-        assert_eq!(condition_of("} else if a && b {"), "a && b");
-        assert_eq!(condition_of("if x: return"), "x");
-        assert_eq!(condition_of("if (a) && (b) {"), "(a) && (b)");
+        assert_eq!(
+            condition_of("if self.closing:", Style::Unknown),
+            "self.closing"
+        );
+        assert_eq!(
+            condition_of("if (x == null) {", Style::Unknown),
+            "x == null"
+        );
+        assert_eq!(condition_of("} else if a && b {", Style::Unknown), "a && b");
+        assert_eq!(condition_of("if x: return", Style::Unknown), "x");
+        assert_eq!(
+            condition_of("if (a) && (b) {", Style::Unknown),
+            "(a) && (b)"
+        );
     }
 
     #[test]
     fn a_condition_with_a_literal_or_a_one_line_body_is_read_whole() {
         assert_eq!(
-            condition_of(r#"if self.state in {"closed", "closing"}:"#),
+            condition_of(r#"if self.state in {"closed", "closing"}:"#, Style::Unknown),
             r#"self.state in {"closed", "closing"}"#
         );
-        assert_eq!(condition_of(r#"if k in {"a": 1}:"#), r#"k in {"a": 1}"#);
-        assert_eq!(condition_of("if self.closing: return"), "self.closing");
         assert_eq!(
-            condition_of(r#"if d["a: b"] == 1: return"#),
+            condition_of(r#"if k in {"a": 1}:"#, Style::Unknown),
+            r#"k in {"a": 1}"#
+        );
+        assert_eq!(
+            condition_of("if self.closing: return", Style::Unknown),
+            "self.closing"
+        );
+        assert_eq!(
+            condition_of(r#"if d["a: b"] == 1: return"#, Style::Unknown),
             r#"d["a: b"] == 1"#
         );
-        assert_eq!(condition_of("if len(s.q) > 0 {"), "len(s.q) > 0");
-        assert_eq!(condition_of("if (a) { return; }"), "a");
-        assert_eq!(condition_of("if a { return }"), "a");
-        assert_eq!(condition_of("elif self.closing:"), "self.closing");
+        assert_eq!(
+            condition_of("if len(s.q) > 0 {", Style::Unknown),
+            "len(s.q) > 0"
+        );
+        assert_eq!(condition_of("if (a) { return; }", Style::Unknown), "a");
+        assert_eq!(condition_of("if a { return }", Style::Unknown), "a");
+        assert_eq!(
+            condition_of("elif self.closing:", Style::Unknown),
+            "self.closing"
+        );
     }
 
     #[test]
     fn a_braceless_if_that_leaves_and_an_elif_that_leaves_are_early_exits() {
         let js = "function f(k) {\n  if (this.closing) return;\n  this.m.delete(k);\n}\n";
-        let e = early_exit_blocks(js, 3, Some(1));
+        let e = early_exit_blocks(js, 3, Some(1), Style::Unknown);
         assert_eq!(e.len(), 1, "{e:?}");
         assert_eq!(
             (e[0].line, e[0].condition.as_str(), e[0].leaves),
@@ -694,9 +824,9 @@ mod tests {
         );
         // A braceless `if` that does not leave, and one whose body is a block, are not.
         let js = "function f(k) {\n  if (this.closing) log();\n  this.m.delete(k);\n}\n";
-        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        assert!(early_exit_blocks(js, 3, Some(1), Style::Unknown).is_empty());
         let py = "def r(self, k):\n    if self.a:\n        log()\n    elif self.closing:\n        return\n    del self._rows[k]\n";
-        let e = early_exit_blocks(py, 6, Some(1));
+        let e = early_exit_blocks(py, 6, Some(1), Style::Unknown);
         assert_eq!(e.len(), 1, "{e:?}");
         assert_eq!(
             (e[0].line, e[0].condition.as_str(), e[0].leaves),
@@ -705,13 +835,14 @@ mod tests {
         assert!(e[0].chained);
         // A plain `if` is not chained; `else if` after a closing brace is.
         let js = "function f(k) {\n  if (a) {\n    log();\n  } else if (b) {\n    return;\n  }\n  g(k);\n}\n";
-        let e = early_exit_blocks(js, 7, Some(1));
+        let e = early_exit_blocks(js, 7, Some(1), Style::Unknown);
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].chained);
         let e = early_exit_blocks(
             "def r(k):\n    if k:\n        return\n    del d[k]\n",
             4,
             Some(1),
+            Style::Unknown,
         );
         assert!(!e[0].chained);
     }
@@ -720,32 +851,35 @@ mod tests {
     fn a_braceless_if_line_is_read_with_its_comment_and_else_cut_off() {
         // A ternary colon in the tail does not hide the leave.
         let js = "function f(k) {\n  if (!ok) return a ? b : c;\n  g(k);\n}\n";
-        assert_eq!(early_exit_blocks(js, 3, Some(1)).len(), 1);
+        assert_eq!(early_exit_blocks(js, 3, Some(1), Style::Unknown).len(), 1);
         // An `else` branch or a comment holds the word, not the `if` body.
         let js = "function f(k) {\n  if (x) log(); else return;\n  g(k);\n}\n";
-        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        assert!(early_exit_blocks(js, 3, Some(1), Style::Unknown).is_empty());
         let js = "function f(k) {\n  if (x) // return later\n  g(k);\n}\n";
-        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        assert!(early_exit_blocks(js, 3, Some(1), Style::Unknown).is_empty());
         // A private name is not a comment: the `return` after it still leaves.
         let js = "function f(k) {\n  if (x) { this.#done = true; return; }\n  g(k);\n}\n";
-        assert_eq!(early_exit_blocks(js, 3, Some(1)).len(), 1);
+        assert_eq!(early_exit_blocks(js, 3, Some(1), Style::Unknown).len(), 1);
         let py = "def r(self, k):\n    if self.closing:  # return later\n        log()\n    del self._rows[k]\n";
-        assert!(early_exit_blocks(py, 4, Some(1)).is_empty());
+        assert!(early_exit_blocks(py, 4, Some(1), Style::Unknown).is_empty());
     }
 
     #[test]
     fn the_cap_of_early_exits_counts_only_early_exits() {
         // Six conditions enclose the line; the early return is above them all.
         let src = "def f(self):\n    if self.closing:\n        return\n    if a:\n        if b:\n            if c:\n                if d:\n                    if e:\n                        if g:\n                            del x\n";
-        let e = early_exit_blocks(src, 10, Some(1));
+        let e = early_exit_blocks(src, 10, Some(1), Style::Unknown);
         assert_eq!(e.len(), 1, "{e:?}");
         assert_eq!((e[0].line, e[0].condition.as_str()), (2, "self.closing"));
         // The guard lines stop at the cap of six before the early return.
-        assert_eq!(guard_lines(src, 10, Some(1)).len(), MAX_GUARDS);
+        assert_eq!(
+            guard_lines(src, 10, Some(1), Style::Unknown).len(),
+            MAX_GUARDS
+        );
     }
 
     fn one(src: &str, line: u32) -> Vec<EarlyExit> {
-        early_exit_blocks(src, line, Some(1))
+        early_exit_blocks(src, line, Some(1), Style::Unknown)
     }
 
     #[test]
@@ -773,15 +907,27 @@ mod tests {
 
     #[test]
     fn the_condition_of_a_braceless_if_ends_at_the_paren_that_closes_it() {
-        assert_eq!(condition_of("if (!ok) return a ? b : c;"), "!ok");
-        assert_eq!(condition_of("if (x) return {};"), "x");
-        assert_eq!(condition_of("if (a) return; // note: x"), "a");
-        assert_eq!(condition_of("if (a) and b: return"), "(a) and b");
         assert_eq!(
-            condition_of("if x := f(); x > 0 { return }"),
+            condition_of("if (!ok) return a ? b : c;", Style::Unknown),
+            "!ok"
+        );
+        assert_eq!(condition_of("if (x) return {};", Style::Unknown), "x");
+        assert_eq!(
+            condition_of("if (a) return; // note: x", Style::Unknown),
+            "a"
+        );
+        assert_eq!(
+            condition_of("if (a) and b: return", Style::Unknown),
+            "(a) and b"
+        );
+        assert_eq!(
+            condition_of("if x := f(); x > 0 { return }", Style::Unknown),
             "x := f(); x > 0"
         );
-        assert_eq!(condition_of("if (a) in b: return"), "(a) in b");
+        assert_eq!(
+            condition_of("if (a) in b: return", Style::Unknown),
+            "(a) in b"
+        );
         // The line that is shown for an early exit carries the same condition.
         let js = "function f(k) {\n  if (!ok) return a ? b : c;\n  g(k);\n}\n";
         assert_eq!(one(js, 3)[0].condition, "!ok");
@@ -800,5 +946,129 @@ mod tests {
         let e = one(py, 5);
         assert_eq!(e.len(), 1, "{e:?}");
         assert_eq!(e[0].condition, "a and b");
+    }
+    fn exits(style: Style, src: &str, line: u32) -> Vec<EarlyExit> {
+        early_exit_blocks(src, line, Some(1), style)
+    }
+
+    fn cond_and_leave(e: &[EarlyExit]) -> Vec<(u32, &str, u32)> {
+        e.iter()
+            .map(|x| (x.line, x.condition.as_str(), x.leaves))
+            .collect()
+    }
+
+    #[test]
+    fn python_reads_a_double_slash_as_text_and_a_hash_as_a_comment() {
+        let py =
+            "def r(self, k):\n    if len(buf) // 2 > cap:\n        return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 4);
+        assert_eq!(cond_and_leave(&e), [(2, "len(buf) // 2 > cap", 3)], "{e:?}");
+        let py = "def r(self, k):\n    if n // 2: return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "n // 2", 2)], "{e:?}");
+        let py = "def r(self, k):\n    if self.busy:  #return early here\n        log()\n    del self._rows[k]\n";
+        assert!(exits(Style::Python, py, 4).is_empty());
+    }
+
+    #[test]
+    fn c_like_languages_read_a_hash_as_text_and_cut_at_comments() {
+        let rs = "fn f(s: &str) {\n    if s == r#\"a b\"# {\n        return;\n    }\n    w.remove(1);\n}\n";
+        let e = exits(Style::CLike, rs, 5);
+        assert_eq!(cond_and_leave(&e), [(2, "s == r#\"a b\"#", 3)], "{e:?}");
+        let rs = "fn f() {\n    if r#type == 1 {\n        return;\n    }\n    w.remove(1);\n}\n";
+        let e = exits(Style::CLike, rs, 5);
+        assert_eq!(cond_and_leave(&e), [(2, "r#type == 1", 3)], "{e:?}");
+        let js = "function f(o) {\n  if (#x in o) return;\n  g(o);\n}\n";
+        let e = exits(Style::CLike, js, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "#x in o", 2)], "{e:?}");
+        let js = "function f(x) {\n  if (x) /* fallthrough */ return;\n  g(x);\n}\n";
+        let e = exits(Style::CLike, js, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "x", 2)], "{e:?}");
+        // An open block comment cuts the rest of the line; a note after `//` is cut.
+        let js = "function f(x) {\n  if (x) log(); /* return\n  g(x);\n}\n";
+        assert!(exits(Style::CLike, js, 3).is_empty());
+        let js = "function f(k) {\n  if (this.#done) return;\n  g(k);\n}\n";
+        let e = exits(Style::CLike, js, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "this.#done", 2)], "{e:?}");
+        let js = "function f(k) {\n  if (a) return; // note: x\n  g(k);\n}\n";
+        let e = exits(Style::CLike, js, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "a", 2)], "{e:?}");
+        // With no known language `#` still starts a comment unless a `.` comes before it.
+        let js = "function f(k) {\n  if (x) log(); # return\n  g(k);\n}\n";
+        assert!(exits(Style::Unknown, js, 3).is_empty());
+        assert_eq!(exits(Style::CLike, js, 3).len(), 1);
+    }
+
+    #[test]
+    fn a_quote_that_does_not_close_on_the_line_is_a_plain_character() {
+        let js = "function f(s) {\n  if (/\"/.test(s)) return;\n  g(s);\n}\n";
+        let e = exits(Style::CLike, js, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "/\"/.test(s)", 2)], "{e:?}");
+        let js = "function f(s) {\n  if (/\"/.test(s)) {\n    return;\n  }\n  g(s);\n}\n";
+        let e = exits(Style::CLike, js, 5);
+        assert_eq!(cond_and_leave(&e), [(2, "/\"/.test(s)", 3)], "{e:?}");
+        let rs = "fn f() {\n    if f(&'a x) {\n        return;\n    }\n    w.remove(1);\n}\n";
+        let e = exits(Style::CLike, rs, 5);
+        assert_eq!(cond_and_leave(&e), [(2, "f(&'a x)", 3)], "{e:?}");
+        // A quote that closes still hides its inside.
+        let js = "function f(s) {\n  if (s == \"return\") log();\n  g(s);\n}\n";
+        assert!(exits(Style::CLike, js, 3).is_empty());
+    }
+
+    #[test]
+    fn a_condition_that_closes_at_the_indentation_of_its_if_finds_its_exit() {
+        let py = "def r(self, k):\n    if (\n        a\n        and b\n    ):\n        return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 7);
+        assert_eq!(cond_and_leave(&e), [(2, "a and b", 6)], "{e:?}");
+        let js = "function f(k) {\n  if (\n    a &&\n    b\n  ) {\n    return;\n  }\n  g(k);\n}\n";
+        let e = exits(Style::CLike, js, 8);
+        assert_eq!(cond_and_leave(&e), [(2, "a && b", 6)], "{e:?}");
+        let rs = "fn f() {\n    if a\n        && b\n    {\n        return;\n    }\n    w.remove(1);\n}\n";
+        let e = exits(Style::CLike, rs, 7);
+        assert_eq!(cond_and_leave(&e), [(2, "a && b", 5)], "{e:?}");
+        // A braceless body on the next line is the body; a line at the `if`'s indentation is not.
+        let js = "function f(k) {\n  if (a)\n    return;\n  g(k);\n}\n";
+        let e = exits(Style::CLike, js, 4);
+        assert_eq!(cond_and_leave(&e), [(2, "a", 3)], "{e:?}");
+        let js = "function f(k) {\n  if (a)\n    log();\n  return;\n  g(k);\n}\n";
+        assert!(exits(Style::CLike, js, 5).is_empty());
+        // The shown guard line is the joined condition.
+        let g = guard_lines(py, 7, Some(1), Style::Python);
+        assert_eq!(g, [(2, "if ( a and b ):".to_owned())], "{g:?}");
+    }
+
+    #[test]
+    fn a_python_colon_with_no_space_ends_the_condition() {
+        let py = "def r(self, k):\n    if x:return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "x", 2)], "{e:?}");
+        let py = "def r(k):\n    for a in b:\n        if not a:break\n        del d[k]\n";
+        let e = early_exit_blocks(py, 4, Some(1), Style::Python);
+        assert_eq!(cond_and_leave(&e), [(3, "not a", 3)], "{e:?}");
+        let py = "def r(self, k):\n    if (y := f()):\n        return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 4);
+        assert_eq!(cond_and_leave(&e), [(2, "y := f()", 3)], "{e:?}");
+        let py = "def r(self, k):\n    if d[a:b]:return\n    del self._rows[k]\n";
+        let e = exits(Style::Python, py, 3);
+        assert_eq!(cond_and_leave(&e), [(2, "d[a:b]", 2)], "{e:?}");
+    }
+    #[test]
+    fn the_style_follows_the_language_of_the_file() {
+        assert_eq!(Style::of_path(Path::new("a/q.py")), Style::Python);
+        assert_eq!(Style::of_path(Path::new("a/q.rs")), Style::CLike);
+        assert_eq!(Style::of_path(Path::new("a/q.js")), Style::CLike);
+        assert_eq!(Style::of_path(Path::new("a/q.txt")), Style::Unknown);
+        let dir = tempfile::tempdir().unwrap();
+        let py =
+            "def r(self, k):\n    if len(buf) // 2 > cap:\n        return\n    del self._rows[k]\n";
+        std::fs::write(dir.path().join("q.py"), py).unwrap();
+        let e = early_exits_of(dir.path(), "q.py", 4);
+        assert_eq!(cond_and_leave(&e), [(2, "len(buf) // 2 > cap", 3)], "{e:?}");
+        let rs = "fn f(s: &str) {\n    if s == r#\"a b\"# {\n        return;\n    }\n    w.remove(1);\n}\n";
+        std::fs::write(dir.path().join("q.rs"), rs).unwrap();
+        let e = early_exits_of(dir.path(), "q.rs", 5);
+        assert_eq!(cond_and_leave(&e), [(2, "s == r#\"a b\"#", 3)], "{e:?}");
+        let g = guards_of(dir.path(), "q.rs", 3);
+        assert_eq!(g, [(2, "if s == r#\"a b\"# {".to_owned())], "{g:?}");
     }
 }
