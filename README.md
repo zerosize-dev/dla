@@ -314,11 +314,11 @@ the ledger the stop hook lets the session end and stamps the run `INCOMPLETE`.
 
 The skill, the worker and the verifier set `effort: high` in their frontmatter, so the session
 runs at high effort from the moment the skill is invoked. Without it a headless session runs at
-the client's default; in Claude Code 2.1.336 that is `medium` for Sonnet 5.5, and at that effort
-an unattended run stopped after 11 of its 180 budget minutes, while its measurement queue was
-still open. While budget remains and the queue is open, the stop hook does not count a stop.
-Claude Code itself ends the turn after a hook has blocked it 9 times in a row with no tool call
-in between; `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` raises that limit.
+the client's default; in Claude Code 2.1.336 that is `medium` for the model of the real runs,
+and at that effort an unattended run stopped after 11 of its 180 budget minutes, while its
+measurement queue was still open. While budget remains and the queue is open, the stop hook does
+not count a stop. Claude Code itself ends the turn after a hook has blocked it 9 times in a row
+with no tool call in between; `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` raises that limit.
 
 Hooks are a guard rail. The `Bash` gate is best effort, `Grep` can still reach a directory, and
 an `@file` mention inserts a file with no tool call. The seals cover only the run files `dla`
