@@ -666,7 +666,14 @@ fn a_driver_that_keeps_the_objects_in_its_own_module_global_holds_them_for_the_t
     let note = g.json["test_code"]
         .as_str()
         .unwrap_or_else(|| panic!("{}", g.text));
-    assert!(note.contains("test code holds 1 growing line"), "{note}");
+    // On a failure the message shows the holders of the record and the columns that passed, so
+    // the line counted besides the one the driver keeps can be read from the log.
+    assert!(
+        note.contains("test code holds 1 growing line"),
+        "{note}\nholders: {}\npassed: {}",
+        raw["holders"],
+        t["passed"]
+    );
     // `dla harness gen --next` is not refused for a holder of the tests.
     let o = dla(
         &r.project,
