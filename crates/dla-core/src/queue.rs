@@ -792,6 +792,7 @@ impl Index {
                 // A second look that reused no thread read the holder on too few threads: it
                 // neither settles the target nor says its code did not run.
                 !r.entry
+                    && !r.threads_missed
                     && ((r.hook_driver
                         // A flat reading of a unit that undid every add is a miss.
                         && (r.verdict.is_some_and(is_miss)

@@ -83,6 +83,7 @@ fn is_if(t: &str) -> bool {
     let t = t.trim_start_matches(|c: char| c == '}' || c.is_whitespace());
     let t = t.strip_prefix("else").map_or(t, str::trim_start);
     t.strip_prefix("if")
+        .or_else(|| t.strip_prefix("elif"))
         .is_some_and(|rest| rest.starts_with([' ', '(', '\t']))
 }
 
@@ -109,6 +110,15 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
     {
         return Some(at);
     }
+    // A braceless `if (c) return;`: the text after the paren that closes the condition.
+    if !lines[at].contains(['{', ':'])
+        && let Some(tail) = after_condition(lines[at])
+        && !tail.is_empty()
+        && !tail.starts_with('{')
+        && leaves(tail)
+    {
+        return Some(at);
+    }
     i += 1;
     while i < before {
         let t = lines[i].trim();
@@ -123,6 +133,24 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
             return Some(i);
         }
         i += 1;
+    }
+    None
+}
+
+/// The text after the `)` that closes the first `(` of an `if` line, trimmed.
+fn after_condition(line: &str) -> Option<&str> {
+    let mut depth = 0i32;
+    for (i, c) in line.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(line[i + 1..].trim());
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -219,17 +247,69 @@ pub struct EarlyExit {
     pub leaves: u32,
 }
 
+/// Where the condition of a one-line `if` ends: the first `: ` at bracket depth 0 and outside
+/// quotes (Python `if c: stmt`), else the first `{` at paren depth 0 (`if (c) { stmt }`).
+fn one_line_cut(t: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut colon = None;
+    let mut brace = None;
+    let mut paren = 0i32;
+    let b: Vec<(usize, char)> = t.char_indices().collect();
+    for (k, &(i, c)) in b.iter().enumerate() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' | '[' => {
+                depth += 1;
+                paren += 1;
+            }
+            ')' | ']' => {
+                depth -= 1;
+                paren -= 1;
+            }
+            '{' => {
+                if paren == 0 && brace.is_none() {
+                    brace = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => depth -= 1,
+            ':' if depth == 0 && colon.is_none() && b.get(k + 1).is_some_and(|n| n.1 == ' ') => {
+                colon = Some(i);
+            }
+            _ => {}
+        }
+    }
+    colon.or(brace)
+}
+
 /// The condition of an `if` line: `if (a && b) {` and `if a && b:` give `a && b`.
 fn condition_of(text: &str) -> String {
     let t = text.trim().trim_start_matches('}').trim_start();
     let t = t.strip_prefix("else").map_or(t, str::trim_start);
-    let t = t.strip_prefix("if").unwrap_or(t).trim();
-    let t = match t.split_once('{') {
-        Some((head, _)) => head,
-        None => match t.split_once(": ") {
-            Some((head, _)) => head,
-            None => t.trim_end_matches(':'),
-        },
+    let t = t
+        .strip_prefix("elif")
+        .or_else(|| t.strip_prefix("if"))
+        .unwrap_or(t)
+        .trim();
+    let t = if let Some(head) = t.strip_suffix('{') {
+        head
+    } else if let Some(head) = t.strip_suffix(':') {
+        head
+    } else if let Some(i) = one_line_cut(t) {
+        &t[..i]
+    } else if let Some(tail) =
+        after_condition(t).filter(|r| t.starts_with('(') && r.starts_with(char::is_alphabetic))
+    {
+        &t[..t.len() - tail.len()]
+    } else {
+        t
     }
     .trim();
     let inner = t
@@ -464,6 +544,45 @@ mod tests {
         assert_eq!(condition_of("} else if a && b {"), "a && b");
         assert_eq!(condition_of("if x: return"), "x");
         assert_eq!(condition_of("if (a) && (b) {"), "(a) && (b)");
+    }
+
+    #[test]
+    fn a_condition_with_a_literal_or_a_one_line_body_is_read_whole() {
+        assert_eq!(
+            condition_of(r#"if self.state in {"closed", "closing"}:"#),
+            r#"self.state in {"closed", "closing"}"#
+        );
+        assert_eq!(condition_of(r#"if k in {"a": 1}:"#), r#"k in {"a": 1}"#);
+        assert_eq!(condition_of("if self.closing: return"), "self.closing");
+        assert_eq!(
+            condition_of(r#"if d["a: b"] == 1: return"#),
+            r#"d["a: b"] == 1"#
+        );
+        assert_eq!(condition_of("if len(s.q) > 0 {"), "len(s.q) > 0");
+        assert_eq!(condition_of("if (a) { return; }"), "a");
+        assert_eq!(condition_of("if a { return }"), "a");
+        assert_eq!(condition_of("elif self.closing:"), "self.closing");
+    }
+
+    #[test]
+    fn a_braceless_if_that_leaves_and_an_elif_that_leaves_are_early_exits() {
+        let js = "function f(k) {\n  if (this.closing) return;\n  this.m.delete(k);\n}\n";
+        let e = early_exit_blocks(js, 3, Some(1));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(
+            (e[0].line, e[0].condition.as_str(), e[0].leaves),
+            (2, "this.closing", 2)
+        );
+        // A braceless `if` that does not leave, and one whose body is a block, are not.
+        let js = "function f(k) {\n  if (this.closing) log();\n  this.m.delete(k);\n}\n";
+        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        let py = "def r(self, k):\n    if self.a:\n        log()\n    elif self.closing:\n        return\n    del self._rows[k]\n";
+        let e = early_exit_blocks(py, 6, Some(1));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(
+            (e[0].line, e[0].condition.as_str(), e[0].leaves),
+            (4, "self.closing", 5)
+        );
     }
 
     #[test]

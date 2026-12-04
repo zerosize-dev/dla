@@ -86,7 +86,7 @@ weights! {
     owner_percall = -10,
     owner_startup = 5,
     // The owner class is built and kept by the project's callers, not at start-up.
-    owner_ordinary = -15,
+    owner_ordinary = -30,
     // Go: the site is in a directory of test helpers (`spantest`, `httptest`).
     go_support_dir = -25,
 }
@@ -1674,17 +1674,17 @@ mod tests {
     }
 
     #[test]
-    fn a_field_of_a_class_that_callers_build_ranks_fifteen_lower_and_why_names_it() {
+    fn a_field_of_a_class_that_callers_build_ranks_thirty_lower_and_why_names_it() {
         let f = finding("census", &[], Some(Holder::ContainerField), "pkg/s.py:4");
         let plain = ann(2, 0);
         let mut ordinary = ann(2, 0);
         ordinary.facts.owner_ordinary = true;
-        assert_eq!(weight("owner_ordinary"), -15);
-        assert_eq!(score(&f, Some(&plain)) - score(&f, Some(&ordinary)), 15);
+        assert_eq!(weight("owner_ordinary"), -30);
+        assert_eq!(score(&f, Some(&plain)) - score(&f, Some(&ordinary)), 30);
         assert!(
             why(&f, Some(&ordinary), 40)
                 .iter()
-                .any(|(n, p)| *n == "owner_ordinary" && *p == -15)
+                .any(|(n, p)| *n == "owner_ordinary" && *p == -30)
         );
         assert!(!names(&f, &plain).contains(&"owner_ordinary"));
         // The tier is unchanged: a census holder with writers and no removers.

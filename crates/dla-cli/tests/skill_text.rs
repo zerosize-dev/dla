@@ -1583,7 +1583,7 @@ fn the_texts_say_the_ways_out_and_what_an_undone_unit_is() {
             .join(" ");
     for want in [
         "The `Ways out` line says some units must end an object's life another way; the `skipped`, `ends without a remover` and `adder runs when` lines under a target name where (by key).",
-        "the Python agent counts each target's site, adding lines and up to three remover lines. `detail` then ends `adders ran A times, removers R times`, and `every add was undone` (removers as often as adders) is a miss for a hook driver, not a flat reading.",
+        "the Python agent counts each target's site, adding lines and up to 3 remover lines. `detail` carries `adders ran A times, removers R times` where counted, and adds `every add was undone` when removers ran as often as adders: a miss for a hook driver, not a flat reading.",
     ] {
         assert!(stages.contains(want), "stages.md lacks: {want}");
     }

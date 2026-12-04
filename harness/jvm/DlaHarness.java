@@ -86,7 +86,9 @@ public final class @@DLA_CLASS@@ {
      * Runs {@code task} on the threads {@code where} names, waits for it (a unit stays one unit),
      * re-throws its error, and counts the tasks and the threads they ran on. {@code where}:
      * "caller" (this thread), "pool" (a fixed pool of 4 threads kept across units, used in turn),
-     * "shared" (the runtime's common fork-join pool), "fresh" (a new thread that ends, joined).
+     * "shared" (the runtime's common fork-join pool; when that pool has a parallelism of 1 or
+     * less, as on a one-CPU machine, a task can run on the caller, so "shared" then runs on the
+     * kept pool, the same as "pool"), "fresh" (a new thread that ends, joined).
      */
     static void on(String where, Runnable task) {
         java.util.concurrent.atomic.AtomicReference<Throwable> failed = new java.util.concurrent.atomic.AtomicReference<>();
@@ -107,7 +109,11 @@ public final class @@DLA_CLASS@@ {
                     onPoolNext().submit(run).get();
                     break;
                 case "shared":
-                    java.util.concurrent.ForkJoinPool.commonPool().submit(run).get();
+                    if (java.util.concurrent.ForkJoinPool.getCommonPoolParallelism() <= -1) {
+                        onPoolNext().submit(run).get();
+                    } else {
+                        java.util.concurrent.ForkJoinPool.commonPool().submit(run).get();
+                    }
                     break;
                 case "fresh":
                     Thread t = new Thread(run, "dla-on-fresh");

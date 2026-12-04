@@ -1437,19 +1437,19 @@ pub fn analyse(raws: &[Raw], usages: &[Usage], files: &[SourceFile]) -> Vec<Opti
         .collect()
 }
 
-/// True when the innermost named, non-literal frame belongs to a class (Python) or a receiver
-/// type (Go) other than the owner. A site outside any class or method is not.
+/// Python: true when the innermost named, non-literal frame belongs to a class other than the
+/// owner. A site outside any class or method is not. Go needs no such rule: `credible` already
+/// refuses a method of another receiver type (and without setting `dropped` it would matter
+/// only for a parameter of the owner type, which is a real site).
 fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
+    if fam != Fam::Python {
+        return false;
+    }
     let Some(owner) = owner else { return false };
     let Some(f) = chain.iter().rev().find(|f| !f.lit && f.name.is_some()) else {
         return false;
     };
-    let theirs = match fam {
-        Fam::Python => f.class.as_deref(),
-        Fam::Go => f.recv_type.as_deref(),
-        _ => None,
-    };
-    theirs.is_some_and(|t| t != owner)
+    f.class.as_deref().is_some_and(|c| c != owner)
 }
 
 fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis> {

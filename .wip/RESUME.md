@@ -4459,3 +4459,4 @@ unattended run at a time and no builder beside it.
 - Deleted 488 stale workspace build dirs under target/debug/build (newest file before Dec 2): 6.2 GB freed, 8.5 GB free.
 - Slot 5 retry 5d (Python first, then Go/Node; hidden u191/hidden/slot5d) workflow wf_be88f2d4-07d (task w4q0w79m7) running.
 - Next: verify refix diffs, full checks (u191/checks.sh), static-ae.sh re-run (ranks of documented holders with -30), snapshot CI, main, preview.23, rig.
+- Slot 5d chose kafka-python 3.0.1 (Python, /root/dla-real/src/fresh-kafka-python, commit 3a10da4, 20 MB; start-run key fresh-kafka-python). Its public "searched" text carried a PR number; I did not look it up (blind discipline: number seen, nothing else). Blind audit by two Sonnet auditors running (wf_c16ad985-01f, task wjpzuknxv): pass/fail per rule only.
