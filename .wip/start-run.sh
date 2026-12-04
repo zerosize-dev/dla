@@ -3,6 +3,7 @@
 # usage: start-run.sh <project key> <run name>
 # Project keys: set A (development set): otel-python otel-go interceptors fastrace logstash
 #               set B (held out): mcp crypto jni micrometer        owner's list: jetty
+#               fresh held-out (blind): fresh-astroid fresh-azure-servicebus fresh-rclone fresh-connect-es (+slot 5)
 SP=/tmp/claude-0/-home-user-dla/f6814273-1d53-58fc-a01a-0b3a3a3915ac/scratchpad
 R=/root/dla-real
 key="$1"; name="$2"
@@ -19,6 +20,10 @@ case "$key" in
   jni)         args=("$R/src/jni-rs" "${common[@]}" --env LD_LIBRARY_PATH=/usr/lib/jvm/java-21-openjdk-amd64/lib/server);;
   micrometer)  args=("$R/src/micrometer" "${common[@]}" --warm-gradle "$SP/u119/micrometer-try/gradle" --env JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 --path-prepend /usr/lib/jvm/java-11-openjdk-amd64/bin);;
   jetty)       args=("$R/src/jetty" "${common[@]}" --warm-m2 "$SP/u107/jetty-try/m2");;
+  fresh-astroid) args=("$R/src/fresh-astroid" "${common[@]}" --py-venv python3.12);;
+  fresh-azure-servicebus) args=("$R/src/fresh-azure-servicebus" "${common[@]}" --py-venv python3.12 --py-setup "cd sdk/servicebus/azure-servicebus && pip install -r dev_requirements.txt && pip install -e . pytest pytest-asyncio");;
+  fresh-rclone) args=("$R/src/fresh-rclone" "${common[@]}");;
+  fresh-connect-es) args=("$R/src/fresh-connect-es" "${common[@]}");;
   *) echo "unknown project key $key"; exit 2;;
 esac
 nohup setsid python3 "$R/run.py" "$name" "${args[@]}" > "$R/$name.driver.log" 2>&1 &

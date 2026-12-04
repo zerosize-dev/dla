@@ -237,6 +237,11 @@ pub struct HolderFacts {
     /// `thread-local` in the census: state of a class that keeps things per thread.
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_class: bool,
+    /// The owner class is not long-lived: it is a class that callers of the project build and
+    /// keep, and a method other than the constructor grows the field. Ranked a little lower
+    /// than a holder of a process-lifetime class, and given room in the queue.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub owner_ordinary: bool,
     /// The code runs only on another operating system than the one the census ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_os: Option<OtherOs>,
@@ -312,6 +317,7 @@ impl HolderFacts {
         self.key_bounded |= other.key_bounded;
         self.unit |= other.unit;
         self.thread_class |= other.thread_class;
+        self.owner_ordinary |= other.owner_ordinary;
         self.aliased |= other.aliased;
         if other.other_os.is_some() {
             self.other_os.clone_from(&other.other_os);

@@ -4407,3 +4407,42 @@ unattended run at a time and no builder beside it.
   permission check: do not retry.
 - The funnel grading workflow (14 runs, grade + recheck) was REFUSED by the permission check ("unwanted").
   Asked the owner to confirm the plan explicitly before any workflow. Nothing else started.
+- OWNER ANSWERED (2026-12-04 ~08:20 UTC, AskUserQuestion): "Run the full plan" and "Accept 2 of 5".
+  Finish line: fresh held-out blind runs find+confirm the documented leak, in report top 3, in >= 2 of 5,
+  by about 2026-12-07 08:00 UTC; at most 2 general fix rounds. Else ship as a measurement tool with the
+  measured find rate in the README.
+- OWNER (2026-12-04): go-ahead for 1.0.0-rc.1, published AT THE END of the 3-day plan (~2026-12-07), with
+  the README stating the measured find rate and the description the result calls for. Previews until then.
+- STATIC FUNNEL at preview.22 (u191/static.sh <src name> <lang>; outputs u191/static/<name>/list.jsonl):
+  otel-python `_ProxyMeterProvider._meters` NOT LISTED (census lists a Python container field only when its class
+  is "long-lived": module-level call of a Caps name, singleton marker, entry fn, or a name in vocab
+  longlived_type_name; `caps_idents` regex `\b[A-Z]...` misses `_Private` names, so `_PROXY_METER_PROVIDER =
+  _ProxyMeterProvider()` marks nothing; synthetic repro u191/regr/p3 cases C,H (no module instance -> not listed),
+  G (module instance -> listed). preview.21 same: old gap, not a regression).
+  mcp manager `_task_group` NOT LISTED (dependency object, growth inside anyio task set).
+  x-crypto chanList.chans rank 26/77; otel-go meter.instruments rank 66/149; logstash threadValues rank 43/58
+  (use --lang jvm); fastrace pending_messages rank 7/7 (SPSC_RXS 5); interceptors: no project structure.
+- FUNNEL GRADED (wf_158fdd42-1a4, 14 runs, grade + recheck; full result u191/funnel-result.json). First stage lost:
+  S4 driver never performed the leaking operation: blind-fastrace (set_reporter in setup), blind-logstash-2 (no
+  common-pool tasks), b2-crypto-2 (only accepted channels; tracked client side), b2-mcp (no stateless ASGI driver),
+  r5-logstash (right holder, wrong mechanism, then buried at report rank ~21) -> 5
+  S4 model stopped: b2-crypto (aborted at 11 of 180 min, holder never targeted) -> 1
+  S1 census miss: blind-otel-python (private class), blind-otel-go (fixed since), b2-mcp-2 (task group spawner) -> 3
+  S2 rank: blind-interceptors -> 1.   Found: r3-otel-python (via capture after census miss), r5-otel-go,
+  r5-interceptors, r10-fastrace (all tuned set A). When the trigger ran, later stages mostly worked.
+  => the two rounds: (1) trigger the add-without-remove path (tool shows removers and the paths that skip
+  them; skill: one unit per path; close rule), (2) census coverage (Python fields of private/user-made classes,
+  spawners/task groups as holders with a live-task probe).
+- FRESH SET chosen (wf_e2e76e80-35e): u191/fresh-public.md (4 of 5; slot 5 re-run wf_adb2d1da-14b task wvinja3gc).
+  Keys in u191/hidden/<slot>/key.md: NEVER read before the blind runs end; no web search about these projects.
+- AE design workflow wf_5329a575-48c (task w1ybvb90m): 3 angles + critics, brief u191/ae-design-brief.md.
+- OWNER allowed (2026-12-04) deleting stale DLA-crate build outputs in target/debug/build older than
+  2026-11-29 12:00: done, 6.9 GB free. (Approval was for that one deletion.)
+- AE DECIDED (2026-12-04 ~09:30): brief u191/ae-build-brief.md. AE-1 caps_idents `_` (C), AE-2 ordinary-class
+  grown never-removed fields Py/Go/Rust, weight -15, queue interleave positions 5..25 (C), AE-3 ways-out lines in
+  every driver block (skipped / ends without a remover / adder runs when; Ways out line replaces LIFE) (W1),
+  AE-4 adders/removers counts, undone executed = miss, focus note, ordinary-owner text (W2), AE-5 on(where, task)
+  helper JVM+Python, unit_threads record, second-look reuse rule (T + W2). Build workflow wf_e529a4d0-4b2
+  (task wmpa40zvv). Cut list if review fails: AE-5 first.
+- Timeline: preview.23 tonight; check runs crypto + mcp overnight (one at a time); maybe AF 12-05 AM;
+  fresh blind runs from ~12-05 PM (5 x 3.5 h); grade 12-06; rc.1 ~12-06/07.

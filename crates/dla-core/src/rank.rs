@@ -85,6 +85,8 @@ weights! {
     recv_outer = 8,
     owner_percall = -10,
     owner_startup = 5,
+    // The owner class is built and kept by the project's callers, not at start-up.
+    owner_ordinary = -15,
     // Go: the site is in a directory of test helpers (`spantest`, `httptest`).
     go_support_dir = -25,
 }
@@ -374,7 +376,7 @@ pub fn multi_origin_key(f: &Finding) -> u8 {
 }
 
 /// The text the report prints above the ranked findings.
-pub const TIER_NOTE: &str = "Suspected, static-only findings are ordered by a score: a sum of named weights for a DLA rule hit (stronger when the holder lives for the whole process or the rule is about a timer, task, listener or cache), a known leak pattern, a real container that is written by code that can run many times with a key from its caller and has no remover at the depth of the writer, plus a little when three or more functions add to the holder at run time (`w_many`, `w_many_lots`) and when every removal is a whole-container reset (`r_reset_only`), minus weights for holders that are not containers, are bounded or weak, or are only filled at start-up, and for a Go file in a directory of test helpers such as `spantest` (`go_support_dir`); `dla ledger list` prints each row's score and its three largest contributions. Ties keep the tier (1: a DLA rule or known leak pattern, 2: a census holder with writers and no removers, 3: another detector hit, 4: a census holder with writers that also has removers, 5: not ranked: a census holder that the census reads as code for another operating system, as replaced whole by every write, or as set and reset in one scope, which `dla ledger list` names in `not_ranked`), then a finding raised by more than one origin first, then the ledger's order; a finding in test, example, mock, sample, demo or benchmark code is demoted below all of them.";
+pub const TIER_NOTE: &str = "Suspected, static-only findings are ordered by a score: a sum of named weights for a DLA rule hit (stronger when the holder lives for the whole process or the rule is about a timer, task, listener or cache), a known leak pattern, a real container that is written by code that can run many times with a key from its caller and has no remover at the depth of the writer, plus a little when three or more functions add to the holder at run time (`w_many`, `w_many_lots`) and when every removal is a whole-container reset (`r_reset_only`), minus weights for holders that are not containers, are bounded or weak, or are only filled at start-up, for a field of a class that the project's callers build and keep (`owner_ordinary`), and for a Go file in a directory of test helpers such as `spantest` (`go_support_dir`); `dla ledger list` prints each row's score and its three largest contributions. Ties keep the tier (1: a DLA rule or known leak pattern, 2: a census holder with writers and no removers, 3: another detector hit, 4: a census holder with writers that also has removers, 5: not ranked: a census holder that the census reads as code for another operating system, as replaced whole by every write, or as set and reset in one scope, which `dla ledger list` names in `not_ranked`), then a finding raised by more than one origin first, then the ledger's order; a finding in test, example, mock, sample, demo or benchmark code is demoted below all of them.";
 
 /// Rule names (after `detector:dla/`) that are about a unit created per call or per object:
 /// a timer, task, goroutine, thread, handle, listener registration, cache decorator or the
@@ -643,6 +645,9 @@ pub fn contributions(f: &Finding, annotation: Option<&Annotation>) -> Vec<(&'sta
         Some(OwnerCreation::PerCall) => add!(owner_percall),
         Some(OwnerCreation::StartUp) => add!(owner_startup),
         None => {}
+    }
+    if facts.owner_ordinary {
+        add!(owner_ordinary);
     }
     if f.site.as_deref().is_some_and(is_go_support_dir) {
         add!(go_support_dir);
@@ -1352,6 +1357,11 @@ mod tests {
                 base(),
                 facts_ann(|h| h.owner_creation = Some(OwnerCreation::StartUp)),
             ),
+            (
+                "owner_ordinary",
+                base(),
+                facts_ann(|h| h.owner_ordinary = true),
+            ),
         ];
         for (name, f, a) in cases {
             let c = contributions(&f, Some(&a));
@@ -1661,6 +1671,25 @@ mod tests {
             "a/other/x.go:1",
         );
         assert_eq!(score(&g, Some(&a)) - score(&f, Some(&a)), 25);
+    }
+
+    #[test]
+    fn a_field_of_a_class_that_callers_build_ranks_fifteen_lower_and_why_names_it() {
+        let f = finding("census", &[], Some(Holder::ContainerField), "pkg/s.py:4");
+        let plain = ann(2, 0);
+        let mut ordinary = ann(2, 0);
+        ordinary.facts.owner_ordinary = true;
+        assert_eq!(weight("owner_ordinary"), -15);
+        assert_eq!(score(&f, Some(&plain)) - score(&f, Some(&ordinary)), 15);
+        assert!(
+            why(&f, Some(&ordinary), 40)
+                .iter()
+                .any(|(n, p)| *n == "owner_ordinary" && *p == -15)
+        );
+        assert!(!names(&f, &plain).contains(&"owner_ordinary"));
+        // The tier is unchanged: a census holder with writers and no removers.
+        assert_eq!(tier(&f, Some(&ordinary)), 2);
+        assert!(TIER_NOTE.contains("owner_ordinary"));
     }
 
     #[test]
