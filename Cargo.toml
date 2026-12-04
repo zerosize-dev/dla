@@ -5,21 +5,21 @@ exclude = ["bench/fixtures"]
 
 [workspace.package]
 edition = "2024"
-version = "0.9.0-preview.23"
+version = "0.9.0-preview.24"
 rust-version = "1.89"
 repository = "https://github.com/zerosize-dev/dla"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-dla-core = { path = "crates/dla-core", version = "0.9.0-preview.23" }
-dla-report = { path = "crates/dla-report", version = "0.9.0-preview.23" }
-dla-probe = { path = "crates/dla-probe", version = "0.9.0-preview.23" }
-dla-backends = { path = "crates/dla-backends", version = "0.9.0-preview.23" }
-dla-census = { path = "crates/dla-census", version = "0.9.0-preview.23" }
-dla-workload = { path = "crates/dla-workload", version = "0.9.0-preview.23" }
-dla-stats = { path = "crates/dla-stats", version = "0.9.0-preview.23" }
-dla-sample = { path = "crates/dla-sample", version = "0.9.0-preview.23" }
-dla-parsers = { path = "crates/dla-parsers", version = "0.9.0-preview.23" }
+dla-core = { path = "crates/dla-core", version = "0.9.0-preview.24" }
+dla-report = { path = "crates/dla-report", version = "0.9.0-preview.24" }
+dla-probe = { path = "crates/dla-probe", version = "0.9.0-preview.24" }
+dla-backends = { path = "crates/dla-backends", version = "0.9.0-preview.24" }
+dla-census = { path = "crates/dla-census", version = "0.9.0-preview.24" }
+dla-workload = { path = "crates/dla-workload", version = "0.9.0-preview.24" }
+dla-stats = { path = "crates/dla-stats", version = "0.9.0-preview.24" }
+dla-sample = { path = "crates/dla-sample", version = "0.9.0-preview.24" }
+dla-parsers = { path = "crates/dla-parsers", version = "0.9.0-preview.24" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = { version = "1", features = ["chrono04"] }
