@@ -155,10 +155,18 @@ impl Ranked {
     }
 }
 
+/// Every this many places among the eligible rows, the best remaining field of an ordinary
+/// class takes the place when the row score order puts there is not one.
+const ORDINARY_EVERY: usize = 5;
+/// The last place that holds room for such a field; after it, plain score order.
+const ORDINARY_WITHIN: usize = 25;
+
 /// Every leak-side, non-sibling, non-duplicate finding in state `candidate`, `unresolved`
 /// or `suspected_static_only`, in rank order: descending [`rank::score`], then tier, then
 /// findings with more than one origin first, then ledger order. The eligible ones (tier 1 to
-/// 4) come first and carry their rank; the others follow by tier.
+/// 4) come first and carry their rank; the others follow by tier. Among the eligible ones,
+/// places 5, 10, .. 25 go to the best remaining field of an ordinary class (`owner_ordinary`)
+/// when score order puts another row there.
 pub fn ranked(view: &RunView) -> Vec<Ranked> {
     let mut only: Option<Option<String>> = None;
     let mut list: Vec<(u8, i32, &Finding)> = view
@@ -175,6 +183,11 @@ pub fn ranked(view: &RunView) -> Vec<Ranked> {
             (rank::tier(f, a), rank::score(f, a), f)
         })
         .collect();
+    let ordinary = |f: &Finding| {
+        view.ledger
+            .annotation(&f.id)
+            .is_some_and(|a| a.facts.owner_ordinary)
+    };
     // The eligible ones in score order (ties: tier, then more than one origin first), the
     // rest after them by tier. Stable: ledger order is the last tiebreak.
     list.sort_by_key(|(t, s, f)| {
@@ -185,8 +198,26 @@ pub fn ranked(view: &RunView) -> Vec<Ranked> {
             rank::multi_origin_key(f),
         )
     });
+    // Room for fields of ordinary classes among the first rows (see `ORDINARY_EVERY`).
+    let eligible = list
+        .iter()
+        .take_while(|(t, _, _)| rank::eligible_tier(*t))
+        .count();
+    let mut rest: std::collections::VecDeque<_> = list.drain(..eligible).collect();
+    let mut placed = Vec::with_capacity(list.len() + rest.len());
+    while !rest.is_empty() {
+        let pos = placed.len() + 1;
+        let at = if pos <= ORDINARY_WITHIN && pos % ORDINARY_EVERY == 0 {
+            rest.iter().position(|r| ordinary(r.2)).unwrap_or(0)
+        } else {
+            0
+        };
+        placed.extend(rest.remove(at));
+    }
+    placed.extend(list);
     let mut n = 0;
-    list.into_iter()
+    placed
+        .into_iter()
         .map(|(tier, score, f)| {
             let rank = rank::eligible_tier(tier).then(|| {
                 n += 1;
@@ -221,6 +252,11 @@ struct DeclaredRun {
     detail: Option<String>,
     /// The writer lines and their counts the trend gave for a verdict `writer_not_executed`.
     writers: Vec<crate::trend::WriterCount>,
+    /// The trend read every add of the unit as undone ([`crate::trend::TargetVerdict::undone`]).
+    undone: bool,
+    /// A second look of a holder kept per thread ran on no reused thread
+    /// ([`crate::trend::TargetVerdict::threads_missed`]).
+    threads_missed: bool,
     /// The harness declares at most [`FOCUS_MAX`] targets.
     focused: bool,
     /// An entry-path harness: it has its own rules, so it is no run of the queue's rule.
@@ -243,7 +279,11 @@ impl DeclaredRun {
     /// reading of one thread, not a miss (`thread_keyed`); a second-look harness's `constant`,
     /// whose units took their threads from the key, is the answer that ends the wait.
     fn flat_reading(&self, thread_keyed: bool) -> bool {
+        // A reading whose unit undid every add, or whose second look reused no thread, says
+        // nothing about the holder: it is a miss, not a flat reading.
         (self.hook_driver
+            && !self.undone
+            && !self.threads_missed
             && (self.verdict == Some(Verdict::Executed)
                 || (thread_keyed && self.verdict == Some(Verdict::Constant))))
             || (self.test_loop
@@ -467,6 +507,9 @@ impl Index {
                     .and_then(|r| r.targets.iter().find(|t| &t.finding == f))
                     .map(|t| t.writers.clone())
                     .unwrap_or_default();
+                let target = report.and_then(|r| r.targets.iter().find(|t| &t.finding == f));
+                let undone = target.is_some_and(|t| t.undone);
+                let threads_missed = target.is_some_and(|t| t.threads_missed);
                 ix.declared.entry(f.clone()).or_default().push(DeclaredRun {
                     harness: h.clone(),
                     hook_driver: m.is_hook_driver(),
@@ -476,6 +519,8 @@ impl Index {
                     verdict,
                     detail,
                     writers,
+                    undone,
+                    threads_missed,
                     focused: m.targets.len() <= FOCUS_MAX,
                     entry: m.is_entry_path(),
                     second_look: m.is_second_look(),
@@ -689,9 +734,11 @@ impl Index {
         }
         // A thread-keyed holder is not settled by another driver of the same one thread: only a
         // second-look harness, whose unit takes its threads from the key, ends the wait.
+        // A second look that ran on no reused thread ([`DeclaredRun::threads_missed`]) does not
+        // end the wait: the holder was not read on the threads it is kept per.
         let done = runs.iter().filter(live).find(|r| {
             r.verdict.is_some()
-                && (r.second_look
+                && ((r.second_look && !r.threads_missed)
                     || (!thread_keyed
                         && r.focused
                         && executed.iter().any(|e| e.driver_key != r.driver_key)))
@@ -743,9 +790,14 @@ impl Index {
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|r| {
+                // A second look that reused no thread read the holder on too few threads: it
+                // neither settles the target nor says its code did not run.
                 !r.entry
+                    && !r.threads_missed
                     && ((r.hook_driver
-                        && r.verdict.is_some_and(is_miss)
+                        // A flat reading of a unit that undid every add is a miss.
+                        && (r.verdict.is_some_and(is_miss)
+                            || (r.undone && r.verdict == Some(Verdict::Executed)))
                         && !r.flat_reading(thread_keyed))
                         // The test loop's flat reading is `constant` or `executed`; the rest is
                         // a miss, as for a driver.
@@ -2176,6 +2228,8 @@ mod tests {
                 targets: verdicts
                     .iter()
                     .map(|(n, v)| TargetVerdict {
+                        undone: false,
+                        threads_missed: false,
                         finding: FindingId::new(*n),
                         verdict: *v,
                         column: None,
@@ -2627,6 +2681,94 @@ mod tests {
         assert_eq!(order, ["F2", "F1"]);
         assert!(r[0].score > r[1].score);
         assert_eq!(r[0].rank, Some(1));
+    }
+
+    /// Marks the findings `ids` as fields of ordinary classes.
+    fn mark_ordinary(run: &Run, ids: &[u32]) {
+        let mut l = Ledger::load(run.dir.path()).unwrap();
+        for id in ids {
+            l.annotate_record(crate::FindingAnnotation {
+                facts: crate::census::HolderFacts {
+                    owner_ordinary: true,
+                    ..Default::default()
+                },
+                ..crate::FindingAnnotation::new(FindingId::new(*id))
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn places_five_ten_and_fifteen_go_to_ordinary_rows_of_lower_score() {
+        use crate::census::Lifetime::{Object, Process};
+        let sites: Vec<String> = (0..33).map(|i| format!("pkg/m{i}.py:3")).collect();
+        let owners: Vec<String> = (0..33).map(|i| format!("pkg.m{i}.C{i}.x")).collect();
+        let items: Vec<_> = (0..33)
+            .map(|i| {
+                let life = if i < 30 { Process } else { Object };
+                (owners[i].as_str(), sites[i].as_str(), life, "put")
+            })
+            .collect();
+        let (run, _) = owned_run(&items);
+        mark_ordinary(&run, &[31, 32, 33]);
+        let r = ranked(&run.reload());
+        let order: Vec<u32> = r
+            .iter()
+            .map(|x| x.id.to_string()[1..].parse().unwrap())
+            .collect();
+        // The three ordinary rows score below all thirty others, yet take places 5, 10, 15; the
+        // rest keep score order (ledger order among equal scores).
+        let mut want: Vec<u32> = (1..=30).collect();
+        for (at, id) in [(4, 31), (9, 32), (14, 33)] {
+            want.insert(at, id);
+        }
+        assert_eq!(order, want);
+        assert!(r.iter().enumerate().all(|(i, x)| x.rank == Some(i + 1)));
+    }
+
+    #[test]
+    fn an_ordinary_row_with_the_top_score_stays_first_and_no_row_is_lost() {
+        use crate::census::Lifetime::{Object, Process};
+        let sites: Vec<String> = (0..6).map(|i| format!("pkg/m{i}.py:3")).collect();
+        let owners: Vec<String> = (0..6).map(|i| format!("pkg.m{i}.C{i}.x")).collect();
+        let items: Vec<_> = (0..6)
+            .map(|i| {
+                let life = if i == 0 { Process } else { Object };
+                (owners[i].as_str(), sites[i].as_str(), life, "put")
+            })
+            .collect();
+        let (run, _) = owned_run(&items);
+        mark_ordinary(&run, &[1]);
+        let r = ranked(&run.reload());
+        let order: Vec<String> = r.iter().map(|x| x.id.to_string()).collect();
+        assert_eq!(order, ["F1", "F2", "F3", "F4", "F5", "F6"]);
+        assert!(r[0].score > r[1].score);
+    }
+
+    #[test]
+    fn after_place_twenty_five_the_order_is_the_score() {
+        use crate::census::Lifetime::{Object, Process};
+        let sites: Vec<String> = (0..40).map(|i| format!("pkg/m{i}.py:3")).collect();
+        let owners: Vec<String> = (0..40).map(|i| format!("pkg.m{i}.C{i}.x")).collect();
+        let items: Vec<_> = (0..40)
+            .map(|i| {
+                let life = if i < 30 { Process } else { Object };
+                (owners[i].as_str(), sites[i].as_str(), life, "put")
+            })
+            .collect();
+        let (run, _) = owned_run(&items);
+        mark_ordinary(&run, &(31..=40).collect::<Vec<u32>>());
+        let order: Vec<u32> = ranked(&run.reload())
+            .iter()
+            .map(|x| x.id.to_string()[1..].parse().unwrap())
+            .collect();
+        // Five places (5, 10, 15, 20, 25) take ordinary rows; the other ordinary rows stay
+        // behind the thirty others.
+        assert_eq!(&order[..4], [1, 2, 3, 4]);
+        assert_eq!(order[4], 31);
+        assert_eq!(order[24], 35);
+        assert_eq!(&order[35..], [36, 37, 38, 39, 40]);
+        assert_eq!(order.len(), 40);
     }
 
     #[test]
@@ -3745,6 +3887,89 @@ mod tests {
             Index::of(&view).second_look(&FindingId::new(1)),
             SecondLook::Done("H3".into())
         );
+    }
+
+    /// Sets the `undone` and `threads_missed` flags of target `n` in the stored trend `t`.
+    fn flag(run: &Run, t: &str, n: u32, undone: bool, threads_missed: bool) {
+        let mut r = TrendReport::load(run.dir.path(), t).unwrap();
+        for x in r
+            .targets
+            .iter_mut()
+            .filter(|x| x.finding == FindingId::new(n))
+        {
+            x.undone = undone;
+            x.threads_missed = threads_missed;
+        }
+        r.save(run.dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_flat_reading_of_a_unit_that_undid_every_add_is_a_miss_not_a_flat_reading() {
+        let (run, _) = Run::new(2);
+        ran(
+            &run,
+            "H1",
+            &[1, 2],
+            "a",
+            "S1",
+            &[(1, Verdict::Executed), (2, Verdict::Executed)],
+        );
+        flag(&run, "T1", 1, true, false);
+        let view = run.reload();
+        let ix = Index::of(&view);
+        // F2 read flat is settled; F1 read flat but undone stays pending, as a miss with the
+        // flat reading's verdict, and gets a focus harness (it is in the queue's missed list).
+        assert_eq!(pending_of(&view), ["F1"]);
+        let miss = ix.missed_in(&FindingId::new(1)).expect("a miss");
+        assert_eq!(miss.verdict, Verdict::Executed);
+        assert_eq!(ix.second_look(&FindingId::new(1)), SecondLook::No);
+        let q = queues(&view, None).remove(0);
+        assert!(q.missed.contains_key(&FindingId::new(1)), "{:?}", q.missed);
+        // A different driver reads it flat and undone again: two drivers missed it, one of them
+        // a focus harness, and it settles as not reached.
+        ran(&run, "H2", &[1], "b", "S2", &[(1, Verdict::Executed)]);
+        flag(&run, "T2", 1, true, false);
+        let view = run.reload();
+        // (F2, settled by its flat reading, now waits for its second look: the first pass is over.)
+        assert_eq!(pending_of(&view), ["F2"]);
+        assert_eq!(
+            Index::of(&view).not_reached_in(&FindingId::new(1)),
+            Some("H1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_second_look_that_reused_no_thread_does_not_end_the_wait_of_a_thread_keyed_target() {
+        let (run, _) = Run::new(2);
+        thread_class(&run, 2);
+        ran(
+            &run,
+            "H1",
+            &[1, 2],
+            "a",
+            "S1",
+            &[(1, Verdict::Constant), (2, Verdict::Constant)],
+        );
+        // The second look read it flat but ran its units on too few threads: the wait goes on,
+        // and the reading is no miss of the code (it ran).
+        looked(&run, "H2", &[2], "b", "S2", &[(2, Verdict::Constant)]);
+        flag(&run, "T2", 2, false, true);
+        let view = run.reload();
+        let ix = Index::of(&view);
+        assert_eq!(
+            ix.second_look(&FindingId::new(2)),
+            SecondLook::Awaiting("H1".into())
+        );
+        assert!(ix.missed_in(&FindingId::new(2)).is_none());
+        assert_eq!(pending_of(&view), ["F1", "F2"]);
+        // Another second look whose units did reuse threads ends it.
+        looked(&run, "H3", &[2], "c", "S3", &[(2, Verdict::Constant)]);
+        let view = run.reload();
+        assert_eq!(
+            Index::of(&view).second_look(&FindingId::new(2)),
+            SecondLook::Done("H3".into())
+        );
+        assert_eq!(pending_of(&view), ["F1"]);
     }
 
     #[test]

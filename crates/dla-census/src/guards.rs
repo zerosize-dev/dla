@@ -93,10 +93,11 @@ fn starts_function(t: &str) -> bool {
         && !opens_condition(t)
 }
 
-/// True when the block that starts at `lines[at]` (an `if`) leaves early: its own line after the
-/// condition, or a deeper line before the next line at its own indentation, holds a leaving
-/// word. `before` is the index the writer is at; a block that reaches it does not count.
-fn leaves_early(lines: &[&str], at: usize, before: usize) -> bool {
+/// The index of the line that leaves early in the block that starts at `lines[at]` (an `if`):
+/// its own line after the condition, or a deeper line before the next line at its own
+/// indentation, holds a leaving word. `before` is the index the writer is at; a block that
+/// reaches it does not count.
+fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
     let base = indent(lines[at]);
     let mut i = at;
     let leaves = |t: &str| words(t).any(|w| LEAVES.contains(&w));
@@ -106,7 +107,7 @@ fn leaves_early(lines: &[&str], at: usize, before: usize) -> bool {
         .or_else(|| lines[at].split_once(':'))
         && leaves(tail)
     {
-        return true;
+        return Some(at);
     }
     i += 1;
     while i < before {
@@ -116,14 +117,14 @@ fn leaves_early(lines: &[&str], at: usize, before: usize) -> bool {
             continue;
         }
         if indent(lines[i]) <= base {
-            return false;
+            return None;
         }
         if leaves(t) {
-            return true;
+            return Some(i);
         }
         i += 1;
     }
-    false
+    None
 }
 
 fn cut(text: &str) -> String {
@@ -137,9 +138,20 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// The guard lines of `line` (1-based) in `src`, nearest first. `start` is the 1-based line of
-/// the start of the function around it when known; the walk stops there.
-pub fn guard_lines(src: &str, line: u32, start: Option<u32>) -> Vec<Shown> {
+/// One line found by the walk up from a line: its 1-based number, its text and, for an `if` that
+/// leaves early, the 1-based line that leaves.
+struct Found {
+    line: u32,
+    text: String,
+    leaves: Option<u32>,
+}
+
+fn line_no(i: usize) -> u32 {
+    u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+/// The walk of [`guard_lines`]; with `only_early` only the `if` blocks that leave early are kept.
+fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool) -> Vec<Found> {
     let lines: Vec<&str> = src.lines().collect();
     let Some(row) = (line as usize).checked_sub(1).filter(|r| *r < lines.len()) else {
         return Vec::new();
@@ -149,7 +161,7 @@ pub fn guard_lines(src: &str, line: u32, start: Option<u32>) -> Vec<Shown> {
         Some(s) => (s as usize).min(row + 1),
         None => row.saturating_sub(WALK),
     };
-    let mut out: Vec<Shown> = Vec::new();
+    let mut out: Vec<Found> = Vec::new();
     let mut cur = indent(lines[row]);
     let mut i = row;
     while i > floor && out.len() < MAX_GUARDS {
@@ -164,15 +176,102 @@ pub fn guard_lines(src: &str, line: u32, start: Option<u32>) -> Vec<Shown> {
             if start.is_none() && starts_function(t) {
                 break;
             }
-            if opens_condition(t) {
-                out.push((u32::try_from(i + 1).unwrap_or(u32::MAX), cut(t)));
+            if opens_condition(t) && !only_early {
+                out.push(Found {
+                    line: line_no(i),
+                    text: cut(t),
+                    leaves: None,
+                });
             }
             cur = ind;
-        } else if ind == cur && is_if(t) && leaves_early(&lines, i, row) {
-            out.push((u32::try_from(i + 1).unwrap_or(u32::MAX), cut(t)));
+        } else if ind == cur
+            && is_if(t)
+            && let Some(at) = leave_line(&lines, i, row)
+        {
+            out.push(Found {
+                line: line_no(i),
+                text: cut(t),
+                leaves: Some(line_no(at)),
+            });
         }
     }
     out
+}
+
+/// The guard lines of `line` (1-based) in `src`, nearest first. `start` is the 1-based line of
+/// the start of the function around it when known; the walk stops there.
+pub fn guard_lines(src: &str, line: u32, start: Option<u32>) -> Vec<Shown> {
+    walk_up(src, line, start, false)
+        .into_iter()
+        .map(|f| (f.line, f.text))
+        .collect()
+}
+
+/// An `if` block above a line of a function that leaves the function (or the loop) before the
+/// line, so the line is not reached when its condition holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyExit {
+    /// 1-based line of the `if`.
+    pub line: u32,
+    /// The condition, without `if`, braces, colon and outer parentheses.
+    pub condition: String,
+    /// 1-based line of the word that leaves.
+    pub leaves: u32,
+}
+
+/// The condition of an `if` line: `if (a && b) {` and `if a && b:` give `a && b`.
+fn condition_of(text: &str) -> String {
+    let t = text.trim().trim_start_matches('}').trim_start();
+    let t = t.strip_prefix("else").map_or(t, str::trim_start);
+    let t = t.strip_prefix("if").unwrap_or(t).trim();
+    let t = match t.split_once('{') {
+        Some((head, _)) => head,
+        None => match t.split_once(": ") {
+            Some((head, _)) => head,
+            None => t.trim_end_matches(':'),
+        },
+    }
+    .trim();
+    let inner = t
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| {
+            let mut depth = 0i32;
+            r.chars().all(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth >= 0
+            }) && depth == 0
+        });
+    inner.unwrap_or(t).trim().to_owned()
+}
+
+/// The `if` blocks before `line` (1-based) in `src` that leave early (the `leaves_early` case of
+/// [`guard_lines`]), nearest first, at most [`MAX_GUARDS`]. `start` is as for [`guard_lines`].
+pub fn early_exit_blocks(src: &str, line: u32, start: Option<u32>) -> Vec<EarlyExit> {
+    walk_up(src, line, start, true)
+        .into_iter()
+        .filter_map(|f| {
+            Some(EarlyExit {
+                line: f.line,
+                condition: condition_of(&f.text),
+                leaves: f.leaves?,
+            })
+        })
+        .collect()
+}
+
+/// [`early_exit_blocks`] of `file:line` of the project, with the start of the function read from
+/// the syntax tree. Empty when the file cannot be read.
+pub fn early_exits_of(project: &Path, file: &str, line: u32) -> Vec<EarlyExit> {
+    let Ok(src) = fs::read_to_string(project.join(file)) else {
+        return Vec::new();
+    };
+    let start = function_start(&src, Path::new(file), line);
+    early_exit_blocks(&src, line, start)
 }
 
 /// The 1-based first line of the innermost function that holds `line` of the file, read with
@@ -329,5 +428,52 @@ mod tests {
         assert_eq!(function_start(RUST, Path::new("src/q.rs"), 8), Some(2));
         assert_eq!(function_start(GO, Path::new("m.go"), 7), Some(1));
         assert_eq!(function_start(RUST, Path::new("README"), 8), None);
+    }
+
+    #[test]
+    fn an_early_exit_block_names_its_condition_and_the_line_that_leaves() {
+        let py = "def release(self, k):\n    if self.closing:\n        log()\n        return\n    del self._rows[k]\n";
+        let e = early_exit_blocks(py, 5, Some(1));
+        assert_eq!(
+            e,
+            [EarlyExit {
+                line: 2,
+                condition: "self.closing".to_owned(),
+                leaves: 4
+            }]
+        );
+        // The conditions of the block the line sits in are not early exits.
+        let rs =
+            "fn f() {\n    if (a > 1) { return; }\n    if b {\n        w.remove(1);\n    }\n}\n";
+        let e = early_exit_blocks(rs, 4, Some(1));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(
+            (e[0].line, e[0].condition.as_str(), e[0].leaves),
+            (2, "a > 1", 2)
+        );
+        // An `if` that does not leave, and a remover with no `if`, give none.
+        let none = "def r(self, k):\n    if self.x:\n        log()\n    del self._rows[k]\n";
+        assert!(early_exit_blocks(none, 4, Some(1)).is_empty());
+        assert!(early_exit_blocks("def r(k):\n    del d[k]\n", 2, Some(1)).is_empty());
+    }
+
+    #[test]
+    fn a_condition_is_read_out_of_an_if_line_of_every_style() {
+        assert_eq!(condition_of("if self.closing:"), "self.closing");
+        assert_eq!(condition_of("if (x == null) {"), "x == null");
+        assert_eq!(condition_of("} else if a && b {"), "a && b");
+        assert_eq!(condition_of("if x: return"), "x");
+        assert_eq!(condition_of("if (a) && (b) {"), "(a) && (b)");
+    }
+
+    #[test]
+    fn the_cap_of_early_exits_counts_only_early_exits() {
+        // Six conditions enclose the line; the early return is above them all.
+        let src = "def f(self):\n    if self.closing:\n        return\n    if a:\n        if b:\n            if c:\n                if d:\n                    if e:\n                        if g:\n                            del x\n";
+        let e = early_exit_blocks(src, 10, Some(1));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!((e[0].line, e[0].condition.as_str()), (2, "self.closing"));
+        // The guard lines stop at the cap of six before the early return.
+        assert_eq!(guard_lines(src, 10, Some(1)).len(), MAX_GUARDS);
     }
 }

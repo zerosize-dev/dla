@@ -314,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn the_jvm_thread_helper_counts_tasks_threads_and_reuse() {
+        // `on(where, task)`: the pool of 4 keeps its threads across units, a fresh thread is new
+        // every time, the caller is one thread, and an error of the task comes back to the caller.
+        let prog = format!(
+            "import java.util.*;\npublic class C {{\n{}\n    static String line(String where, int n) {{\n        onTasks = 0; onReused = 0; ON_SEEN.clear();\n        for (int i = 0; i < n; i++) on(where, () -> {{}});\n        return where + \"=\" + onTasks + \",\" + ON_SEEN.size() + \",\" + onReused;\n    }}\n    public static void main(String[] a) {{\n        String err = \"none\";\n        try {{ on(\"fresh\", () -> {{ throw new IllegalStateException(\"x\"); }}); }} catch (IllegalStateException e) {{ err = e.getMessage(); }}\n        System.out.println(line(\"pool\", 20) + \" \" + line(\"fresh\", 20) + \" \" + line(\"caller\", 5) + \" \" + err + \" \" + threadsNote());\n    }}\n}}\n",
+            choice_block(JVM_DRIVER)
+        );
+        if let Some(out) = run_choice_program("C.java", &prog, &[&["java", "C.java"]]) {
+            assert_eq!(
+                out,
+                "pool=20,4,16 fresh=20,20,0 caller=5,1,4 x the units ran 5 tasks on 1 threads, 4 on a reused thread"
+            );
+        }
+    }
+
+    #[test]
     fn the_rust_driver_uses_no_let_chain() {
         // The driver builds in the project's own edition: let chains need 2024 (a real run of
         // the choice helper failed to build on a 2021 crate).

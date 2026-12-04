@@ -1455,6 +1455,7 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
     let decl = classify_decl(fc, raw, &name, &dtext, &longtext);
     let life = lifetime_of(raw);
     facts.lifetime = Some(life);
+    facts.owner_ordinary = raw.ordinary;
     facts.private = Some(decl.private);
     facts.unit = unit;
     facts.bound = Some(decl.bound);

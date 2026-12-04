@@ -430,10 +430,11 @@ pub fn assigned_times(text: &str, prefix: &str, name: &str, min: usize) -> bool 
 }
 
 /// Capitalised identifiers of a text (type names, in the languages that capitalise
-/// them).
+/// them). A private name keeps its leading underscores (`_Impl`); `_lower` and `__init__` are
+/// not type names.
 pub fn caps_idents(t: &str) -> Vec<String> {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"\b[A-Z][A-Za-z0-9_]*\b").expect("static"))
+    R.get_or_init(|| Regex::new(r"\b_*[A-Z][A-Za-z0-9_]*\b").expect("static"))
         .find_iter(t)
         .map(|m| m.as_str().to_owned())
         .collect()
@@ -447,4 +448,20 @@ pub fn entry_fn_name(name: &str) -> bool {
             .expect("static")
     })
     .is_match(name)
+}
+
+#[cfg(test)]
+mod caps_tests {
+    use super::caps_idents;
+
+    #[test]
+    fn a_private_class_name_is_a_name_and_lower_and_dunder_names_are_not() {
+        assert_eq!(
+            caps_idents("_G = _Impl(Hub, __Mangled)"),
+            ["_G", "_Impl", "Hub", "__Mangled"]
+        );
+        assert!(caps_idents("_lower = __init__(self, snake_case)").is_empty());
+        // A capital inside a word is not a name of its own.
+        assert!(caps_idents("foo_Bar fooBar").is_empty());
+    }
 }

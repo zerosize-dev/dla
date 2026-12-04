@@ -527,3 +527,98 @@ class App:
         ["h.ok"]
     );
 }
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+const TABLE_PY: &str = "\
+class Table:
+    def add(self, k, v):
+        self._rows[k] = v
+
+    def close(self, k):
+        self._drop(k)
+
+    def refuse(self, k):
+        self._send()
+
+    def _drop(self, k):
+        del self._rows[k]
+
+    def _send(self):
+        pass
+";
+
+#[test]
+fn reaches_follows_calls_by_name_up_to_the_depth() {
+    let files = [file("t.py", TABLE_PY)];
+    let ix = Index::build(&files);
+    let close = ix.function_at("t.py", 5).unwrap();
+    let refuse = ix.function_at("t.py", 8).unwrap();
+    assert_eq!(close.name, "Table.close");
+    let drop_name = set(&["_drop"]);
+    assert!(ix.reaches(&close, &drop_name, 1));
+    assert!(!ix.reaches(&refuse, &drop_name, 3));
+    // Nothing is read at depth 0.
+    assert!(!ix.reaches(&close, &drop_name, 0));
+}
+
+#[test]
+fn reaches_counts_the_calls_deep_and_stops_on_a_cycle() {
+    let src = "\
+def a():
+    b()
+
+def b():
+    c()
+
+def c():
+    d()
+
+def d():
+    remove_it()
+
+def loop1():
+    loop2()
+
+def loop2():
+    loop1()
+";
+    let files = [file("m.py", src)];
+    let ix = Index::build(&files);
+    let a = ix.function_at("m.py", 1).unwrap();
+    let want = set(&["remove_it"]);
+    // a calls b (1), b calls c (2), c calls d (3), d calls remove_it (4).
+    assert!(!ix.reaches(&a, &want, 3));
+    assert!(ix.reaches(&a, &want, 4));
+    let l = ix.function_at("m.py", 13).unwrap();
+    assert!(!ix.reaches(&l, &want, 3));
+}
+
+#[test]
+fn an_index_built_in_directories_reads_only_their_files() {
+    let files = [
+        file("a/x.py", "def close():\n    pass\n"),
+        file("b/y.py", "def stop():\n    pass\n"),
+        file("top.py", "def fail():\n    pass\n"),
+    ];
+    let ix = Index::build_in(&files, &set(&["a", ""]));
+    assert_eq!(ix.files(), 2);
+    let names: Vec<String> = ix
+        .functions_in(&set(&["a"]))
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["close"]);
+    assert_eq!(dir_of("a/b/c.py"), "a/b");
+    assert_eq!(dir_of("c.py"), "");
+}
+
+#[test]
+fn the_names_of_the_calls_on_a_line_are_listed() {
+    let files = [file("t.py", "def f(x):\n    x.pop(1); g(x)\n")];
+    let ix = Index::build(&files);
+    assert_eq!(ix.call_names_on("t.py", 2), ["pop", "g"]);
+    assert!(ix.call_names_on("t.py", 1).is_empty());
+}

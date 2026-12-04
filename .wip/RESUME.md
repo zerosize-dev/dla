@@ -4446,3 +4446,9 @@ unattended run at a time and no builder beside it.
   (task wmpa40zvv). Cut list if review fails: AE-5 first.
 - Timeline: preview.23 tonight; check runs crypto + mcp overnight (one at a time); maybe AF 12-05 AM;
   fresh blind runs from ~12-05 PM (5 x 3.5 h); grade 12-06; rc.1 ~12-06/07.
+- 2026-12-04 ~10:10: slot-5b selector (wf_14fe4469-b5c) chose nothing: it filled the disk (1.3 GB free; 2.9 GB of
+  Go modules/toolchains in the shared cache). OWNER APPROVED (AskUserQuestion): "Clean whole Go caches" -> ran
+  go clean -modcache and go clean -cache: 5.9 GB free. Also deleted my own scratch copies u191/static/*/project and
+  u191/grade/b2-mcp*. OWNER: "Retry slot 5" (bar stays 2 of 5). Slot 5c launched wf_830996bd-b29 (task wfijr3c25)
+  with hard disk rules (GOTOOLCHAIN=local, private Go caches in hidden/slot5c, <=300 MB, >=3 GB free).
+- start-run.sh has keys fresh-astroid fresh-azure-servicebus fresh-rclone fresh-connect-es (slot 5 to add).

@@ -435,12 +435,49 @@ fn declared(
     }
 }
 
+/// The attributes that a method other than `__init__` of class `c` grows: `self.<attr>.<adding
+/// verb>(` (the verbs the census reads as writers) or `self.<attr>[..] =`.
+fn grown_attrs(c: Node<'_>, src: &str) -> std::collections::HashSet<String> {
+    static R: OnceLock<(Regex, Regex)> = OnceLock::new();
+    let (call, assign) = R.get_or_init(|| {
+        (
+            Regex::new(&format!(
+                r"\bself\s*\.\s*(\w+)\s*\.\s*(?:(?:{})\w*|(?:{}))\s*\(",
+                crate::usage::W_PREFIX,
+                crate::usage::W_EXACT
+            ))
+            .expect("static"),
+            Regex::new(r"\bself\s*\.\s*(\w+)\s*\[[^\]\n]*\]\s*=[^=]").expect("static"),
+        )
+    });
+    let mut out = std::collections::HashSet::new();
+    visit(c, &mut |f| {
+        if f.kind() != "function_definition"
+            || field_text(f, "name", src) == Some("__init__")
+            || ancestors(f)
+                .find(|a| a.kind() == "class_definition")
+                .map(|a| a.id())
+                != Some(c.id())
+        {
+            return;
+        }
+        let body = text(f, src);
+        for re in [call, assign] {
+            out.extend(re.captures_iter(body).map(|m| m[1].to_owned()));
+        }
+    });
+    out
+}
+
 /// Enumerates the holders of one Python file.
 pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
     let src = cx.src();
     let prefix = cx.owner_prefix();
     let mut found: Vec<Raw> = Vec::new();
     let mut seen_attr: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // For each class, the attributes a method other than `__init__` grows.
+    let mut grown: std::collections::HashMap<usize, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     visit(root, &mut |n| match n.kind() {
         "assignment" => {
             let Some(l) = n.child_by_field_name("left") else {
@@ -466,8 +503,13 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                         Declared::Field => {
                             let cp = class_path(n, src, Lang::Python);
                             let owner_class = cp.rsplit('.').next().unwrap_or("");
-                            if !(cx.info.is_long_lived(owner_class)
-                                || cx.info.selfref.contains(owner_class))
+                            let ordinary = !(cx.info.is_long_lived(owner_class)
+                                || cx.info.selfref.contains(owner_class));
+                            if ordinary
+                                && !grown
+                                    .entry(c.id())
+                                    .or_insert_with(|| grown_attrs(c, src))
+                                    .contains(name)
                             {
                                 return;
                             }
@@ -489,7 +531,8 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                                     line(n),
                                     join_owner(&prefix, &format!("{cp}.{name}")),
                                 )
-                                .tracking(name, scope, true),
+                                .tracking(name, scope, true)
+                                .ordinary(ordinary),
                             );
                             return;
                         }
@@ -565,15 +608,29 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                         Holder::RegistrationTable => ("registry-field", Holder::RegistrationTable),
                         other => ("instance-field", other),
                     };
+                    let mut ordinary = false;
                     if h == Holder::ContainerField {
                         // Only collections (or the link of a linked structure) held by
-                        // a plausibly process-lifetime class are container fields.
+                        // a plausibly process-lifetime class are container fields; a
+                        // collection of any other class counts when a method other than
+                        // the constructor grows it.
                         let owner_class = cp.rsplit('.').next().unwrap_or("");
-                        if !(kind == "container" || kind == "instance" || link_name(attr))
-                            || !(cx.info.is_long_lived(owner_class)
-                                || cx.info.selfref.contains(owner_class))
-                        {
+                        if !(kind == "container" || kind == "instance" || link_name(attr)) {
                             return;
+                        }
+                        if !(cx.info.is_long_lived(owner_class)
+                            || cx.info.selfref.contains(owner_class))
+                        {
+                            let grows = class.is_some_and(|c| {
+                                grown
+                                    .entry(c.id())
+                                    .or_insert_with(|| grown_attrs(c, src))
+                                    .contains(attr)
+                            });
+                            if !(grows && kind == "container") {
+                                return;
+                            }
+                            ordinary = true;
                         }
                     }
                     // Repeated assignments to one attribute are one holder.
@@ -594,7 +651,8 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                             line(n),
                             join_owner(&prefix, &format!("{cp}.{attr}")),
                         )
-                        .tracking(attr, scope, true),
+                        .tracking(attr, scope, true)
+                        .ordinary(ordinary),
                     );
                 }
                 _ => {}
@@ -690,6 +748,48 @@ mod tests {
         let mut cx = Cx::new(&f, &info);
         holders(&mut cx, tree.root_node());
         cx.out
+    }
+
+    #[test]
+    fn a_field_of_an_ordinary_class_is_a_row_only_when_a_method_other_than_the_constructor_grows_it()
+     {
+        let class = |body: &str| {
+            format!("class Sink:\n    def __init__(self):\n        self._rows = []\n{body}")
+        };
+        let rows = |src: &str| -> Vec<(String, bool)> {
+            run(src)
+                .iter()
+                .map(|r| (r.owner.clone(), r.ordinary))
+                .collect()
+        };
+        let want = [("pkg.reg.Sink._rows".to_owned(), true)];
+        assert_eq!(
+            rows(&class(
+                "\n    def put(self, x):\n        self._rows.append(x)\n"
+            )),
+            want
+        );
+        assert_eq!(
+            rows(&class(
+                "\n    def put(self, k, x):\n        self._rows[k] = x\n"
+            )),
+            want
+        );
+        // Grown in the constructor only, or only read: not a row.
+        assert!(rows(&class("        self._rows.append(1)\n")).is_empty());
+        assert!(
+            rows(&class(
+                "\n    def n(self):\n        return len(self._rows)\n"
+            ))
+            .is_empty()
+        );
+        // A class that is long-lived by its name keeps its row, which is not ordinary.
+        let long = class("\n    def put(self, x):\n        self._rows.append(x)\n")
+            .replace("Sink", "SinkRegistry");
+        assert_eq!(
+            rows(&long),
+            [("pkg.reg.SinkRegistry._rows".to_owned(), false)]
+        );
     }
 
     #[test]

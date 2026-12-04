@@ -279,6 +279,35 @@ pub fn choices_line(series: &SeriesFile) -> Option<&str> {
         .find(|l| l.starts_with("the units took ") && l.contains(" combinations of "))
 }
 
+/// What a driver's thread helper (`dla_on`, `on`) counted over the units: the tasks it ran,
+/// the distinct threads they ran on, and the tasks that ran on a thread that already ran one.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitThreads {
+    /// Tasks run through the helper.
+    pub tasks: u64,
+    /// Distinct threads those tasks ran on.
+    pub distinct: u64,
+    /// Tasks on a thread that had already run one.
+    pub reused: u64,
+}
+
+/// The counts of the thread helper from the line the driver leaves in the limitations of its
+/// last record ("the units ran 20 tasks on 4 threads, 16 on a reused thread"), or `None` when
+/// the series carries none (the helper was never called, or the runtime has no helper).
+pub fn unit_threads(series: &SeriesFile) -> Option<UnitThreads> {
+    series.limitations.iter().find_map(|l| {
+        let rest = l.strip_prefix("the units ran ")?;
+        let (tasks, rest) = rest.split_once(" tasks on ")?;
+        let (distinct, rest) = rest.split_once(" threads, ")?;
+        let reused = rest.strip_suffix(" on a reused thread")?;
+        Some(UnitThreads {
+            tasks: tasks.parse().ok()?,
+            distinct: distinct.parse().ok()?,
+            reused: reused.parse().ok()?,
+        })
+    })
+}
+
 /// The words a series carries in its limitations when the measured process ended it on purpose
 /// ("driver X stopped its series at round K of N on purpose"), to keep its retention record
 /// before the time limit.
@@ -514,6 +543,28 @@ mod tests {
             finding: None,
             source: "proc-status".into(),
         }
+    }
+
+    #[test]
+    fn the_thread_helper_line_is_read_back_as_counts() {
+        let mut s = series();
+        assert_eq!(unit_threads(&s), None);
+        s.limitations = vec![
+            "the units took 6 combinations of 2 choices".into(),
+            "the units ran 20 tasks on 4 threads, 16 on a reused thread".into(),
+        ];
+        assert_eq!(
+            unit_threads(&s),
+            Some(UnitThreads {
+                tasks: 20,
+                distinct: 4,
+                reused: 16
+            })
+        );
+        // A line that is not the helper's is no count.
+        s.limitations =
+            vec!["the units ran 20 tasks on four threads, 16 on a reused thread".into()];
+        assert_eq!(unit_threads(&s), None);
     }
 
     fn series() -> SeriesFile {

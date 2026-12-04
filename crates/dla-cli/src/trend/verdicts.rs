@@ -85,6 +85,7 @@ pub fn compute(inp: &Inputs<'_>) -> Vec<TargetVerdict> {
             // "The code ran and no column passed" says nothing about a series the gate could
             // not judge: unknown does not settle the target.
             demote_short(inp, &mut v);
+            thread_reading(inp, &m, &f, &mut v);
             v.declared = declared;
             // Rust: a feature of the crate with gated sites that the harness was built without
             // is the first thing a target that did not run is told: its code cannot run
@@ -145,6 +146,8 @@ fn capture_verdicts(inp: &Inputs<'_>, h: &str) -> Vec<TargetVerdict> {
                 None => format!("the column {}", c.name),
             };
             Some(TargetVerdict {
+                undone: false,
+                threads_missed: false,
                 finding: f.clone(),
                 verdict: Verdict::Grew,
                 column: Some(c.name.clone()),
@@ -335,6 +338,7 @@ fn num(v: f64) -> String {
 pub fn verdict_of(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
     let mut v = one(inp, m, f);
     demote_short(inp, &mut v);
+    thread_reading(inp, m, f, &mut v);
     v
 }
 
@@ -353,6 +357,8 @@ fn demote_short(inp: &Inputs<'_>, v: &mut TargetVerdict) {
 
 fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
     let make = |verdict, column: Option<&str>, detail: String| TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: f.clone(),
         verdict,
         column: column.map(str::to_owned),
@@ -486,7 +492,7 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 };
             }
         }
-        return match stayed {
+        let reading = match stayed {
             Some((name, value, n)) => make(
                 Verdict::Constant,
                 Some(&name),
@@ -531,6 +537,8 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 )
             }
         };
+        // A flat holder says nothing when the unit removed as often as it added.
+        return add_counts(inp, f, executed_doc(inp).as_ref(), reading);
     }
     // The harness has a probe for the finding and the series has no column for it.
     if let Some(p) = m.probes.iter().find(|p| p.finding.as_ref() == Some(f)) {
@@ -735,6 +743,8 @@ fn unread_verdict(inp: &Inputs<'_>, f: &FindingId, own: String) -> TargetVerdict
         String::new()
     };
     TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: f.clone(),
         verdict: Verdict::NotWired,
         column: None,
@@ -1187,6 +1197,8 @@ fn enclosing_function(project: &Path, site: &str) -> Option<(String, Func)> {
 /// `Unknown` with the reason.
 fn unknown(f: &FindingId, why: &str) -> TargetVerdict {
     TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: f.clone(),
         verdict: Verdict::Unknown,
         column: None,
@@ -1283,6 +1295,8 @@ fn coverage_verdict(inp: &Inputs<'_>, f: &FindingId) -> TargetVerdict {
     if let Some((file, func)) = checked.iter().find(|(file, func)| ran(file, func)) {
         let ran_text = format!("function {} at {file}:{}", func.name, func.lo);
         let executed = TargetVerdict {
+            undone: false,
+            threads_missed: false,
             finding: f.clone(),
             verdict: Verdict::Executed,
             column: None,
@@ -1290,7 +1304,8 @@ fn coverage_verdict(inp: &Inputs<'_>, f: &FindingId) -> TargetVerdict {
             declared: false,
             writers: Vec::new(),
         };
-        return writer_lines_verdict(inp, f, &doc, &ran_text, file, executed);
+        let v = writer_lines_verdict(inp, f, &doc, &ran_text, file, executed);
+        return add_counts(inp, f, Some(&doc), v);
     }
     let more = if checked.len() > 1 {
         format!(" (and {} writer function(s))", checked.len() - 1)
@@ -1298,6 +1313,8 @@ fn coverage_verdict(inp: &Inputs<'_>, f: &FindingId) -> TargetVerdict {
         String::new()
     };
     TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: f.clone(),
         verdict: Verdict::NotExecuted,
         column: None,
@@ -1459,6 +1476,150 @@ fn writer_lines_verdict(
     }
 }
 
+/// The coverage record the run's verdicts read (see [`coverage_verdict`]), when there is one.
+fn executed_doc(inp: &Inputs<'_>) -> Option<Value> {
+    let path = match inp.executed {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let h = inp.series.source.run_harness()?;
+            let rec = dla_core::harness::run_record_of(inp.run_dir, h, &inp.series.id)?;
+            HarnessManifest::dir_in(inp.run_dir, h).join(format!("executed-{}.json", rec.first))
+        }
+    };
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// How often one line ran: the count of the coverage record (Rust, Go, Node), else the largest
+/// count of the points of the series (the Python agent). `None` when it was not counted.
+fn line_count(
+    doc: Option<&Value>,
+    runs: Option<&dla_core::harness::LineRuns>,
+    file: &str,
+    line: u32,
+) -> Option<u64> {
+    let from_doc = doc
+        .and_then(|d| d.get("lines"))
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries.iter().find(|e| {
+                e.get("file").and_then(Value::as_str) == Some(file)
+                    && e.get("line").and_then(Value::as_u64) == Some(u64::from(line))
+            })
+        })
+        .and_then(|e| e.get("count"))
+        .and_then(Value::as_u64);
+    if from_doc.is_some() {
+        return from_doc;
+    }
+    let runs = runs.filter(|r| r.unavailable.is_none())?;
+    let (_, per_point) = runs.sites.iter().find(|(k, _)| {
+        dla_core::ledger::site_parts(k).is_some_and(|(f, l)| f == file && l == line)
+    })?;
+    if per_point.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(per_point.iter().flatten().fold(0.0_f64, |a, b| a.max(*b)) as u64)
+}
+
+/// The most remover lines of a target that are counted.
+const COUNTED_REMOVERS: usize = 3;
+
+/// Adds how often the adding lines and the remover lines of `f` ran to the detail of a flat
+/// reading (`executed` or `constant`): `adders ran {a} times, removers {r} times`, with `a` the
+/// largest count of an adding line and `r` the sum of the counts of its remover lines. When the
+/// removers ran at least as often as the adders did, every add was undone: the verdict gets
+/// `undone`, which the queue reads as a miss. A count that is not known leaves the verdict as it
+/// is.
+fn add_counts(
+    inp: &Inputs<'_>,
+    f: &FindingId,
+    doc: Option<&Value>,
+    mut v: TargetVerdict,
+) -> TargetVerdict {
+    if !matches!(v.verdict, Verdict::Executed | Verdict::Constant) {
+        return v;
+    }
+    let Some(ann) = inp.ledger.annotation(f) else {
+        return v;
+    };
+    let adders = ann.adding_writer_lines();
+    let mut removers: Vec<(String, u32)> = Vec::new();
+    for r in ann
+        .removers
+        .iter()
+        .filter_map(|r| dla_core::ledger::site_parts(r))
+    {
+        if !removers.contains(&r) && !adders.contains(&r) {
+            removers.push(r);
+        }
+    }
+    removers.truncate(COUNTED_REMOVERS);
+    if adders.is_empty() || removers.is_empty() {
+        return v;
+    }
+    let runs = inp
+        .series
+        .source
+        .run_harness()
+        .and_then(|h| dla_core::harness::LineRuns::load(inp.run_dir, h, &inp.series.id));
+    let count = |(file, line): &(String, u32)| line_count(doc, runs.as_ref(), file, *line);
+    let (Some(a), Some(r)) = (
+        adders
+            .iter()
+            .map(count)
+            .collect::<Option<Vec<u64>>>()
+            .and_then(|c| c.into_iter().max()),
+        removers
+            .iter()
+            .map(count)
+            .collect::<Option<Vec<u64>>>()
+            .map(|c| c.into_iter().sum::<u64>()),
+    ) else {
+        return v;
+    };
+    v.detail = format!("{}; {}", v.detail, dla_core::trend::counts_text(a, r));
+    if a > 0 && r > a /* MUT-W2 */ {
+        v.undone = true;
+        v.detail = format!("{}; {}", v.detail, dla_core::trend::UNDONE_TEXT);
+    }
+    v
+}
+
+/// What the threads the units ran on add to the verdict of a holder kept per thread: the counts
+/// of the series (`threads: {tasks} tasks on {distinct} threads, {reused} on a reused thread`) in
+/// the detail of a first pass and of a second look, and for a second look that read `constant`
+/// the rule that ends the wait: two threads or more and a tenth of the tasks on a reused thread
+/// ([`dla_core::trend::threads_reused`]); otherwise the reading stays a miss. A JVM or Python
+/// run that counted no thread (the unit never called the helper) is that miss too; the other
+/// runtimes have no helper and read as before.
+fn thread_reading(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId, v: &mut TargetVerdict) {
+    let kept = inp.ledger.finding(f).is_some_and(|x| {
+        dla_core::census::thread_keyed(x.holder, inp.ledger.annotation(f).map(|a| &a.facts))
+    });
+    if !kept {
+        return;
+    }
+    let counted = dla_core::series::unit_threads(inp.series);
+    if let Some(t) = counted {
+        v.detail = format!(
+            "{}; threads: {} tasks on {} threads, {} on a reused thread",
+            v.detail, t.tasks, t.distinct, t.reused
+        );
+    }
+    if !m.is_second_look() || v.verdict != Verdict::Constant {
+        return;
+    }
+    let helper = matches!(m.runtime.as_str(), "jvm" | "python");
+    let why = match counted {
+        Some(t) if dla_core::trend::threads_reused(t.tasks, t.distinct, t.reused) => return,
+        Some(t) => dla_core::trend::threads_miss_text(t.tasks, t.distinct),
+        None if helper => dla_core::trend::THREADS_NONE_TEXT.to_owned(),
+        None => return,
+    };
+    v.threads_missed = true;
+    v.detail = format!("{why}; {}", v.detail);
+}
+
 /// The remedy `dla trend` prints for a target read `writer_not_executed`: one sentence on what
 /// the unit must do, then per writer line that did not run (three at most) the line with its
 /// source text and count and the lines above it that decide whether it runs. `None` for any
@@ -1526,6 +1687,8 @@ fn class_verdict(inp: &Inputs<'_>, f: &FindingId, doc: &Value, sites: &[String])
             .any(|c| c == fqcn || c.starts_with(&format!("{fqcn}$")));
         if by_class || by_source {
             return TargetVerdict {
+                undone: false,
+                threads_missed: false,
                 finding: f.clone(),
                 verdict: Verdict::Executed,
                 column: None,
@@ -1542,6 +1705,8 @@ fn class_verdict(inp: &Inputs<'_>, f: &FindingId, doc: &Value, sites: &[String])
         return unknown(f, "no class could be derived from the site or a writer");
     }
     TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: f.clone(),
         verdict: Verdict::NotExecuted,
         column: None,
@@ -2005,6 +2170,272 @@ mod tests {
         assert!(v.writers.is_empty());
     }
 
+    /// F1 of `s` has the line `a.py:10` as a remover.
+    fn with_remover(s: &mut Scene) {
+        let f = s.ledger.findings().next().unwrap().id.clone();
+        s.ledger
+            .annotate(&f, vec![], vec!["a.py:10".to_owned()], None)
+            .unwrap();
+    }
+
+    /// The record of a run that counted the adding line `a.py:6` and the remover line `a.py:10`.
+    fn adds_and_removes(adds: serde_json::Value, removes: serde_json::Value) -> serde_json::Value {
+        let mut doc = counted(json!({"file": "a.py", "line": 6, "count": adds}), json!({}));
+        doc["lines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"file": "a.py", "line": 10, "count": removes}));
+        doc
+    }
+
+    #[test]
+    fn a_unit_that_removed_as_often_as_it_added_is_undone_and_says_so() {
+        let mut s = scene();
+        with_remover(&mut s);
+        write_run(&s, adds_and_removes(json!(10), json!(10)));
+        let v = one_verdict(&s);
+        assert_eq!(v.verdict, Verdict::Executed, "{v:?}");
+        assert!(v.undone, "{v:?}");
+        assert_eq!(
+            v.detail,
+            "function Cart.add at a.py:5 was executed; a line that adds to the holder ran; adders ran 10 times, removers 10 times; every add was undone: the unit took only paths that remove; take a way out listed under the target in some units"
+        );
+    }
+
+    #[test]
+    fn a_unit_that_removed_less_than_it_added_shows_the_counts_and_is_not_undone() {
+        let mut s = scene();
+        with_remover(&mut s);
+        write_run(&s, adds_and_removes(json!(10), json!(3)));
+        let v = one_verdict(&s);
+        assert_eq!(v.verdict, Verdict::Executed, "{v:?}");
+        assert!(!v.undone, "{v:?}");
+        assert!(
+            v.detail
+                .ends_with("; adders ran 10 times, removers 3 times"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn a_remover_count_that_is_unknown_leaves_the_reading_as_it_was() {
+        let mut s = scene();
+        with_remover(&mut s);
+        write_run(&s, adds_and_removes(json!(10), serde_json::Value::Null));
+        let v = one_verdict(&s);
+        assert!(!v.undone, "{v:?}");
+        assert_eq!(
+            v.detail,
+            "function Cart.add at a.py:5 was executed; a line that adds to the holder ran"
+        );
+        // A target with no remover has nothing to compare.
+        let s = scene();
+        write_run(&s, adds_and_removes(json!(10), json!(10)));
+        let v = one_verdict(&s);
+        assert!(!v.undone && !v.detail.contains("adders ran"), "{v:?}");
+    }
+
+    #[test]
+    fn the_python_agents_line_counts_give_the_largest_adder_and_the_summed_removers() {
+        let mut s = scene();
+        with_remover(&mut s);
+        // A second remover line: the removers are summed, not the largest taken.
+        let f = s.ledger.findings().next().unwrap().id.clone();
+        s.ledger
+            .annotate(&f, vec![], vec!["a.py:9".to_owned()], None)
+            .unwrap();
+        // Only the function was covered; the counts per point are in lines-S1.json.
+        write_run(
+            &s,
+            json!({"kind": "functions", "functions": [{"file": "a.py", "name": "Cart.add", "line": 5}]}),
+        );
+        let runs = dla_core::harness::LineRuns {
+            dla_line_runs: 1,
+            series: "S1".into(),
+            sites: [
+                ("a.py:6".to_owned(), vec![Some(2.0), Some(5.0)]),
+                ("a.py:10".to_owned(), vec![Some(1.0), Some(3.0)]),
+                ("a.py:9".to_owned(), vec![Some(0.0), Some(2.0)]),
+            ]
+            .into(),
+            unavailable: None,
+        };
+        fs::write(
+            dla_core::harness::line_runs_path(s.dir.path(), "H1", "S1"),
+            serde_json::to_string(&runs).unwrap(),
+        )
+        .unwrap();
+        let v = one_verdict(&s);
+        assert!(v.undone, "{v:?}");
+        assert!(
+            v.detail.contains("adders ran 5 times, removers 5 times"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn a_flat_probe_of_a_unit_that_undid_every_add_is_undone_too() {
+        let mut s = scene();
+        with_remover(&mut s);
+        write_run(&s, adds_and_removes(json!(4), json!(4)));
+        let m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        let v = verdicts(&s, &m, vec![Col::gauge("probe:a.CACHE", &[1.0; 9])], |c| {
+            tie(c, 1)
+        });
+        assert_eq!(v[0].verdict, Verdict::Constant, "{v:?}");
+        assert!(v[0].undone, "{v:?}");
+        assert!(
+            v[0].detail
+                .contains("adders ran 4 times, removers 4 times; every add was undone"),
+            "{}",
+            v[0].detail
+        );
+    }
+
+    /// A second-look manifest of `runtime` for F1, whose holder is kept per thread.
+    fn thread_kept(
+        s: &mut Scene,
+        runtime: dla_core::runtime::Runtime,
+        second_look: bool,
+    ) -> HarnessManifest {
+        let f = s.ledger.findings().next().unwrap().id.clone();
+        s.ledger
+            .annotate_record(dla_core::FindingAnnotation {
+                facts: dla_core::census::HolderFacts {
+                    thread_class: true,
+                    ..Default::default()
+                },
+                ..dla_core::FindingAnnotation::new(f)
+            })
+            .unwrap();
+        let mut m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        m.runtime = runtime;
+        if second_look {
+            m.purpose = Some(dla_core::harness::HarnessPurpose::SecondLook);
+        }
+        m
+    }
+
+    fn flat_with_threads(s: &Scene, m: &HarnessManifest, limitations: &[&str]) -> TargetVerdict {
+        verdicts_lim(
+            s,
+            m,
+            vec![Col::gauge("probe:a.CACHE", &[1.0; 9])],
+            |c| tie(c, 1),
+            None,
+            limitations,
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn a_second_look_on_a_reused_thread_keeps_its_flat_reading_and_prints_the_threads() {
+        let mut s = scene();
+        let m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, true);
+        let v = flat_with_threads(
+            &s,
+            &m,
+            &["the units ran 20 tasks on 4 threads, 16 on a reused thread"],
+        );
+        assert_eq!(v.verdict, Verdict::Constant, "{v:?}");
+        assert!(!v.threads_missed, "{v:?}");
+        assert!(
+            v.detail
+                .contains("threads: 20 tasks on 4 threads, 16 on a reused thread"),
+            "{}",
+            v.detail
+        );
+        // The edge: two threads and a tenth of the tasks reused is enough.
+        let v = flat_with_threads(
+            &s,
+            &m,
+            &["the units ran 20 tasks on 2 threads, 2 on a reused thread"],
+        );
+        assert!(!v.threads_missed, "{v:?}");
+    }
+
+    #[test]
+    fn a_second_look_that_reused_no_thread_stays_a_miss_with_the_reason() {
+        let mut s = scene();
+        let m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, true);
+        for line in [
+            // One thread (the caller's), though every task but the first reused it.
+            "the units ran 20 tasks on 1 threads, 19 on a reused thread",
+            // Four threads, one reuse in twenty tasks: under a tenth.
+            "the units ran 20 tasks on 4 threads, 1 on a reused thread",
+        ] {
+            let v = flat_with_threads(&s, &m, &[line]);
+            assert!(v.threads_missed, "{line}: {v:?}");
+            assert!(
+                v.detail
+                    .starts_with("no thread was reused: the units ran 20 tasks on "),
+                "{}",
+                v.detail
+            );
+            assert!(
+                v.detail
+                    .contains("; route the unit through on(pool) and on(shared)"),
+                "{}",
+                v.detail
+            );
+        }
+    }
+
+    #[test]
+    fn a_jvm_or_python_second_look_with_no_thread_count_is_that_miss_and_other_runtimes_read_as_before()
+     {
+        let mut s = scene();
+        let m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, true);
+        let v = flat_with_threads(&s, &m, &[]);
+        assert!(v.threads_missed, "{v:?}");
+        assert!(
+            v.detail
+                .contains("the helper on(...) is how the tool counts threads"),
+            "{}",
+            v.detail
+        );
+        let mut m = m;
+        m.runtime = dla_core::runtime::Runtime::Jvm;
+        assert!(flat_with_threads(&s, &m, &[]).threads_missed);
+        for rt in [
+            dla_core::runtime::Runtime::Go,
+            dla_core::runtime::Runtime::Node,
+            dla_core::runtime::Runtime::Rust,
+        ] {
+            m.runtime = rt;
+            let v = flat_with_threads(&s, &m, &[]);
+            assert!(!v.threads_missed, "{rt:?}: {v:?}");
+            assert!(!v.detail.contains("threads:"), "{}", v.detail);
+        }
+    }
+
+    #[test]
+    fn the_first_pass_prints_the_threads_and_is_never_a_thread_miss() {
+        let mut s = scene();
+        let m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, false);
+        let v = flat_with_threads(
+            &s,
+            &m,
+            &["the units ran 20 tasks on 1 threads, 19 on a reused thread"],
+        );
+        assert!(!v.threads_missed, "{v:?}");
+        assert!(
+            v.detail
+                .contains("threads: 20 tasks on 1 threads, 19 on a reused thread"),
+            "{}",
+            v.detail
+        );
+        assert!(!flat_with_threads(&s, &m, &[]).threads_missed);
+        // A target not kept per thread is read as before.
+        let s = scene();
+        let mut m = manifest(json!([py_probe("P1", "F1", "CACHE")]), &["F1"]);
+        m.purpose = Some(dla_core::harness::HarnessPurpose::SecondLook);
+        let v = flat_with_threads(&s, &m, &[]);
+        assert!(!v.threads_missed && !v.detail.contains("threads:"), "{v:?}");
+    }
+
     #[test]
     fn a_writer_line_that_could_not_be_counted_keeps_executed_and_says_why() {
         let s = scene();
@@ -2146,6 +2577,8 @@ mod tests {
         )
         .unwrap();
         let v = TargetVerdict {
+            undone: false,
+            threads_missed: false,
             finding: FindingId::new(1),
             verdict: Verdict::WriterNotExecuted,
             column: None,
@@ -3531,6 +3964,8 @@ mod tests {
     /// An `executed` verdict of target `id` whose writer lines ran `counts` times each.
     fn executed(id: u32, counts: &[Option<u64>]) -> TargetVerdict {
         TargetVerdict {
+            undone: false,
+            threads_missed: false,
             finding: FindingId::new(id),
             verdict: Verdict::Executed,
             column: None,

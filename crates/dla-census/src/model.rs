@@ -39,6 +39,9 @@ pub struct Raw {
     pub scope: Scope,
     /// Only `x.name` / `x->name` accesses count (a field, not a variable).
     pub member_access: bool,
+    /// A field of a class that is not long-lived (a class the project's callers build and
+    /// keep), listed because a method other than the constructor grows it.
+    pub ordinary: bool,
 }
 
 /// One parsed-or-readable source file.
@@ -121,7 +124,14 @@ impl Raw {
             name: None,
             scope: Scope::File,
             member_access: false,
+            ordinary: false,
         }
+    }
+
+    /// Marks the holder as a field of an ordinary class (see [`Raw::ordinary`]).
+    pub fn ordinary(mut self, yes: bool) -> Self {
+        self.ordinary = yes;
+        self
     }
 
     /// Sets the tracked name and scope.
@@ -166,6 +176,9 @@ pub struct ProjectInfo {
     /// Go: names of the functions that a package-level `var` initializer or an `init`
     /// function calls directly.
     pub go_startup_calls: std::collections::HashSet<String>,
+    /// Go and Rust: `(type, field)` pairs that a method of the type grows (`append(h.f, ..)`,
+    /// `h.f[k] = ..`; `self.f.push(..)` in an `impl` method other than `new` or `default`).
+    pub grown_fields: std::collections::HashSet<(String, String)>,
 }
 
 impl ProjectInfo {

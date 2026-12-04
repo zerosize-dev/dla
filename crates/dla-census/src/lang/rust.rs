@@ -48,6 +48,25 @@ fn weak_target(ty: &str) -> Option<String> {
     re.captures(ty).map(|c| c[1].to_owned())
 }
 
+/// Records the fields that an `impl` method grows: `self.<field>.<push|insert|extend|push_back|
+/// push_front|entry>(`.
+fn note_grown_fields(func: Node<'_>, src: &str, info: &mut ProjectInfo) {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| {
+        Regex::new(r"\bself\s*\.\s*(\w+)\s*(?:\.\s*(?:borrow_mut|lock|write|unwrap|expect|get_mut)\s*\([^()]*\)\s*)*\.\s*(?:push|insert|extend|push_back|push_front|entry)\s*\(").expect("static")
+    });
+    let Some(imp) = ancestors(func).find(|a| a.kind() == "impl_item") else {
+        return;
+    };
+    let Some(ty) = imp.child_by_field_name("type") else {
+        return;
+    };
+    let ty = text(ty, src).split('<').next().unwrap_or("").trim();
+    for c in re.captures_iter(text(func, src)) {
+        info.grown_fields.insert((ty.to_owned(), c[1].to_owned()));
+    }
+}
+
 /// Records the Rc/Arc edges and Weak fields of every struct in a source.
 pub fn collect(src: &str, info: &mut ProjectInfo) {
     let Ok(tree) = parse(Lang::Rust, src) else {
@@ -68,6 +87,9 @@ pub fn collect(src: &str, info: &mut ProjectInfo) {
                 let name = n.child_by_field_name("name").map_or("", |c| text(c, src));
                 if super::entry_fn_name(name) {
                     info.longlived.extend(super::caps_idents(text(n, src)));
+                }
+                if !matches!(name, "new" | "default") {
+                    note_grown_fields(n, src, info);
                 }
                 return;
             }
@@ -296,6 +318,7 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                     .map(|c| text(c, src))
                     .unwrap_or("");
                 let public = text(n, src).trim_start().starts_with("pub");
+                let mut ordinary = false;
                 let (kind, holder) =
                     if let Some(t) = rc_target(ty).filter(|t| in_cycle(sname, t, cx.info)) {
                         let _ = t;
@@ -310,6 +333,14 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                         if vocab::registration_name().is_match(name) {
                             ("registry-field", Holder::RegistrationTable)
                         } else if cx.info.is_long_lived(sname) {
+                            ("container-field", Holder::ContainerField)
+                        } else if cx
+                            .info
+                            .grown_fields
+                            .contains(&(sname.to_owned(), name.to_owned()))
+                        {
+                            // A class that callers build: listed when a method grows it.
+                            ordinary = true;
                             ("container-field", Holder::ContainerField)
                         } else {
                             return;
@@ -327,7 +358,8 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                         line(n),
                         join_owner(&prefix, &format!("{sname}.{name}")),
                     )
-                    .tracking(name, scope, true),
+                    .tracking(name, scope, true)
+                    .ordinary(ordinary),
                 );
             }
             "call_expression" => {
@@ -384,6 +416,25 @@ mod tests {
         let mut cx = Cx::new(&f, &info);
         holders(&mut cx, tree.root_node());
         cx.out
+    }
+
+    #[test]
+    fn a_field_of_an_ordinary_type_is_a_row_only_when_an_impl_method_other_than_new_grows_it() {
+        let src = |method: &str| {
+            format!("struct Sink {{\n    rows: Vec<u8>,\n}}\nimpl Sink {{\n    {method}\n}}\n")
+        };
+        let rows = |s: &str| -> Vec<bool> { run(s).iter().map(|r| r.ordinary).collect() };
+        assert_eq!(
+            rows(&src("fn put(&mut self, x: u8) { self.rows.push(x); }")),
+            [true]
+        );
+        // The constructors and a read do not grow it.
+        assert!(rows(&src("fn new(&mut self) { self.rows.push(1); }")).is_empty());
+        assert!(rows(&src("fn default(&mut self) { self.rows.push(1); }")).is_empty());
+        assert!(rows(&src("fn n(&self) -> usize { self.rows.len() }")).is_empty());
+        // A type that is long-lived by its name is as before: a row, not ordinary.
+        let long = src("fn n(&self) {}").replace("Sink", "SinkRegistry");
+        assert_eq!(rows(&long), [false]);
     }
 
     #[test]

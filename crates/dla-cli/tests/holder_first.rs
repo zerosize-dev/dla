@@ -86,7 +86,10 @@ fn write(root: &Path, rel: &str, text: &str) {
 }
 
 /// The provider: line 8 makes the object, line 9 keeps it; `real=True` returns before both.
-const PROVIDERS: &str = "class _Provider:\n    def __init__(self):\n        self._items = []\n\n    def make(self, i, real):\n        if real:\n            return None\n        obj = [i]\n        self._items.append(obj)\n        return obj\n\n\nPROVIDER = _Provider()\n\n\ndef make(i, real=False):\n    return PROVIDER.make(i, real)\n";
+/// The census lists a private class that module-level code builds directly, and a list that a
+/// method grows with `append`; this provider is built in a factory and grown with `+=`, so it
+/// stays a holder of the project that no finding covers (what these tests are about).
+const PROVIDERS: &str = "class _Provider:\n    def __init__(self):\n        self._items = []\n\n    def make(self, i, real):\n        if real:\n            return None\n        obj = [i]\n        self._items += [obj]\n        return obj\n\n\ndef _build():\n    return _Provider()\n\n\nPROVIDER = _build()\n\n\ndef make(i, real=False):\n    return PROVIDER.make(i, real)\n";
 /// A module-level table of its own: the census lists it, so the first harness targets it.
 const CACHE: &str = "REG = {}\n\n\ndef put(k):\n    REG[k] = k\n";
 /// A cache that fills to 2200 entries and then stops: a warm-up that lasts four rounds of the

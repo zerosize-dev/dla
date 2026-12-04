@@ -283,3 +283,134 @@ fn node_census_counts_sources_once_not_their_bundle_or_declarations() {
     );
     assert_eq!(out.candidates, 2, "{sites:?}");
 }
+
+mod admission {
+    use dla_core::census::{
+        CensusEntry, ContainerClass, HolderFacts, Lifetime, SiteFact, SiteKind,
+    };
+    use dla_core::finding::{Holder, Region};
+
+    use super::super::admit_ordinary;
+
+    fn site(kind: SiteKind, f: &str) -> SiteFact {
+        SiteFact {
+            site: format!("a.py:{}", f.len()),
+            kind,
+            depth: 0,
+            function: Some(f.to_owned()),
+            init: false,
+            startup: false,
+            startup_via: Vec::new(),
+            param: true,
+            constant: false,
+            exported: true,
+            thread_init: false,
+        }
+    }
+
+    /// An ordinary-class container with one run-time adding site.
+    fn row(change: impl FnOnce(&mut HolderFacts)) -> Vec<CensusEntry> {
+        let mut facts = HolderFacts {
+            owner_ordinary: true,
+            container: Some(ContainerClass::Container),
+            lifetime: Some(Lifetime::Object),
+            writer_sites: vec![site(SiteKind::Insert, "put")],
+            ..HolderFacts::default()
+        };
+        change(&mut facts);
+        let mut e = CensusEntry {
+            kind: "instance-field".into(),
+            holder: Holder::ContainerField,
+            region: Region::Heap,
+            site: "a.py:1".into(),
+            owner: "a.Sink.rows".into(),
+            writers: vec!["a.py:3".into()],
+            removers: Vec::new(),
+            facts,
+        };
+        e.removers = e
+            .facts
+            .remover_sites
+            .iter()
+            .map(|s| s.site.clone())
+            .collect();
+        vec![e]
+    }
+
+    fn kept(change: impl FnOnce(&mut HolderFacts)) -> bool {
+        let mut es = row(change);
+        admit_ordinary(&mut es);
+        !es.is_empty()
+    }
+
+    #[test]
+    fn a_container_a_run_time_site_adds_to_and_nothing_removes_is_kept() {
+        assert!(kept(|_| {}));
+    }
+
+    #[test]
+    fn a_holder_that_is_not_a_container_or_is_a_unit_is_dropped() {
+        assert!(!kept(|f| f.container = Some(ContainerClass::NotContainer)));
+        assert!(!kept(|f| f.container = None));
+        assert!(!kept(|f| f.unit = true));
+    }
+
+    #[test]
+    fn an_adder_in_an_initialiser_or_at_start_up_or_below_depth_zero_does_not_count() {
+        assert!(!kept(|f| f.writer_sites[0].init = true));
+        assert!(!kept(|f| f.writer_sites[0].startup = true));
+        assert!(!kept(|f| f.writer_sites[0].depth = 1));
+        assert!(!kept(|f| f.writer_sites[0].kind = SiteKind::Reset));
+        assert!(!kept(|f| f.writer_sites.clear()));
+    }
+
+    #[test]
+    fn a_remover_drops_it_but_an_initialisers_reset_does_not() {
+        assert!(!kept(
+            |f| f.remover_sites = vec![site(SiteKind::Delete, "drop")]
+        ));
+        assert!(!kept(
+            |f| f.remover_sites = vec![site(SiteKind::Reset, "clear")]
+        ));
+        assert!(kept(|f| {
+            let mut s = site(SiteKind::Reset, "__init__");
+            s.init = true;
+            f.remover_sites = vec![s];
+        }));
+    }
+
+    #[test]
+    fn a_scoped_adder_drops_it() {
+        assert!(!kept(
+            |f| f.scoped_sites = vec![f.writer_sites[0].site.clone()]
+        ));
+    }
+
+    #[test]
+    fn rows_of_other_holders_are_untouched_and_a_language_without_facts_goes_by_its_sites() {
+        let mut es = row(|f| f.container = None);
+        es.extend(row(|f| f.owner_ordinary = false));
+        admit_ordinary(&mut es);
+        // The ordinary row without a container class is gone; the other row stays.
+        assert_eq!(es.len(), 1);
+        assert!(!es[0].facts.owner_ordinary);
+        // Name matches only (no syntax-tree facts): writers and no removers.
+        let mut bare = row(|f| {
+            *f = HolderFacts {
+                owner_ordinary: true,
+                ..HolderFacts::default()
+            }
+        });
+        admit_ordinary(&mut bare);
+        assert_eq!(bare.len(), 1);
+        let mut with_remover = row(|f| {
+            *f = HolderFacts {
+                owner_ordinary: true,
+                ..HolderFacts::default()
+            }
+        });
+        with_remover[0].removers = vec!["a.py:9".into()];
+        admit_ordinary(&mut with_remover);
+        assert!(with_remover.is_empty());
+    }
+}

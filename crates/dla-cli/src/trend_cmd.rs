@@ -590,6 +590,9 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: TrendArgs) -> R
     if let Some(line) = dla_core::series::choices_line(&main.series) {
         out.insert("choices".into(), json!(line));
     }
+    if let Some(t) = dla_core::series::unit_threads(&main.series) {
+        out.insert("unit_threads".into(), json!(t));
+    }
     if let Some(h) = main.series.source.run_harness()
         && let Ok(m) = dla_core::HarnessManifest::load(&ctx.run_dir, h)
         && m.is_second_look()
@@ -1391,6 +1394,8 @@ mod tests {
             detail: detail.into(),
             declared: true,
             writers: Vec::new(),
+            undone: false,
+            threads_missed: false,
         }
     }
 

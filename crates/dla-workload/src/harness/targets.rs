@@ -100,6 +100,13 @@ pub struct Target {
     /// The holder is kept per thread (see `dla_core::census::HolderFacts::thread_keyed`): it
     /// grows with the number of distinct threads or thread lifetimes the units come from.
     pub thread_keyed: bool,
+    /// The first site (`file:line`) that adds to the holder; empty when the census reads none.
+    pub adder: String,
+    /// The lines under the target about the endings of an object's life that skip a remover,
+    /// set by [`add_ways_out`]: `skipped: ...`, `ends without a remover: ...` and
+    /// `adder runs when: ...`, in that order, without indentation. Empty for a target none was
+    /// computed for.
+    pub ways_out: Vec<String>,
 }
 
 /// The crate features a Rust site lies behind, and whether the driver build enables them.
@@ -572,10 +579,11 @@ const STARTUP_WRITERS: &str = " The census reads every writer of this holder as 
 /// The general line printed once after the targets.
 pub const GENERAL: &str = "use the project's public API the way a caller would; in fresh mode a unit must never reuse an earlier unit's key";
 
-/// What a unit covers of the objects it touches, in every driver block: a leak that needs a
-/// derived object, a cancel or a drop in another order is not reached by a unit that only
-/// creates and uses.
-pub const LIFE: &str = "a unit covers the life of the objects it touches: create, derive (also from derived objects), use, cancel or close, drop or release, and not always in the same order (vary it by key)";
+/// The line printed once in every driver block that is not an entry-path block, after the
+/// targets: a unit that only takes paths that reach a remover adds and removes and shows no
+/// growth, so some units must end the life of an object another way. The lines under a target
+/// ([`add_ways_out`]) name such places.
+pub const WAYS_OUT: &str = "a unit covers the life of the objects it touches (create, derive, use, end), and a unit that only takes paths that reach a remover adds and removes and shows no growth: in some units end the life another way (an error or refusal, a timeout, a cancel, an early return, a peer that goes away, an optional set-up step left out; the skipped, ends without a remover and adder runs when lines under a target name such places), chosen by key";
 
 /// What a target line says when its key comes from the caller: the explanation itself is
 /// printed once at the top of the block.
@@ -611,6 +619,23 @@ pub fn key_note(
     Some(format!(
         "the key comes from the caller (a parameter of the writer): the holder grows only when each unit passes a key it has not seen. A key compared by value (a string, a number, a value type): build it from the unit's key. A key compared by identity (a function, a lambda, a listener, a class, an object without its own equality) must be a fresh object per unit: {fresh}"
     ))
+}
+
+/// The class of a field path (`pkg.s.Sink._rows` is `Sink`): the last segment of the path without
+/// its last segment; the whole path when it has no dot.
+fn owner_class(owner: &str) -> &str {
+    let class = owner.rsplit_once('.').map_or(owner, |(class, _)| class);
+    class.rsplit('.').next().unwrap_or(class)
+}
+
+/// What a target whose holder is a field of a class the project's callers build is told: nothing
+/// in the project builds the class at start-up, so the driver must build one the way a caller
+/// does and keep it.
+pub fn ordinary_owner_text(owner: &str) -> String {
+    format!(
+        "; instances of {} are built by the project's callers: build one in setup the way a caller does (its public constructor or factory, as the project's tests do), keep it for the whole run, and call the public method that reaches the writer with a new argument every unit",
+        owner_class(owner)
+    )
 }
 
 /// Describes every declared target of a harness.
@@ -662,6 +687,9 @@ pub fn describe(
                     }) {
                         text.push_str(STARTUP_WRITERS);
                     }
+                    if ann.is_some_and(|a| a.facts.owner_ordinary) {
+                        text.push_str(&ordinary_owner_text(&owner));
+                    }
                     text
                 },
                 sibling_of: siblings.get(&a.id).cloned(),
@@ -676,6 +704,10 @@ pub fn describe(
                     f.and_then(|f| f.holder),
                     ann.map(|a| &a.facts),
                 ),
+                adder: ann
+                    .and_then(|a| a.adding_writers().into_iter().next())
+                    .unwrap_or_default(),
+                ways_out: Vec::new(),
             }
         })
         .collect()
@@ -739,6 +771,176 @@ pub fn setup_hook(rt: dla_core::runtime::Runtime) -> &'static str {
         Runtime::Go => "`func dlaSetup()` in zz_dla_driver_test.go",
         Runtime::Rust => "`fn setup() -> State` in dla_harness.rs",
         Runtime::Native => "`static void setup(void)` in dla_harness.c",
+    }
+}
+
+/// How many targets of a block get the ways-out lines.
+const WAYS_OUT_TARGETS: usize = 8;
+/// The most remover sites read for `skipped:` and for the names of the removers.
+const WAYS_OUT_REMOVERS: usize = 3;
+/// The most `skipped:` lines of a target.
+const MAX_SKIPPED: usize = 2;
+/// The most `ends without a remover:` lines of a target.
+const MAX_ENDS: usize = 3;
+/// The most `adder runs when:` lines of a target.
+const MAX_ADDER_GUARDS: usize = 2;
+/// How many calls deep a function is followed to a remover.
+const REACH_DEPTH: usize = 3;
+
+/// `file`, `line` of a site written `file:line` or `file:line (function)`.
+fn site_of(s: &str) -> Option<Site> {
+    dla_core::ledger::site_parts(s.split(' ').next().unwrap_or_default())
+}
+
+/// A site as a project-relative file and a 1-based line.
+type Site = (String, u32);
+
+/// A guard line as the `adder runs when:` line shows it: no opening brace or colon at the end.
+fn guard_text(t: &str) -> &str {
+    t.trim_end_matches(['{', ':']).trim_end()
+}
+
+/// Adds to the first [`WAYS_OUT_TARGETS`] targets that have a writer the lines about the ways an
+/// object's life can end without reaching a remover, in [`Target::ways_out`]:
+/// - `skipped:` per remover (at most three removers, two lines in all): an early-exit `if`
+///   before the remover line in its own function;
+/// - `ends without a remover:` (Python, Go, Java, JavaScript, TypeScript): public functions of
+///   the directories of the adder and the removers whose name has an ending word and that reach
+///   no remover within three calls by name (at most three, the adder's file first);
+/// - `adder runs when:` the guard lines above the adder (at most two), unless the target has
+///   writer-gap lines that show them already.
+///
+/// A target with no remover gets the third kind only. The call index reads only the files of
+/// those directories, and only when a target needs it.
+pub fn add_ways_out(project: &Path, rt: dla_core::runtime::Runtime, targets: &mut [Target]) {
+    use dla_census::callers::{self, Func, Index};
+    use std::collections::BTreeSet;
+    let picked: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.writers.1 > 0)
+        .map(|(i, _)| i)
+        .take(WAYS_OUT_TARGETS)
+        .collect();
+    let sites_of = |t: &Target| -> (Option<Site>, Vec<Site>) {
+        (
+            site_of(&t.adder),
+            t.removers
+                .0
+                .iter()
+                .filter_map(|s| site_of(s))
+                .take(WAYS_OUT_REMOVERS)
+                .collect(),
+        )
+    };
+    let readable = |file: &str| {
+        dla_census::parse::Lang::from_path(Path::new(file)).is_some_and(callers::supported)
+    };
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut need_index = false;
+    for &i in &picked {
+        let (adder, removers) = sites_of(&targets[i]);
+        if removers.is_empty() {
+            continue;
+        }
+        need_index |= removers.iter().any(|(f, _)| readable(f))
+            || adder.as_ref().is_some_and(|(f, _)| readable(f));
+        dirs.extend(
+            adder
+                .iter()
+                .chain(removers.iter())
+                .map(|(f, _)| callers::dir_of(f).to_owned()),
+        );
+    }
+    let ix: Option<Index> = need_index.then(|| {
+        let files = dla_census::walk::source_files(project, rt);
+        Index::build_in(&files, &dirs)
+    });
+    for &i in &picked {
+        let (adder, removers) = sites_of(&targets[i]);
+        let mut out: Vec<String> = Vec::new();
+        if !removers.is_empty() {
+            'skipped: for (file, line) in &removers {
+                for e in dla_census::guards::early_exits_of(project, file, *line) {
+                    if out.len() >= MAX_SKIPPED {
+                        break 'skipped;
+                    }
+                    let l = format!(
+                        "skipped: the remover at {file}:{line} is not reached when `{}` (leaves at line {})",
+                        e.condition, e.leaves
+                    );
+                    if !out.contains(&l) {
+                        out.push(l);
+                    }
+                }
+            }
+            if let Some(ix) = &ix
+                && readable(&removers[0].0)
+            {
+                let mut names: BTreeSet<String> = BTreeSet::new();
+                let mut remover_funcs: Vec<Func> = Vec::new();
+                for (file, line) in &removers {
+                    if let Some(f) = ix.function_at(file, *line as usize) {
+                        names.insert(f.call_name());
+                        remover_funcs.push(f);
+                    }
+                    names.extend(ix.call_names_on(file, *line as usize));
+                }
+                let own_dirs: BTreeSet<String> = adder
+                    .iter()
+                    .chain(removers.iter())
+                    .map(|(f, _)| callers::dir_of(f).to_owned())
+                    .collect();
+                let adder_file = adder.as_ref().map(|(f, _)| f.as_str());
+                let mut ends: Vec<Func> = ix
+                    .functions_in(&own_dirs)
+                    .into_iter()
+                    .filter(|f| {
+                        f.public
+                            && dla_census::vocab::ending_word(
+                                f.name.rsplit('.').next().unwrap_or(&f.name),
+                            )
+                            && !names.contains(&f.call_name())
+                            && !remover_funcs
+                                .iter()
+                                .any(|r| r.file == f.file && r.line == f.line)
+                            && !ix.reaches(f, &names, REACH_DEPTH)
+                    })
+                    .collect();
+                ends.sort_by(|a, b| {
+                    (
+                        Some(a.file.as_str()) != adder_file,
+                        &a.name,
+                        &a.file,
+                        a.line,
+                    )
+                        .cmp(&(
+                            Some(b.file.as_str()) != adder_file,
+                            &b.name,
+                            &b.file,
+                            b.line,
+                        ))
+                });
+                ends.dedup_by(|a, b| a.file == b.file && a.line == b.line);
+                out.extend(ends.iter().take(MAX_ENDS).map(|f| {
+                    format!(
+                        "ends without a remover: {} ({}:{}) (calls matched by name, {REACH_DEPTH} deep)",
+                        f.name, f.file, f.line
+                    )
+                }));
+            }
+        }
+        if let Some((file, line)) = &adder
+            && targets[i].writer_gap.is_empty()
+        {
+            out.extend(
+                dla_census::guards::guards_of(project, file, *line)
+                    .into_iter()
+                    .take(MAX_ADDER_GUARDS)
+                    .map(|(n, t)| format!("adder runs when: {} (line {n})", guard_text(&t))),
+            );
+        }
+        targets[i].ways_out = out;
     }
 }
 
@@ -952,6 +1154,7 @@ impl Target {
         }
         out.push(format!("  {}", site_list("writers", &self.writers)));
         out.push(format!("  {}", site_list("removers", &self.removers)));
+        out.extend(self.ways_out.iter().map(|l| format!("  {l}")));
         for (i, l) in self.writer_gap.iter().enumerate() {
             out.push(if i == 0 {
                 format!("  {l}")
@@ -1010,6 +1213,7 @@ impl Target {
             "sibling_of": self.sibling_of,
             "writer_functions": self.entry.as_ref().map(|e| &e.writer_functions),
             "writer_gap": (!self.writer_gap.is_empty()).then_some(&self.writer_gap),
+            "ways_out": self.ways_out,
             "thread_keyed": self.thread_keyed.then_some(true),
             "feature_gate": self.feature_gate.as_ref().map(FeatureGate::text),
             "feature_sites": (!self.gated_sites().is_empty()).then(|| {
@@ -1173,6 +1377,15 @@ pub fn focus_notes(
                     a.id
                 ));
             }
+            // A flat reading that was read as a miss because the unit removed what it added.
+            if m.detail.contains(dla_core::trend::UNDONE_TEXT)
+                && let Some((adders, removers)) = dla_core::trend::counts_of(&m.detail)
+            {
+                out.push(format!(
+                    "  {}: in {} every add was undone (adders {adders}, removers {removers}): take the lines under the target in some units",
+                    a.id, m.harness
+                ));
+            }
         }
     }
     out
@@ -1275,7 +1488,7 @@ pub fn block_with(
         lines.extend(ENTRY_RULES.iter().map(|l| (*l).to_owned()));
     } else {
         lines.push(format!("In general: {GENERAL}"));
-        lines.push(format!("Also: {LIFE}"));
+        lines.push(format!("Ways out: {WAYS_OUT}"));
     }
     lines
         .iter()
@@ -1354,6 +1567,156 @@ mod tests {
             kind: "field".into(),
             site: "pkg/m.py:3".into(),
         }
+    }
+
+    #[test]
+    fn a_target_whose_unit_undid_every_add_is_told_to_take_a_way_out() {
+        let mut missed = std::collections::BTreeMap::new();
+        let undone = |verdict| dla_core::queue::Miss {
+            harness: "H1".into(),
+            verdict,
+            detail: format!(
+                "function Model.add at pkg/m.py:5 was executed; a line that adds to the holder ran; {}; {}",
+                dla_core::trend::counts_text(10, 10),
+                dla_core::trend::UNDONE_TEXT
+            ),
+            writers: Vec::new(),
+        };
+        missed.insert(
+            "F1".parse().unwrap(),
+            undone(dla_core::trend::Verdict::Executed),
+        );
+        let notes = focus_notes(&missed, &[asked_f1()]);
+        assert!(
+            notes.contains(
+                &"  F1: in H1 every add was undone (adders 10, removers 10): take the lines under the target in some units".to_owned()
+            ),
+            "{notes:?}"
+        );
+        // A flat probe read the same way gets the note too.
+        missed.insert(
+            "F1".parse().unwrap(),
+            undone(dla_core::trend::Verdict::Constant),
+        );
+        let notes = focus_notes(&missed, &[asked_f1()]);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("every add was undone (adders 10, removers 10)")),
+            "{notes:?}"
+        );
+        // Counts that were not undone say nothing of the kind.
+        let mut plain = std::collections::BTreeMap::new();
+        plain.insert(
+            "F1".parse().unwrap(),
+            dla_core::queue::Miss {
+                harness: "H1".into(),
+                verdict: dla_core::trend::Verdict::Constant,
+                detail: format!("stayed 1; {}", dla_core::trend::counts_text(10, 3)),
+                writers: Vec::new(),
+            },
+        );
+        let notes = focus_notes(&plain, &[asked_f1()]);
+        assert!(
+            !notes.iter().any(|n| n.contains("every add was undone")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn the_class_of_an_ordinary_owner_is_named_in_the_text_after_the_instruction() {
+        assert_eq!(
+            ordinary_owner_text("pkg.s.Sink._rows"),
+            "; instances of Sink are built by the project's callers: build one in setup the way a caller does (its public constructor or factory, as the project's tests do), keep it for the whole run, and call the public method that reaches the writer with a new argument every unit"
+        );
+        assert_eq!(owner_class("Sink._rows"), "Sink");
+        assert_eq!(owner_class("_rows"), "_rows");
+        // A target whose facts say the owner is ordinary gets it; one without does not.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = dla_core::Ledger::create(dir.path()).unwrap();
+        ledger
+            .add_evidence(dla_core::NewEvidence {
+                source: dla_core::evidence::Source::Repo {
+                    commit: "c".into(),
+                    path: None,
+                },
+                tool: dla_core::evidence::Tool {
+                    name: "t".into(),
+                    version: "1".into(),
+                },
+                authority: dla_core::evidence::Authority::Static,
+                kind: dla_core::evidence::EvidenceKind::CensusHolder,
+                result: serde_json::json!({}),
+                raw: None,
+                coverage: dla_core::evidence::EvidenceCoverage::default(),
+                limitations: vec![],
+                unknowns: vec![],
+            })
+            .unwrap();
+        for (i, ordinary) in [(1, true), (2, false)] {
+            let mut nf = dla_core::NewFinding::new(
+                dla_core::Origin::parse("census").unwrap(),
+                vec![dla_core::EvidenceId::new(1)],
+            );
+            nf.owner = Some(format!("pkg.s.Sink{i}._rows"));
+            nf.site = Some("pkg/s.py:3".into());
+            ledger.add_finding(nf).unwrap();
+            ledger
+                .annotate_record(dla_core::FindingAnnotation {
+                    writers: vec!["pkg/s.py:9".into()],
+                    facts: dla_core::census::HolderFacts {
+                        owner_ordinary: ordinary,
+                        ..Default::default()
+                    },
+                    ..dla_core::FindingAnnotation::new(dla_core::FindingId::new(i))
+                })
+                .unwrap();
+        }
+        let ctx = dla_core::toolctx::ToolCtx {
+            project: dir.path().to_path_buf(),
+            run_dir: dir.path().to_path_buf(),
+            run_id: "r1".into(),
+            source_commit: "abc".into(),
+            data_flag: None,
+            worker: None,
+        };
+        let asked: Vec<Asked> = (1..=2)
+            .map(|i| Asked {
+                id: dla_core::FindingId::new(i),
+                owner: format!("pkg.s.Sink{i}._rows"),
+                kind: "instance-field".into(),
+                site: "pkg/s.py:3".into(),
+            })
+            .collect();
+        let targets = describe(
+            &ctx,
+            &ledger,
+            &asked,
+            &[],
+            &Default::default(),
+            dla_core::runtime::Runtime::Python,
+        );
+        assert!(
+            targets[0]
+                .instruction
+                .ends_with(&ordinary_owner_text("pkg.s.Sink1._rows")),
+            "{}",
+            targets[0].instruction
+        );
+        assert!(
+            targets[0]
+                .instruction
+                .contains("instances of Sink1 are built by"),
+            "{}",
+            targets[0].instruction
+        );
+        assert!(
+            !targets[1]
+                .instruction
+                .contains("built by the project's callers"),
+            "{}",
+            targets[1].instruction
+        );
     }
 
     // What the probe of a target says it reads: a dotted `py-attr` says that a field its class
@@ -1663,6 +2026,8 @@ mod tests {
             setup_hold: String::new(),
             thread_keyed: false,
             key_note: None,
+            adder: String::new(),
+            ways_out: Vec::new(),
         }
     }
 
@@ -1685,9 +2050,11 @@ mod tests {
         ));
         assert!(text.contains("call pkg.web_app._build with arguments that differ for every unit (derive them from key)"));
         assert!(text.contains("never reuse an earlier unit's key"));
-        assert!(text.contains(
-            "    # Also: a unit covers the life of the objects it touches: create, derive (also from derived objects), use, cancel or close, drop or release, and not always in the same order (vary it by key)\n"
-        ));
+        // This round replaces the `Also:` life line by the `Ways out:` line, printed once.
+        assert!(text.contains(&format!("    # Ways out: {WAYS_OUT}\n")));
+        assert!(text.contains("    # Ways out: a unit covers the life of the objects it touches (create, derive, use, end), and a unit that only takes paths that reach a remover adds and removes and shows no growth: in some units end the life another way"));
+        assert!(!text.contains("# Also:"), "{text}");
+        assert_eq!(text.matches("Ways out:").count(), 1, "{text}");
         assert!(text.starts_with("\"\"\"Fill"), "{text}");
     }
 
@@ -1821,7 +2188,238 @@ mod tests {
             setup_hold: String::new(),
             thread_keyed: false,
             key_note: None,
+            adder: String::new(),
+            ways_out: Vec::new(),
         }
+    }
+
+    const TABLE_PY: &str = "class Table:\n    def add(self, k, v):\n        self._rows[k] = v\n\n    def close(self, k):\n        self._drop(k)\n\n    def refuse(self, k):\n        self._send()\n\n    def _drop(self, k):\n        del self._rows[k]\n\n    def _send(self):\n        pass\n";
+    const TABLE_GO: &str = "package t\n\ntype Table struct{ rows map[string]int }\n\nfunc (t *Table) Add(k string) {\n\tt.rows[k] = 1\n}\n\nfunc (t *Table) Close(k string) {\n\tt.drop(k)\n}\n\nfunc (t *Table) Refuse(k string) {\n\tt.send()\n}\n\nfunc (t *Table) drop(k string) {\n\tdelete(t.rows, k)\n}\n\nfunc (t *Table) send() {}\n";
+    const TABLE_JAVA: &str = "public class Table {\n    public void add(String k) { rows.put(k, 1); }\n    public void close(String k) { drop(k); }\n    public void refuse(String k) { send(); }\n    private void drop(String k) { rows.remove(k); }\n    private void send() { }\n}\n";
+
+    /// A target whose adder is `adder` and whose removers are `removers` (all `file:line`).
+    fn ways_target(adder: &str, removers: &[&str]) -> Target {
+        let mut t = writer_target();
+        t.adder = adder.to_owned();
+        t.writers = (vec![format!("{adder} (add)")], 1);
+        t.removers = (
+            removers.iter().map(|r| format!("{r} (f)")).collect(),
+            removers.len(),
+        );
+        t
+    }
+
+    fn ways_of(
+        file: &str,
+        text: &str,
+        rt: dla_core::runtime::Runtime,
+        adder: &str,
+        removers: &[&str],
+    ) -> Vec<String> {
+        let dir = crate_tree(&[(file, text)]);
+        let mut t = vec![ways_target(adder, removers)];
+        add_ways_out(dir.path(), rt, &mut t);
+        t.remove(0).ways_out
+    }
+
+    #[test]
+    fn python_lists_the_ending_that_reaches_no_remover_and_not_the_ones_that_do() {
+        let w = ways_of(
+            "t.py",
+            TABLE_PY,
+            dla_core::runtime::Runtime::Python,
+            "t.py:3",
+            &["t.py:12"],
+        );
+        assert_eq!(
+            w,
+            ["ends without a remover: Table.refuse (t.py:8) (calls matched by name, 3 deep)"],
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn go_and_java_list_the_ending_that_reaches_no_remover() {
+        let w = ways_of(
+            "t.go",
+            TABLE_GO,
+            dla_core::runtime::Runtime::Go,
+            "t.go:6",
+            &["t.go:18"],
+        );
+        assert_eq!(
+            w,
+            ["ends without a remover: Table.Refuse (t.go:13) (calls matched by name, 3 deep)"],
+            "{w:?}"
+        );
+        let w = ways_of(
+            "Table.java",
+            TABLE_JAVA,
+            dla_core::runtime::Runtime::Jvm,
+            "Table.java:2",
+            &["Table.java:5"],
+        );
+        assert_eq!(
+            w,
+            ["ends without a remover: Table.refuse (Table.java:4) (calls matched by name, 3 deep)"],
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn an_ending_three_calls_from_a_remover_reaches_it_and_four_does_not() {
+        let src = "class Table:\n    def add(self, k, v):\n        self._rows[k] = v\n\n    def abort(self, k):\n        self._a(k)\n\n    def _a(self, k):\n        self._b(k)\n\n    def _b(self, k):\n        self._drop(k)\n\n    def cancel(self, k):\n        self._c(k)\n\n    def _c(self, k):\n        self._a(k)\n\n    def _drop(self, k):\n        del self._rows[k]\n";
+        let w = ways_of(
+            "t.py",
+            src,
+            dla_core::runtime::Runtime::Python,
+            "t.py:3",
+            &["t.py:21"],
+        );
+        // abort -> _a -> _b -> _drop is three calls; cancel -> _c -> _a -> _b -> _drop is four.
+        assert_eq!(
+            w,
+            ["ends without a remover: Table.cancel (t.py:14) (calls matched by name, 3 deep)"],
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn a_remover_that_returns_early_gets_a_skipped_line_and_one_without_gets_none() {
+        let src = "class Table:\n    def add(self, k, v):\n        self._rows[k] = v\n\n    def release(self, k):\n        if self.closing:\n            return\n        del self._rows[k]\n\n    def free(self, k):\n        del self._rows[k]\n";
+        let w = ways_of(
+            "t.py",
+            src,
+            dla_core::runtime::Runtime::Python,
+            "t.py:3",
+            &["t.py:8"],
+        );
+        assert_eq!(
+            w,
+            [
+                "skipped: the remover at t.py:8 is not reached when `self.closing` (leaves at line 7)"
+            ],
+            "{w:?}"
+        );
+        let w = ways_of(
+            "t.py",
+            src,
+            dla_core::runtime::Runtime::Python,
+            "t.py:3",
+            &["t.py:11"],
+        );
+        assert!(!w.iter().any(|l| l.starts_with("skipped:")), "{w:?}");
+    }
+
+    #[test]
+    fn the_adders_file_comes_first_and_at_most_three_endings_and_two_skips_are_listed() {
+        let table = "class Table:\n    def add(self, k, v):\n        self._rows[k] = v\n\n    def zap_fail(self):\n        pass\n\n    def stop(self):\n        pass\n\n    def timeout(self):\n        pass\n\n    def _fail(self):\n        pass\n\n    def _drop(self, k):\n        if a:\n            return\n        if b:\n            return\n        if c:\n            return\n        del self._rows[k]\n";
+        let other = "def Abort_all():\n    pass\n\ndef Close_it():\n    pass\n";
+        let dir = crate_tree(&[("s/t.py", table), ("s/o.py", other)]);
+        let mut t = vec![ways_target("s/t.py:3", &["s/t.py:24"])];
+        add_ways_out(dir.path(), dla_core::runtime::Runtime::Python, &mut t);
+        let w = &t[0].ways_out;
+        let ends: Vec<&str> = w
+            .iter()
+            .filter(|l| l.starts_with("ends without"))
+            .map(|l| l.split(' ').nth(4).unwrap())
+            .collect();
+        // Three of the five (the private `_fail` is not one), the adder's file first.
+        assert_eq!(
+            ends,
+            ["Table.stop", "Table.timeout", "Table.zap_fail"],
+            "{w:?}"
+        );
+        // Two skipped lines of the three early exits, the nearest first.
+        let skipped: Vec<&String> = w.iter().filter(|l| l.starts_with("skipped:")).collect();
+        assert_eq!(skipped.len(), 2, "{w:?}");
+        assert!(
+            skipped[0].contains("`c`") && skipped[1].contains("`b`"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn at_most_two_guard_lines_of_the_adder_are_listed_nearest_first() {
+        let src = "class Table:\n    def add(self, k, v):\n        if a:\n            if b:\n                if c:\n                    self._rows[k] = v\n";
+        let dir = crate_tree(&[("t.py", src)]);
+        let mut t = vec![ways_target("t.py:6", &[])];
+        add_ways_out(dir.path(), dla_core::runtime::Runtime::Python, &mut t);
+        assert_eq!(
+            t[0].ways_out,
+            [
+                "adder runs when: if c (line 5)",
+                "adder runs when: if b (line 4)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rust_target_gets_skipped_and_adder_runs_when_and_no_ends_line() {
+        let src = "impl Q {\n    pub fn offer(&mut self, v: u32) {\n        if self.ready {\n            self.items.push(v);\n        }\n    }\n    pub fn take(&mut self) {\n        if self.draining {\n            return;\n        }\n        self.items.remove(0);\n    }\n    pub fn cancel(&mut self) {}\n}\n";
+        let w = ways_of(
+            "q.rs",
+            src,
+            dla_core::runtime::Runtime::Rust,
+            "q.rs:4",
+            &["q.rs:11"],
+        );
+        assert_eq!(
+            w,
+            [
+                "skipped: the remover at q.rs:11 is not reached when `self.draining` (leaves at line 9)",
+                "adder runs when: if self.ready (line 3)"
+            ],
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn a_target_with_no_remover_gets_only_the_adder_lines_and_a_writer_gap_replaces_them() {
+        let src = "class Table:\n    def add(self, k, v):\n        if self.open:\n            self._rows[k] = v\n\n    def close(self):\n        pass\n";
+        let dir = crate_tree(&[("t.py", src)]);
+        let mut t = vec![ways_target("t.py:4", &[]), ways_target("t.py:4", &[])];
+        t[1].writer_gap = vec!["the function ran".to_owned()];
+        add_ways_out(dir.path(), dla_core::runtime::Runtime::Python, &mut t);
+        assert_eq!(t[0].ways_out, ["adder runs when: if self.open (line 3)"]);
+        assert!(t[1].ways_out.is_empty(), "{:?}", t[1].ways_out);
+    }
+
+    #[test]
+    fn only_the_first_eight_targets_with_a_writer_get_lines() {
+        let src = "class Table:\n    def add(self, k, v):\n        if self.open:\n            self._rows[k] = v\n";
+        let dir = crate_tree(&[("t.py", src)]);
+        let mut t: Vec<Target> = (0..10).map(|_| ways_target("t.py:4", &[])).collect();
+        // The first has no writer at all: it takes no place among the eight.
+        t[0].writers = (Vec::new(), 0);
+        add_ways_out(dir.path(), dla_core::runtime::Runtime::Python, &mut t);
+        let got: Vec<bool> = t.iter().map(|x| !x.ways_out.is_empty()).collect();
+        assert_eq!(
+            got,
+            [false, true, true, true, true, true, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn the_lines_stand_under_the_removers_line_and_the_block_has_one_ways_out_line() {
+        let mut t = ways_target("t.py:3", &["t.py:12"]);
+        t.ways_out = vec![
+            "skipped: the remover at t.py:12 is not reached when `x` (leaves at line 11)"
+                .to_owned(),
+        ];
+        let lines = t.lines();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("  removers:"))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1],
+            "  skipped: the remover at t.py:12 is not reached when `x` (leaves at line 11)"
+        );
+        assert_eq!(t.json()["ways_out"], serde_json::json!(t.ways_out));
+        let b = block("H1", &[t.clone(), t], Some("#"));
+        assert_eq!(b.matches("# Ways out: a unit covers").count(), 1, "{b}");
+        assert!(!b.contains("Also:"), "{b}");
     }
 
     #[test]

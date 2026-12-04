@@ -84,6 +84,7 @@ pub fn collect(src: &str, info: &mut ProjectInfo) {
             info.longlived.extend(built_types(n, src));
             info.go_startup_calls.extend(plain_calls(n, src));
         }
+        "method_declaration" => note_grown_fields(n, src, info),
         "function_declaration" => {
             let name = n.child_by_field_name("name").map_or("", |c| text(c, src));
             let built = built_types(n, src);
@@ -109,6 +110,42 @@ pub fn collect(src: &str, info: &mut ProjectInfo) {
         }
         _ => {}
     });
+}
+
+/// Records the fields that a method grows: `append(<recv>.<field>, ..)` or
+/// `<recv>.<field>[..] = ..` in a method of the type.
+fn note_grown_fields(method: Node<'_>, src: &str, info: &mut ProjectInfo) {
+    let Some(param) = method
+        .child_by_field_name("receiver")
+        .and_then(|r| children_of(r, "parameter_declaration").into_iter().next())
+    else {
+        return;
+    };
+    let (Some(recv), Some(ty), Some(body)) = (
+        param.child_by_field_name("name"),
+        param.child_by_field_name("type"),
+        method.child_by_field_name("body"),
+    ) else {
+        return;
+    };
+    let recv = regex::escape(text(recv, src));
+    let ty = text(ty, src)
+        .trim_start_matches('*')
+        .split('[')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let body = text(body, src);
+    for pat in [
+        format!(r"\bappend\(\s*{recv}\.(\w+)"),
+        format!(r"\b{recv}\.(\w+)\s*\[[^\]\n]*\]\s*=[^=]"),
+    ] {
+        if let Ok(re) = Regex::new(&pat) {
+            for c in re.captures_iter(body) {
+                info.grown_fields.insert((ty.clone(), c[1].to_owned()));
+            }
+        }
+    }
 }
 
 /// Records the types the fields of struct `owner` mention. A name through a package
@@ -333,6 +370,7 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                 .map(|i| text(i, src))
                 .collect();
             for name in names {
+                let mut ordinary = false;
                 let exported = name.chars().next().is_some_and(char::is_uppercase);
                 let base = ty.trim_start_matches(['*', '[', ']']);
                 let (kind, holder, region) =
@@ -347,7 +385,15 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                             && (base == tname || ty.starts_with('*') || ty.starts_with("[]")))
                     {
                         if !cx.info.is_long_lived(tname) && !cx.info.selfref.contains(tname) {
-                            continue;
+                            // A class that callers build: listed when a method grows it.
+                            if !cx
+                                .info
+                                .grown_fields
+                                .contains(&(tname.to_owned(), name.to_owned()))
+                            {
+                                continue;
+                            }
+                            ordinary = true;
                         }
                         ("container-field", Holder::ContainerField, Region::Heap)
                     } else if handle_type().is_match(ty) {
@@ -380,7 +426,8 @@ pub fn holders(cx: &mut Cx<'_>, root: Node<'_>) {
                         ast::line(n),
                         join_owner(&prefix, &format!("{tname}.{name}")),
                     )
-                    .tracking(name, scope, true),
+                    .tracking(name, scope, true)
+                    .ordinary(ordinary),
                 );
             }
         }
@@ -558,8 +605,15 @@ mod tests {
             "{owners:?}"
         );
         // The same types, with the start-up call removed: nothing long-lived holds them.
+        // `meter.instruments` is grown by a method, so it stays as a field of an ordinary
+        // class (the census drops it later: `Reset` removes); `provider.meters` is no longer
+        // listed as a long-lived holder.
         let idle = LEAK.replace("var global = defaultProvider()\n", "");
-        assert!(run(&idle).is_empty());
+        let idle_owners: Vec<(String, bool)> = run(&idle)
+            .iter()
+            .map(|h| (h.owner.clone(), h.ordinary))
+            .collect();
+        assert_eq!(idle_owners, [("p.a.meter.instruments".to_owned(), true)]);
         // A literal directly in a package variable, and a call from `init`, count too.
         let direct = "package p\nvar g = &hub{}\ntype hub struct {\n\titems []int\n}\n";
         assert_eq!(run(direct).len(), 2);

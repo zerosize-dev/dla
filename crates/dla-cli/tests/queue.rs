@@ -431,7 +431,8 @@ fn next_declares_the_targets_prints_them_and_writes_the_block_in_the_driver() {
         "probe reads: size of shop.reg.Registry._by_key",
         "make every unit reach a writer so that it adds an entry whose key derives from the unit's key",
         "never reuse an earlier unit's key",
-        "a unit covers the life of the objects it touches: create, derive (also from derived objects), use, cancel or close, drop or release, and not always in the same order (vary it by key)",
+        // This round replaced the `Also:` life line by the `Ways out:` line.
+        "Ways out: a unit covers the life of the objects it touches (create, derive, use, end), and a unit that only takes paths that reach a remover adds and removes and shows no growth: in some units end the life another way",
     ] {
         assert!(driver.contains(needle), "{needle}\n{driver}");
     }
@@ -1277,4 +1278,57 @@ fn close_rest_closes_code_for_another_system_although_a_harness_exists_and_no_ru
         })
         .unwrap();
     assert_eq!(reg["state"], "candidate", "{reg}");
+}
+
+#[test]
+fn a_field_of_a_class_that_callers_build_is_listed_ranked_and_in_the_queue() {
+    // `Sink` is built by its callers (no module-level instance, no long-lived name) and a
+    // public method grows its list; `Emptied` has a method that clears it.
+    let files = [
+        (
+            "shop/sink.py",
+            "class Sink:\n    def __init__(self):\n        self._rows = []\n\n    def put(self, x):\n        self._rows.append(x)\n",
+        ),
+        (
+            "shop/emptied.py",
+            "class Emptied:\n    def __init__(self):\n        self._kept = []\n\n    def put(self, x):\n        self._kept.append(x)\n\n    def clear(self):\n        self._kept.clear()\n",
+        ),
+    ];
+    let r = Run::with_files(&["--budget", "3h"], &files);
+    let (_, lines) = r.list();
+    let owners: Vec<&str> = lines.iter().filter_map(|l| l["owner"].as_str()).collect();
+    assert!(
+        owners.iter().any(|o| o.ends_with("Sink._rows")),
+        "{owners:?}"
+    );
+    assert!(
+        !owners.iter().any(|o| o.ends_with("Emptied._kept")),
+        "{owners:?}"
+    );
+    let l = lines
+        .iter()
+        .find(|l| {
+            l["owner"]
+                .as_str()
+                .is_some_and(|o| o.ends_with("Sink._rows"))
+        })
+        .unwrap();
+    assert_eq!(l["tier"], 2, "{l}");
+    assert!(l["rank"].is_number(), "{l}");
+    assert_ne!(l["queue"], "not-eligible", "{l}");
+    // The census file carries the fact the ranking reads.
+    let census: Value =
+        serde_json::from_str(&fs::read_to_string(r.run_dir.join("census/python.json")).unwrap())
+            .unwrap();
+    let e = census["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["owner"]
+                .as_str()
+                .is_some_and(|o| o.ends_with("Sink._rows"))
+        })
+        .unwrap();
+    assert_eq!(e["owner_ordinary"], true, "{e}");
 }
