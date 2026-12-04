@@ -21,7 +21,7 @@ For the limits of what a run can establish, read [What DLA cannot see](docs/what
 
 ## Found with DLA
 
-Memory leaks in open-source projects that were found with DLA and fixed upstream.
+Memory leaks in open-source projects that were found with DLA, with their upstream fixes.
 
 - [Spring Boot Admin](https://github.com/codecentric/spring-boot-admin) server: the client that
   talks to registered instances kept a connection pool for every instance address it had reached,
@@ -29,6 +29,12 @@ Memory leaks in open-source projects that were found with DLA and fixed upstream
   idle connections behind. Fixed in
   [codecentric/spring-boot-admin#5949](https://github.com/codecentric/spring-boot-admin/pull/5949),
   merged November 2026.
+- [axios](https://github.com/axios/axios) HTTP adapter: HTTPS requests sent through a proxy kept
+  one tunneling agent for each proxy address and set of credentials and never dropped any, so
+  per-user or rotating proxy credentials grew memory for the life of the process and kept old
+  credentials in memory. Fix proposed in
+  [axios/axios#11513](https://github.com/axios/axios/pull/11513) (the caches keep the 100 most
+  recently used agents), under review.
 
 ## Status
 
