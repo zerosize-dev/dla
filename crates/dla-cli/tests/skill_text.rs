@@ -56,7 +56,11 @@ fn keys(front: &str) -> Vec<&str> {
 fn the_frontmatter_keeps_name_description_effort_and_hooks() {
     let text = skill();
     let (front, body) = split(&text);
-    assert_eq!(keys(front), ["name", "description", "effort", "hooks"], "{front}");
+    assert_eq!(
+        keys(front),
+        ["name", "description", "effort", "hooks"],
+        "{front}"
+    );
     assert!(front.contains("name: detect-leak-anywhere"));
     // The effort is a setting, not only advice: a headless session otherwise runs at the
     // client's default (medium for the model of the real runs), and an agent at that effort
@@ -69,7 +73,11 @@ fn the_frontmatter_keeps_name_description_effort_and_hooks() {
 fn the_agents_and_the_prose_arm_ask_for_the_same_effort() {
     // The worker and the verifier do the run's work in their own sessions; the prose arm of
     // the benchmark ships the same key, so the arms differ only in what they say.
-    for rel in ["agents/worker.md", "agents/verifier.md", "bench/ablations/prose/SKILL.md"] {
+    for rel in [
+        "agents/worker.md",
+        "agents/verifier.md",
+        "bench/ablations/prose/SKILL.md",
+    ] {
         let text = fs::read_to_string(root().join(rel)).unwrap();
         let (front, _) = split(&text);
         assert!(keys(front).contains(&"effort"), "{rel}: {front}");
