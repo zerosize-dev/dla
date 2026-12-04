@@ -36,7 +36,7 @@ MODULE = textwrap.dedent(
 # Lines of MODULE: 5 is `if take:`, 6 is `REG.append(x)`, 7 is `return 1`, 11 is `REG.append(0)`.
 
 
-def run_agent(driver, lines=None, mode=None, extra_files=None):
+def run_agent(driver, lines=None, mode=None, extra_files=None, extra_env=None):
     """Runs `driver` (source text of a script) in a project directory that holds `m.py`, with the
     agent loaded; returns the JSON the script printed on its last line."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +61,7 @@ def run_agent(driver, lines=None, mode=None, extra_files=None):
             env["DLA_LINES"] = lines
         if mode is not None:
             env["DLA_LINES_MODE"] = mode
+        env.update(extra_env or {})
         done = subprocess.run(
             [sys.executable, script], cwd=project, env=env, capture_output=True, text=True, timeout=120
         )
@@ -145,6 +146,40 @@ class LineCounts(unittest.TestCase):
     def test_a_line_of_another_file_or_of_the_agent_is_not_counted(self):
         got = counts_of("m.add(1, True)", "other.py:3,m.py:6")
         self.assertEqual(got["counts"], {"other.py:3": 0, "m.py:6": 1}, got)
+
+    def test_the_numbers_of_the_line_counter_are_not_blocks_of_the_counted_line(self):
+        # The counter makes a new number each time a counted line runs (above 256 a number is a new
+        # object), with the project's line right below the agent's frame. Such a number is the
+        # agent's: no site (else it is a growing block of that line, held by the agent's module).
+        # A list the same line makes keeps its site.
+        keep = "KEEP = []\n\n\ndef make(i):\n    KEEP.append([i])\n"  # line 5 makes the list
+        probe = textwrap.dedent(
+            """\
+            import json, tracemalloc
+            import n
+            import sitecustomize as agent
+            for i in range(1000):
+                n.make(i)
+            count = agent._lines["counts"]["n.py:5"]
+            tb = tracemalloc.get_object_traceback(count)
+            site_of = agent._site_finder()
+            print(json.dumps({"count": count, "frames": [f.filename for f in reversed(tb)] if tb else [],
+                              "number": agent._block_site(tb) if tb else "no traceback",
+                              "number_raw": site_of(count), "list": site_of(n.KEEP[-1]),
+                              "list_tb": agent._block_site(tracemalloc.get_object_traceback(n.KEEP[-1]))}))
+            """
+        )
+        for mode in (None, "settrace"):
+            # Ten frames per block, as a capture of allocations keeps (one frame would hide the
+            # project's line below the agent's).
+            got = run_agent(probe, "n.py:5", mode, {"n.py": keep}, {"DLA_TRACEMALLOC_FRAMES": "10"})
+            self.assertEqual(got["count"], 1000, got)
+            # The number was made in the agent's frame, with the counted line right below it.
+            self.assertEqual([os.path.basename(f) for f in got["frames"][:2]], ["sitecustomize.py", "n.py"], got)
+            self.assertIsNone(got["number"], got)
+            self.assertIsNone(got["number_raw"], got)
+            self.assertEqual(got["list"], "n.py:5", got)
+            self.assertEqual(got["list_tb"], "n.py:5", got)
 
 
 class WhoseHolder(unittest.TestCase):
