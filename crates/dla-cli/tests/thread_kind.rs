@@ -350,11 +350,52 @@ fn a_list_kept_per_thread_waits_for_a_second_look_that_varies_the_threads() {
     fs::write(&p, text).unwrap();
     let run = ok(&s.project, &["harness", "run", "H2", "--mode", "fresh"]);
     let series = run["summary"]["series"][0].as_str().unwrap().to_owned();
-    ok(&s.project, &["trend", &series]);
-    let sizes = fs::read_to_string(&sizes).unwrap();
-    let (churn, steady) = sizes.split_once(' ').unwrap();
-    assert!(churn.parse::<u32>().unwrap() >= 100, "{sizes}");
-    assert_eq!(steady, "4", "{sizes}");
+    let trend = ok(&s.project, &["trend", &series]);
+    let text = fs::read_to_string(&sizes).unwrap();
+    let (churn, steady) = text.split_once(' ').unwrap();
+    assert!(churn.parse::<u32>().unwrap() >= 100, "{text}");
+    assert_eq!(steady, "4", "{text}");
+    // The units ran on the driver's own pool, whose threads the tool does not count: the flat
+    // reading does not end the wait, and the detail names the helper that counts them.
+    let row = s.row("threads.Steady.live");
+    assert_eq!(row["queue"], "pending", "{row}");
+    let detail = |trend: &Value, row: &Value| -> String {
+        let id = row["id"].as_str().unwrap();
+        trend["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["finding"] == id)
+            .unwrap_or_else(|| panic!("no target of {id}: {trend}"))["detail"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let d = detail(&trend, &row);
+    assert!(
+        d.contains("the helper on(...) is how the tool counts threads"),
+        "{d}"
+    );
+
+    // Through the helper the units run on its kept pool of four threads, which it counts.
+    let text = fs::read_to_string(&p).unwrap().replace(
+        "pool.submit(() -> { churn.use(); steady.use(); }).get();",
+        "on(\"pool\", () -> { churn.use(); steady.use(); });",
+    );
+    assert!(text.contains("on(\"pool\""), "{text}");
+    fs::write(&p, text).unwrap();
+    let run = ok(&s.project, &["harness", "run", "H2", "--mode", "fresh"]);
+    let series = run["summary"]["series"][0].as_str().unwrap().to_owned();
+    let trend = ok(&s.project, &["trend", &series]);
+    let text = fs::read_to_string(&sizes).unwrap();
+    let (churn, steady) = text.split_once(' ').unwrap();
+    assert!(churn.parse::<u32>().unwrap() >= 100, "{text}");
+    assert_eq!(steady, "4", "{text}");
+    let d = detail(&trend, &s.row("threads.Steady.live"));
+    assert!(
+        d.contains("threads: ") && d.contains(" tasks on 4 threads, "),
+        "{d}"
+    );
     // The second look has run: the one that waited for it is settled for good, the grown one
     // stays settled by its growth.
     let row = s.row("threads.Steady.live");
