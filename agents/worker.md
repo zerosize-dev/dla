@@ -1,6 +1,7 @@
 ---
 name: worker
 description: DLA worker for exactly one runtime (JVM, Go, Rust, Node/TS, Python or native). Runs the DLA stages for that runtime and records every result in its own ledger slice. Started by the DLA skill, one per runtime, after `dla run dispatch`.
+effort: high
 tools: Read, Grep, Glob, Bash
 skills:
   - dla:detect-leak-anywhere

@@ -1,6 +1,7 @@
 ---
 name: detect-leak-anywhere
 description: Diagnose memory leaks in any runtime. Use when someone reports growing memory, a rising RSS, an out-of-memory kill or OOMKilled pod, a heap that never shrinks, a slow leak, file descriptor or thread growth, or asks to find, prove or rule out a leak in JVM/Kotlin, Go, Rust, Node.js/TypeScript, Python or native/FFI code, in a repository, a running process or captured heap dumps; also for a service whose memory keeps growing, leak named or not. Diagnosis only, never edits source; not CPU profiling or GC tuning.
+effort: high
 hooks:
   PreToolUse:
     - matcher: "Write|Edit|NotebookEdit"
@@ -76,7 +77,7 @@ Copy into your notes (`references/stages.md`). Run `dla gate check --stage <s>` 
 - [ ] 9. dla report; loop: run what `dla run status` names, report again, until nothing is runnable or time ends
 ```
 
-Rules that stay in force at every stage:
+Rules for every stage:
 
 - Intake: items `intake.target`, `intake.scope`, `intake.symptom`, `intake.runtimes`, `intake.build`, `intake.workload`, `intake.consent`, `intake.budget` are answered with `dla ledger resolve <item> --status answered --evidence E1`, or `--status unresolved --reason <r> --remedy "<text>"`. `dla run init` may report a `consent` object from an unattended runner: ask nothing and cite its evidence. Otherwise `dla consent --tiers <list> --ceiling ${user_config.privilege_ceiling}`; a second consent is refused.
 - Measure first, explain afterwards. Harness, trend, alloc-test and the plateau verdict decide leak versus non-leak; a runtime-heap sample alone is only a lead.

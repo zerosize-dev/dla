@@ -43,21 +43,38 @@ fn the_skill_stays_inside_its_size_budget() {
     );
 }
 
-#[test]
-fn the_frontmatter_keeps_name_description_and_hooks_and_no_effort() {
-    let text = skill();
-    let (front, _) = split(&text);
-    let keys: Vec<&str> = front
+/// The top-level keys of a frontmatter, in order.
+fn keys(front: &str) -> Vec<&str> {
+    front
         .lines()
         .filter(|l| !l.starts_with(' ') && !l.starts_with('\t'))
         .filter_map(|l| l.split_once(':').map(|(k, _)| k))
-        .collect();
-    assert_eq!(keys, ["name", "description", "hooks"], "{front}");
+        .collect()
+}
+
+#[test]
+fn the_frontmatter_keeps_name_description_effort_and_hooks() {
+    let text = skill();
+    let (front, body) = split(&text);
+    assert_eq!(keys(front), ["name", "description", "effort", "hooks"], "{front}");
     assert!(front.contains("name: detect-leak-anywhere"));
-    // The benchmark stays comparable: the high-effort advice is text, not a setting.
-    assert!(!front.contains("effort:"));
-    let (_, body) = split(&text);
+    // The effort is a setting, not only advice: a headless session otherwise runs at the
+    // client's default (medium for the model of the real runs), and an agent at that effort
+    // stopped a run of 180 budget minutes after 11, saying it stopped at its own effort limit.
+    assert!(front.lines().any(|l| l == "effort: high"), "{front}");
     assert!(body.contains("Work at high effort"));
+}
+
+#[test]
+fn the_agents_and_the_prose_arm_ask_for_the_same_effort() {
+    // The worker and the verifier do the run's work in their own sessions; the prose arm of
+    // the benchmark ships the same key, so the arms differ only in what they say.
+    for rel in ["agents/worker.md", "agents/verifier.md", "bench/ablations/prose/SKILL.md"] {
+        let text = fs::read_to_string(root().join(rel)).unwrap();
+        let (front, _) = split(&text);
+        assert!(keys(front).contains(&"effort"), "{rel}: {front}");
+        assert!(front.lines().any(|l| l == "effort: high"), "{rel}: {front}");
+    }
 }
 
 #[test]
