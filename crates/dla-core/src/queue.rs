@@ -2738,6 +2738,33 @@ mod tests {
             .collect();
         let (run, _) = owned_run(&items);
         mark_ordinary(&run, &[1]);
+        // Five more functions add to F1 (`w_many_lots`), so that it keeps the top score under
+        // the ordinary weight.
+        let mut l = Ledger::load(run.dir.path()).unwrap();
+        let extra: Vec<crate::census::SiteFact> = (0..5)
+            .map(|k| crate::census::SiteFact {
+                site: format!("pkg/m0.py:{}", 70 + k),
+                kind: crate::census::SiteKind::Insert,
+                depth: 0,
+                function: Some(format!("put{k}")),
+                init: false,
+                startup: false,
+                startup_via: Vec::new(),
+                param: true,
+                constant: false,
+                exported: true,
+                thread_init: false,
+            })
+            .collect();
+        l.annotate_record(crate::FindingAnnotation {
+            writers: extra.iter().map(|s| s.site.clone()).collect(),
+            facts: crate::census::HolderFacts {
+                writer_sites: extra,
+                ..Default::default()
+            },
+            ..crate::FindingAnnotation::new(FindingId::new(1))
+        })
+        .unwrap();
         let r = ranked(&run.reload());
         let order: Vec<String> = r.iter().map(|x| x.id.to_string()).collect();
         assert_eq!(order, ["F1", "F2", "F3", "F4", "F5", "F6"]);

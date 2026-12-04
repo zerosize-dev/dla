@@ -282,7 +282,7 @@ pub fn threads_none_text(runtime: crate::runtime::Runtime) -> String {
 pub fn threads_early_text(runtime: crate::runtime::Runtime) -> String {
     let (route, any) = thread_helper_names(runtime);
     format!(
-        "no thread was reused: the series ended early before the thread counts were written; the helper {any} is how the tool counts threads; route the unit through {route} and let the series run to its last round"
+        "no thread was reused: the series ended early before the thread counts were written; the helper {any} is how the tool counts threads; route the unit through {route} and keep the unit short enough for the series to reach its last round"
     )
 }
 

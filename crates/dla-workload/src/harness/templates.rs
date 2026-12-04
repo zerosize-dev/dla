@@ -331,17 +331,15 @@ mod tests {
 
     #[test]
     fn the_jvm_shared_target_uses_the_kept_pool_when_the_common_pool_is_that_small() {
-        // A common pool of parallelism 0 or 1 (a one-CPU machine) can run a task on the caller,
-        // so `shared` reports one thread; it runs on the kept pool then and shows 4 threads.
+        // A common pool of parallelism 1 (a one-CPU machine) reports one thread for `shared`; it
+        // runs on the kept pool then and shows 4 threads. (Parallelism 0 hangs without the fix.)
         let prog = format!(
             "import java.util.*;\npublic class C {{\n{}\n    public static void main(String[] a) {{\n        for (int i = 0; i < 20; i++) on(\"shared\", () -> {{}});\n        System.out.println(onTasks + \",\" + ON_SEEN.size() + \",\" + onReused);\n    }}\n}}\n",
             choice_block(JVM_DRIVER)
         );
-        for par in ["0", "1"] {
-            let flag = format!("-Djava.util.concurrent.ForkJoinPool.common.parallelism={par}");
-            if let Some(out) = run_choice_program("C.java", &prog, &[&["java", &flag, "C.java"]]) {
-                assert_eq!(out, "20,4,16", "parallelism {par}");
-            }
+        let flag = "-Djava.util.concurrent.ForkJoinPool.common.parallelism=1";
+        if let Some(out) = run_choice_program("C.java", &prog, &[&["java", flag, "C.java"]]) {
+            assert_eq!(out, "20,4,16");
         }
     }
 

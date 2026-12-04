@@ -109,7 +109,7 @@ public final class @@DLA_CLASS@@ {
                     onPoolNext().submit(run).get();
                     break;
                 case "shared":
-                    if (java.util.concurrent.ForkJoinPool.getCommonPoolParallelism() <= -1) {
+                    if (java.util.concurrent.ForkJoinPool.getCommonPoolParallelism() <= 1) {
                         onPoolNext().submit(run).get();
                     } else {
                         java.util.concurrent.ForkJoinPool.commonPool().submit(run).get();

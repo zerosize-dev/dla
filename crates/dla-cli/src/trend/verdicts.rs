@@ -2421,13 +2421,16 @@ mod tests {
             // The target keeps waiting, and the text names the early end, not a missing helper.
             assert!(v.threads_missed, "{v:?}");
             assert!(
-                v.detail.contains(
-                    "the series ended early before the thread counts were written"
-                ),
+                v.detail
+                    .contains("the series ended early before the thread counts were written"),
                 "{}",
                 v.detail
             );
-            assert!(!v.detail.contains("counted no unit threads"), "{}", v.detail);
+            assert!(
+                !v.detail.contains("counted no unit threads"),
+                "{}",
+                v.detail
+            );
         }
         m.runtime = dla_core::runtime::Runtime::Python;
         assert!(
@@ -2449,7 +2452,7 @@ mod tests {
         assert!(v.threads_missed, "{v:?}");
         assert!(
             v.detail
-                .contains("the helper on(...) is how the tool counts threads"),
+                .contains("the helper dla_on(...) is how the tool counts threads"),
             "{}",
             v.detail
         );
