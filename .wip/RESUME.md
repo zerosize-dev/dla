@@ -4494,3 +4494,9 @@ unattended run at a time and no builder beside it.
 - F263 is ranked first in the report: strong (intervention E262 removed the growth), holder `ssh.mux.chanList.chans` ssh/mux.go:27, mechanism channel.Reject missing chanList.remove, public-API trigger H29. This matches set B key sec4 (go.dev/issue/35127). Verifier agrees on site, holder and mechanism; the label differs (L-STALE vs L-COLLECT). Grade: FOUND, top 1.
 - Report copy: u192/af-crypto-report.md. The cache was deleted; the transcript and project are kept.
 - CI on 8915c9a: rustfmt failed (two wraps in skill_text.rs) and macos clippy was cancelled; everything else green except dynamic acceptance, which was still running. Formatted and re-snapshot as 0beb937; waiter bnv3ru60z, output u192/ci2.
+
+## 2026-12-04 21:13 UTC — preview.24 out, blind chain running
+- CI on 0beb937 green 15/15. README/VERIFY reworded to drop the model name (snapshot 00c96ee, docs-only, tests reading them pass). Main a82d5ec (AF), e422a0b "Version 0.9.0-preview.24" (pushed main + dev). Release published, 11 assets. Rig on preview.24 (plugin content same as af-crypto's, only the version differs).
+- Bump script now u192/bump.sh (also replaces the dependency versions in Cargo.toml; fails if the old version is left).
+- Blind chain started 21:12: u192/blind-chain.sh, log u192/blind-chain.log; waiter u193/chain-wait.sh (re-arm after each event). CI waiter for main: u193/ci-main.
+- Hidden keys u191/hidden/** NOT read until CHAIN DONE.
