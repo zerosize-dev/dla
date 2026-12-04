@@ -1578,7 +1578,7 @@ fn add_counts(
         return v;
     };
     v.detail = format!("{}; {}", v.detail, dla_core::trend::counts_text(a, r));
-    if a > 0 && r > a /* MUT-W2 */ {
+    if a > 0 && r >= a {
         v.undone = true;
         v.detail = format!("{}; {}", v.detail, dla_core::trend::UNDONE_TEXT);
     }

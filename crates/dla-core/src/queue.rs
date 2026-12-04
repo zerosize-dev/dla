@@ -279,11 +279,10 @@ impl DeclaredRun {
     /// reading of one thread, not a miss (`thread_keyed`); a second-look harness's `constant`,
     /// whose units took their threads from the key, is the answer that ends the wait.
     fn flat_reading(&self, thread_keyed: bool) -> bool {
-        // A reading whose unit undid every add, or whose second look reused no thread, says
-        // nothing about the holder: it is a miss, not a flat reading.
+        // A reading whose unit undid every add says nothing about the holder: it is a miss, not a
+        // flat reading. (A second look that reused no thread is no reading at all: see `misses`.)
         (self.hook_driver
             && !self.undone
-            && !self.threads_missed
             && (self.verdict == Some(Verdict::Executed)
                 || (thread_keyed && self.verdict == Some(Verdict::Constant))))
             || (self.test_loop
