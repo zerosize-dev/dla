@@ -251,15 +251,40 @@ pub fn counts_of(detail: &str) -> Option<(u64, u64)> {
     Some((a.trim().parse().ok()?, r.trim().parse().ok()?))
 }
 
+/// How a driver of `runtime` spells the thread helper: Python `dla_on("pool")` and
+/// `dla_on("fresh")`, the others `on("pool")` and `on("shared")`.
+fn thread_helper_names(runtime: crate::runtime::Runtime) -> (&'static str, &'static str) {
+    if runtime == crate::runtime::Runtime::Python {
+        (r#"dla_on("pool") and dla_on("fresh")"#, "dla_on(...)")
+    } else {
+        (r#"on("pool") and on("shared")"#, "on(...)")
+    }
+}
+
 /// The detail of a second look of a holder kept per thread that ran no unit on a reused thread.
-pub fn threads_miss_text(tasks: u64, distinct: u64) -> String {
+pub fn threads_miss_text(tasks: u64, distinct: u64, runtime: crate::runtime::Runtime) -> String {
+    let (route, _) = thread_helper_names(runtime);
     format!(
-        "no thread was reused: the units ran {tasks} tasks on {distinct} threads; route the unit through on(pool) and on(shared)"
+        "no thread was reused: the units ran {tasks} tasks on {distinct} threads; route the unit through {route}"
     )
 }
 
 /// The detail when a JVM or Python second look of such a holder counted no threads at all.
-pub const THREADS_NONE_TEXT: &str = "no thread was reused: the run counted no unit threads; the helper on(...) is how the tool counts threads; route the unit through on(pool) and on(shared)";
+pub fn threads_none_text(runtime: crate::runtime::Runtime) -> String {
+    let (route, any) = thread_helper_names(runtime);
+    format!(
+        "no thread was reused: the run counted no unit threads; the helper {any} is how the tool counts threads; route the unit through {route}"
+    )
+}
+
+/// The detail when a JVM or Python second look of such a holder counted no threads because its
+/// series ended early, before the last round wrote the thread counts.
+pub fn threads_early_text(runtime: crate::runtime::Runtime) -> String {
+    let (route, any) = thread_helper_names(runtime);
+    format!(
+        "no thread was reused: the series ended early before the thread counts were written; the helper {any} is how the tool counts threads; route the unit through {route} and let the series run to its last round"
+    )
+}
 
 /// True when the threads a second look ran on show a reused thread: at least two threads, and a
 /// tenth of the tasks or more on a thread that had already run one.

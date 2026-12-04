@@ -921,16 +921,20 @@ fn rust_a_field_a_method_pushes_to_is_listed() {
     assert_eq!(es.len(), 1, "{es:?}");
     assert!(es[0].facts.owner_ordinary);
     assert_eq!(es[0].writers.len(), 1, "{es:?}");
-    // The same push in `new` is the constructor filling it: not listed.
-    let src = RUST_SINK.replace("pub fn put", "pub fn size").replace(
-        "self.rows.push(x);",
-        "let _ = self.rows.len() + x as usize;",
-    );
-    let src = src.replace(
-        "Sink { rows: Vec::new() }",
-        "let mut s = Sink { rows: Vec::new() };\n        s.rows.push(1);\n        s",
-    );
-    assert!(entries(&[("src/s.rs", &src)], Runtime::Rust).is_empty());
+    // The same push in `new` or `default` is the constructor filling it: not listed.
+    for ctor in ["new", "default"] {
+        let src = format!(
+            "pub struct Sink {{\n    rows: Vec<u8>,\n}}\n\nimpl Sink {{\n    pub fn {ctor}(&mut self) {{\n        self.rows.push(1);\n    }}\n}}\n"
+        );
+        assert!(
+            entries(&[("src/s.rs", &src)], Runtime::Rust).is_empty(),
+            "{ctor}"
+        );
+    }
+    // The same body in a method named `add` is listed: the constructor guard separates them.
+    let src = "pub struct Sink {\n    rows: Vec<u8>,\n}\n\nimpl Sink {\n    pub fn add(&mut self) {\n        self.rows.push(1);\n    }\n}\n";
+    let es = entries(&[("src/s.rs", src)], Runtime::Rust);
+    assert_eq!(es.len(), 1, "{es:?}");
 }
 
 #[test]
@@ -940,4 +944,37 @@ fn rust_a_field_a_method_empties_is_not_listed() {
         "        self.rows.push(x);\n    }\n\n    pub fn clear(&mut self) {\n        self.rows.clear();\n    }\n",
     );
     assert!(entries(&[("src/s.rs", &src)], Runtime::Rust).is_empty());
+}
+
+const TWO_CLASSES: &str = "class Feed:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n\nclass Cache:\n    def __init__(self):\n        self._items = []\n\n    def close(self):\n        self._items.clear()\n";
+
+#[test]
+fn python_another_class_clearing_a_same_named_attribute_does_not_drop_the_field() {
+    let es = entries(&[("pkg/t.py", TWO_CLASSES)], Runtime::Python);
+    let e = entry(&es, "Feed._items");
+    assert!(e.facts.owner_ordinary, "{e:?}");
+    assert_eq!(e.writers.len(), 1, "{e:?}");
+    // Without `Feed.add` nothing grows `Feed._items`: nothing is listed for it.
+    let src = TWO_CLASSES.replace("self._items.append(x)", "return len(self._items)");
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.contains("Feed")), "{es:?}");
+    // A remover inside `Feed` itself still drops it.
+    let src = TWO_CLASSES.replace(
+        "class Cache:",
+        "    def close(self):\n        self._items.clear()\n\nclass Cache:",
+    );
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.contains("Feed")), "{es:?}");
+}
+
+#[test]
+fn go_another_type_resetting_a_same_named_field_does_not_drop_the_field() {
+    let src = format!(
+        "{GO_FEED}\ntype Cache struct {{\n\tsubs []int\n}}\n\nfunc (c *Cache) Close() {{\n\tc.subs = nil\n}}\n"
+    );
+    let es = entries(&[("feed/f.go", &src)], Runtime::Go);
+    assert!(es.iter().any(|e| e.owner.ends_with("Feed.subs")), "{es:?}");
+    // A reset inside `Feed` itself still drops it.
+    let src = format!("{GO_FEED}\nfunc (h *Feed) Reset() {{\n\th.subs = nil\n}}\n");
+    assert!(entries(&[("feed/f.go", &src)], Runtime::Go).is_empty());
 }

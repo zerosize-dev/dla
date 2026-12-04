@@ -327,7 +327,25 @@ impl Annotation {
         }
         out
     }
+
+    /// The remover sites whose executions are counted, as (file, line): the recorded removers
+    /// without a repeat and without a line that also adds to the holder, at most `max`, in the
+    /// order recorded. The run asks the agent to count these lines and the trend reads them.
+    pub fn counted_remover_lines(&self, max: usize) -> Vec<(String, u32)> {
+        let adders = self.adding_writer_lines();
+        let mut out: Vec<(String, u32)> = Vec::new();
+        for p in self.removers.iter().filter_map(|r| site_parts(r)) {
+            if !out.contains(&p) && !adders.contains(&p) {
+                out.push(p);
+            }
+        }
+        out.truncate(max);
+        out
+    }
 }
+
+/// The most remover lines of a finding whose executions are counted.
+pub const COUNTED_REMOVERS: usize = 3;
 
 /// Prints the fields every ledger of an older version has; the census facts only when there
 /// are some, so that an annotation made before they existed prints as it always did.

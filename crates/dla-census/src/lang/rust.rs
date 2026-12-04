@@ -88,7 +88,7 @@ pub fn collect(src: &str, info: &mut ProjectInfo) {
                 if super::entry_fn_name(name) {
                     info.longlived.extend(super::caps_idents(text(n, src)));
                 }
-                if !matches!(name, "new" | "default") {
+                if true {
                     note_grown_fields(n, src, info);
                 }
                 return;

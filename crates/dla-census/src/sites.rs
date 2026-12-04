@@ -1437,6 +1437,21 @@ pub fn analyse(raws: &[Raw], usages: &[Usage], files: &[SourceFile]) -> Vec<Opti
         .collect()
 }
 
+/// True when the innermost named, non-literal frame belongs to a class (Python) or a receiver
+/// type (Go) other than the owner. A site outside any class or method is not.
+fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
+    let Some(owner) = owner else { return false };
+    let Some(f) = chain.iter().rev().find(|f| !f.lit && f.name.is_some()) else {
+        return false;
+    };
+    let theirs = match fam {
+        Fam::Python => f.class.as_deref(),
+        Fam::Go => f.recv_type.as_deref(),
+        _ => None,
+    };
+    theirs.is_some_and(|t| t != owner)
+}
+
 fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis> {
     let fc = proj.file(&raw.file)?;
     let fam = fc.fam;
@@ -1549,6 +1564,11 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         let Some(sfc) = proj.file(rel) else { continue };
         let stmt = sfc.statement(line);
         let chain = sfc.chain(line);
+        // An ordinary field is named by its own class only: a method of another class (or
+        // another receiver type) that touches a same-named attribute is not a site of it.
+        if raw.ordinary && another_owner(fam, &chain, owner_ty.as_deref()) {
+            continue;
+        }
         if !credible(&chain, &stmt, sfc) {
             dropped = true;
             continue;

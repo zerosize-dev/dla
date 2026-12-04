@@ -1521,9 +1521,6 @@ fn line_count(
     Some(per_point.iter().flatten().fold(0.0_f64, |a, b| a.max(*b)) as u64)
 }
 
-/// The most remover lines of a target that are counted.
-const COUNTED_REMOVERS: usize = 3;
-
 /// Adds how often the adding lines and the remover lines of `f` ran to the detail of a flat
 /// reading (`executed` or `constant`): `adders ran {a} times, removers {r} times`, with `a` the
 /// largest count of an adding line and `r` the sum of the counts of its remover lines. When the
@@ -1543,17 +1540,7 @@ fn add_counts(
         return v;
     };
     let adders = ann.adding_writer_lines();
-    let mut removers: Vec<(String, u32)> = Vec::new();
-    for r in ann
-        .removers
-        .iter()
-        .filter_map(|r| dla_core::ledger::site_parts(r))
-    {
-        if !removers.contains(&r) && !adders.contains(&r) {
-            removers.push(r);
-        }
-    }
-    removers.truncate(COUNTED_REMOVERS);
+    let removers = ann.counted_remover_lines(dla_core::ledger::COUNTED_REMOVERS);
     if adders.is_empty() || removers.is_empty() {
         return v;
     }
@@ -1612,8 +1599,11 @@ fn thread_reading(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId, v: &mut 
     let helper = matches!(m.runtime.as_str(), "jvm" | "python");
     let why = match counted {
         Some(t) if dla_core::trend::threads_reused(t.tasks, t.distinct, t.reused) => return,
-        Some(t) => dla_core::trend::threads_miss_text(t.tasks, t.distinct),
-        None if helper => dla_core::trend::THREADS_NONE_TEXT.to_owned(),
+        Some(t) => dla_core::trend::threads_miss_text(t.tasks, t.distinct, m.runtime),
+        None if helper && dla_core::series::stopped_early(inp.series) => {
+            dla_core::trend::threads_early_text(m.runtime)
+        }
+        None if helper => dla_core::trend::threads_none_text(m.runtime),
         None => return,
     };
     v.threads_missed = true;
@@ -2376,11 +2366,78 @@ mod tests {
             );
             assert!(
                 v.detail
-                    .contains("; route the unit through on(pool) and on(shared)"),
+                    .contains(r#"; route the unit through dla_on("pool") and dla_on("fresh")"#),
                 "{}",
                 v.detail
             );
         }
+    }
+
+    #[test]
+    fn the_thread_texts_spell_the_helper_of_the_runtime() {
+        let mut s = scene();
+        let mut m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, true);
+        let line = "the units ran 20 tasks on 1 threads, 19 on a reused thread";
+        let py = flat_with_threads(&s, &m, &[line]).detail;
+        assert!(
+            py.contains(r#"route the unit through dla_on("pool") and dla_on("fresh")"#),
+            "{py}"
+        );
+        assert!(!py.contains("on(shared)"), "{py}");
+        let py_none = flat_with_threads(&s, &m, &[]).detail;
+        assert!(
+            py_none.contains("the helper dla_on(...) is how the tool counts threads"),
+            "{py_none}"
+        );
+        assert!(py_none.contains(r#"dla_on("pool")"#), "{py_none}");
+        m.runtime = dla_core::runtime::Runtime::Jvm;
+        let jvm = flat_with_threads(&s, &m, &[line]).detail;
+        assert!(
+            jvm.contains(r#"route the unit through on("pool") and on("shared")"#),
+            "{jvm}"
+        );
+        let jvm_none = flat_with_threads(&s, &m, &[]).detail;
+        assert!(
+            jvm_none.contains("the helper on(...) is how the tool counts threads"),
+            "{jvm_none}"
+        );
+        assert!(!jvm_none.contains("dla_on"), "{jvm_none}");
+    }
+
+    #[test]
+    fn a_series_that_ended_early_says_so_instead_of_that_no_threads_were_counted() {
+        let mut s = scene();
+        let mut m = thread_kept(&mut s, dla_core::runtime::Runtime::Python, true);
+        let stopped = format!(
+            "driver d1{}12 of 40 on purpose: x",
+            dla_core::series::SERIES_STOPPED_MARK
+        );
+        for rt in [
+            dla_core::runtime::Runtime::Python,
+            dla_core::runtime::Runtime::Jvm,
+        ] {
+            m.runtime = rt;
+            let v = flat_with_threads(&s, &m, &[&stopped]);
+            // The target keeps waiting, and the text names the early end, not a missing helper.
+            assert!(v.threads_missed, "{v:?}");
+            assert!(
+                v.detail.contains(
+                    "the series ended early before the thread counts were written"
+                ),
+                "{}",
+                v.detail
+            );
+            assert!(!v.detail.contains("counted no unit threads"), "{}", v.detail);
+        }
+        m.runtime = dla_core::runtime::Runtime::Python;
+        assert!(
+            flat_with_threads(&s, &m, &[&stopped])
+                .detail
+                .contains(r#"dla_on("pool")"#)
+        );
+        // A series that was not stopped keeps the other text.
+        let v = flat_with_threads(&s, &m, &[]);
+        assert!(v.detail.contains("counted no unit threads"), "{}", v.detail);
     }
 
     #[test]

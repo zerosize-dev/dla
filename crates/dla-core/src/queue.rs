@@ -792,7 +792,6 @@ impl Index {
                 // A second look that reused no thread read the holder on too few threads: it
                 // neither settles the target nor says its code did not run.
                 !r.entry
-                    && !r.threads_missed
                     && ((r.hook_driver
                         // A flat reading of a unit that undid every add is a miss.
                         && (r.verdict.is_some_and(is_miss)
@@ -3969,6 +3968,30 @@ mod tests {
             SecondLook::Done("H3".into())
         );
         assert_eq!(pending_of(&view), ["F1"]);
+    }
+
+    #[test]
+    fn a_second_look_that_undid_every_add_and_ran_on_too_few_threads_is_no_miss() {
+        let (run, _) = Run::new(2);
+        thread_class(&run, 2);
+        ran(
+            &run,
+            "H1",
+            &[1, 2],
+            "a",
+            "S1",
+            &[(1, Verdict::Executed), (2, Verdict::Executed)],
+        );
+        // The second look read flat, every add was undone, and the units ran on too few threads:
+        // the thread reading comes first, so the run is not counted as a miss of the code.
+        looked(&run, "H2", &[2], "b", "S2", &[(2, Verdict::Executed)]);
+        flag(&run, "T2", 2, true, true);
+        let view = run.reload();
+        assert!(Index::of(&view).missed_in(&FindingId::new(2)).is_none());
+        // Without the thread flag the same reading is a miss.
+        flag(&run, "T2", 2, true, false);
+        let view = run.reload();
+        assert!(Index::of(&view).missed_in(&FindingId::new(2)).is_some());
     }
 
     #[test]

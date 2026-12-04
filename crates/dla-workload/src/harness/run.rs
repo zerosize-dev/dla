@@ -1217,24 +1217,10 @@ fn writer_lines(ctx: &ToolCtx, manifest: &HarnessManifest) -> Vec<lines::Wanted>
     out
 }
 
-/// The most remover lines of a target whose executions are counted.
-const MAX_REMOVER_LINES: usize = 3;
-
-/// The remover sites of a finding's annotation as (project-relative file, 1-based line), at most
-/// [`MAX_REMOVER_LINES`], in the order recorded, without a repeat.
+/// The remover sites of a finding's annotation as (project-relative file, 1-based line): the
+/// lines the trend counts ([`dla_core::ledger::Annotation::counted_remover_lines`]).
 fn remover_lines(a: &dla_core::ledger::Annotation) -> Vec<(String, u32)> {
-    let mut out: Vec<(String, u32)> = Vec::new();
-    for p in a
-        .removers
-        .iter()
-        .filter_map(|r| dla_core::ledger::site_parts(r))
-    {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    }
-    out.truncate(MAX_REMOVER_LINES);
-    out
+    a.counted_remover_lines(dla_core::ledger::COUNTED_REMOVERS)
 }
 
 /// The remover lines (`file:line`) of the `N-RELEASE` siblings of the roots of `ids`: the lines
@@ -5722,6 +5708,30 @@ mod test_hooks {
 mod tests {
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn the_remover_lines_asked_for_skip_an_adding_line_before_the_cap() {
+        // Removers [A, R1, R2, R3] with A an adding line: the run asks for R1, R2 and R3, the
+        // lines the trend counts, so that none of them has no count.
+        let a = dla_core::ledger::Annotation {
+            writers: vec!["src/a.py:5".into()],
+            removers: vec![
+                "src/a.py:5".into(),
+                "src/a.py:11".into(),
+                "src/a.py:12".into(),
+                "src/a.py:13".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::remover_lines(&a),
+            [
+                ("src/a.py".to_owned(), 11),
+                ("src/a.py".to_owned(), 12),
+                ("src/a.py".to_owned(), 13)
+            ]
+        );
+    }
 
     #[test]
     fn a_stopped_driver_feeds_the_pace_with_the_runners_clock_as_a_lower_bound() {

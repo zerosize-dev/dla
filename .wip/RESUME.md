@@ -4452,3 +4452,10 @@ unattended run at a time and no builder beside it.
   u191/grade/b2-mcp*. OWNER: "Retry slot 5" (bar stays 2 of 5). Slot 5c launched wf_830996bd-b29 (task wfijr3c25)
   with hard disk rules (GOTOOLCHAIN=local, private Go caches in hidden/slot5c, <=300 MB, >=3 GB free).
 - start-run.sh has keys fresh-astroid fresh-azure-servicebus fresh-rclone fresh-connect-es (slot 5 to add).
+
+## 2026-12-04 10:30 UTC
+- AE review wf_8b29a434-3fc: 12 kept (1 high: Python ordinary field dropped by another class's remover in the same file). Refix brief u191/ae-refix-brief.md (C2 census+rank incl. weight -15 -> -30; T2 counts/texts/threads/JVM shared/stages.md). Refix workflow wf_dceb8931-4de (task wi8su34g9) running.
+- Pre-refix checks (stopped before dla-cli): fmt, clippy, Python x5, census 215, core 834, workload 581 all passed.
+- Deleted 488 stale workspace build dirs under target/debug/build (newest file before Dec 2): 6.2 GB freed, 8.5 GB free.
+- Slot 5 retry 5d (Python first, then Go/Node; hidden u191/hidden/slot5d) workflow wf_be88f2d4-07d (task w4q0w79m7) running.
+- Next: verify refix diffs, full checks (u191/checks.sh), static-ae.sh re-run (ranks of documented holders with -30), snapshot CI, main, preview.23, rig.
