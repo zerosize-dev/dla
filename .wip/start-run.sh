@@ -8,7 +8,10 @@ SP=/tmp/claude-0/-home-user-dla/f6814273-1d53-58fc-a01a-0b3a3a3915ac/scratchpad
 R=/root/dla-real
 key="$1"; name="$2"
 [ -n "$key" ] && [ -n "$name" ] || { echo "usage: start-run.sh <project key> <run name>"; exit 2; }
-common=("$R/prompt-generic.txt" --timeout 12600 --max-turns 600)
+# TIMEOUT (seconds, default 12600) and BUDGET (the plugin's time_budget option, default: not set,
+# so auto) may be given in the environment.
+common=("$R/prompt-generic.txt" --timeout "${TIMEOUT:-12600}" --max-turns 600)
+[ -n "${BUDGET:-}" ] && common+=(--plugin-option "time_budget=$BUDGET")
 case "$key" in
   otel-python) args=("$R/src/otel-python" "${common[@]}" --py-venv python3.12 --py-setup "uv sync --frozen --inexact && uv pip install pytest==7.4.4 flaky==3.7.0");;
   otel-go)     args=("$R/src/otel-go" "${common[@]}");;
