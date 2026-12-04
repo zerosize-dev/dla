@@ -101,7 +101,7 @@ fn starts_function(t: &str) -> bool {
 fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
     let base = indent(lines[at]);
     let mut i = at;
-    let leaves = |t: &str| words(t).any(|w| LEAVES.contains(&w));
+    let leaves = |t: &str| words(live(t)).any(|w| LEAVES.contains(&w));
     // The rest of the `if` line: `if x { return; }`.
     if let Some((_, tail)) = lines[at]
         .split_once('{')
@@ -111,7 +111,8 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
         return Some(at);
     }
     // A braceless `if (c) return;`: the text after the paren that closes the condition.
-    if !lines[at].contains(['{', ':'])
+    if !lines[at].contains('{')
+        && !lines[at].trim_end().ends_with(':')
         && let Some(tail) = after_condition(lines[at])
         && !tail.is_empty()
         && !tail.starts_with('{')
@@ -135,6 +136,33 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// The part of a tail that runs: cut at the first `//` comment, at a `#` comment (`# ` or a `#`
+/// at the end, not a private name such as `this.#done`) and at the first `else` word.
+fn live(t: &str) -> &str {
+    let hash = t
+        .match_indices('#')
+        .map(|(i, _)| i)
+        .find(|&i| t[i + 1..].chars().next().is_none_or(char::is_whitespace));
+    let end = t
+        .find("//")
+        .into_iter()
+        .chain(hash)
+        .min()
+        .unwrap_or(t.len());
+    let t = &t[..end];
+    let mut at = t.len();
+    for (i, _) in t.match_indices("else") {
+        let before = t[..i].chars().next_back();
+        let after = t[i + 4..].chars().next();
+        let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if edge(before) && edge(after) {
+            at = i;
+            break;
+        }
+    }
+    &t[..at]
 }
 
 /// The text after the `)` that closes the first `(` of an `if` line, trimmed.
@@ -245,6 +273,19 @@ pub struct EarlyExit {
     pub condition: String,
     /// 1-based line of the word that leaves.
     pub leaves: u32,
+    /// The line starts with `elif` or `else if`: the condition is read only when the branches
+    /// above it did not run.
+    pub chained: bool,
+}
+
+/// True for a line that starts with `elif` or `else if` (after a leading `}`).
+fn is_chained(text: &str) -> bool {
+    let t = text.trim().trim_start_matches('}').trim_start();
+    t.strip_prefix("elif")
+        .is_some_and(|r| r.starts_with([' ', '(', '\t']))
+        || t.strip_prefix("else")
+            .map(str::trim_start)
+            .is_some_and(|r| r.starts_with("if") && r[2..].starts_with([' ', '(', '\t']))
 }
 
 /// Where the condition of a one-line `if` ends: the first `: ` at bracket depth 0 and outside
@@ -339,6 +380,7 @@ pub fn early_exit_blocks(src: &str, line: u32, start: Option<u32>) -> Vec<EarlyE
                 line: f.line,
                 condition: condition_of(&f.text),
                 leaves: f.leaves?,
+                chained: is_chained(&f.text),
             })
         })
         .collect()
@@ -519,7 +561,8 @@ mod tests {
             [EarlyExit {
                 line: 2,
                 condition: "self.closing".to_owned(),
-                leaves: 4
+                leaves: 4,
+                chained: false
             }]
         );
         // The conditions of the block the line sits in are not early exits.
@@ -583,6 +626,35 @@ mod tests {
             (e[0].line, e[0].condition.as_str(), e[0].leaves),
             (4, "self.closing", 5)
         );
+        assert!(e[0].chained);
+        // A plain `if` is not chained; `else if` after a closing brace is.
+        let js = "function f(k) {\n  if (a) {\n    log();\n  } else if (b) {\n    return;\n  }\n  g(k);\n}\n";
+        let e = early_exit_blocks(js, 7, Some(1));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].chained);
+        let e = early_exit_blocks(
+            "def r(k):\n    if k:\n        return\n    del d[k]\n",
+            4,
+            Some(1),
+        );
+        assert!(!e[0].chained);
+    }
+
+    #[test]
+    fn a_braceless_if_line_is_read_with_its_comment_and_else_cut_off() {
+        // A ternary colon in the tail does not hide the leave.
+        let js = "function f(k) {\n  if (!ok) return a ? b : c;\n  g(k);\n}\n";
+        assert_eq!(early_exit_blocks(js, 3, Some(1)).len(), 1);
+        // An `else` branch or a comment holds the word, not the `if` body.
+        let js = "function f(k) {\n  if (x) log(); else return;\n  g(k);\n}\n";
+        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        let js = "function f(k) {\n  if (x) // return later\n  g(k);\n}\n";
+        assert!(early_exit_blocks(js, 3, Some(1)).is_empty());
+        // A private name is not a comment: the `return` after it still leaves.
+        let js = "function f(k) {\n  if (x) { this.#done = true; return; }\n  g(k);\n}\n";
+        assert_eq!(early_exit_blocks(js, 3, Some(1)).len(), 1);
+        let py = "def r(self, k):\n    if self.closing:  # return later\n        log()\n    del self._rows[k]\n";
+        assert!(early_exit_blocks(py, 4, Some(1)).is_empty());
     }
 
     #[test]

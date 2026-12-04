@@ -978,3 +978,26 @@ fn go_another_type_resetting_a_same_named_field_does_not_drop_the_field() {
     let src = format!("{GO_FEED}\nfunc (h *Feed) Reset() {{\n\th.subs = nil\n}}\n");
     assert!(entries(&[("feed/f.go", &src)], Runtime::Go).is_empty());
 }
+
+const BASE_ONLY: &str = "class Base:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n";
+
+#[test]
+fn python_a_subclass_method_is_not_another_owner() {
+    // A plain base name, a dotted one, and a keyword argument beside it.
+    for head in ["Sub(Base)", "Sub(mod.Base)", "Sub(Base, metaclass=Meta)"] {
+        let src = format!(
+            "{BASE_ONLY}\nclass {head}:\n    def reset(self):\n        self._items.clear()\n"
+        );
+        let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+        assert!(
+            !es.iter().any(|e| e.owner.contains("Base")),
+            "{head}: {es:?}"
+        );
+    }
+    // A class that is not a subclass of the owner is still another owner.
+    let src = format!(
+        "{BASE_ONLY}\nclass Other(Thing):\n    def reset(self):\n        self._items.clear()\n"
+    );
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(es.iter().any(|e| e.owner.contains("Base")), "{es:?}");
+}

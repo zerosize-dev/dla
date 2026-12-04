@@ -866,8 +866,14 @@ pub fn add_ways_out(project: &Path, rt: dla_core::runtime::Runtime, targets: &mu
                         break 'skipped;
                     }
                     let l = format!(
-                        "skipped: the remover at {file}:{line} is not reached when `{}` (leaves at line {})",
-                        e.condition, e.leaves
+                        "skipped: the remover at {file}:{line} is not reached when `{}`{} (leaves at line {})",
+                        e.condition,
+                        if e.chained {
+                            " and the branches above it did not run"
+                        } else {
+                            ""
+                        },
+                        e.leaves
                     );
                     if !out.contains(&l) {
                         out.push(l);
@@ -2280,6 +2286,25 @@ mod tests {
         assert_eq!(
             w,
             ["ends without a remover: Table.cancel (t.py:14) (calls matched by name, 3 deep)"],
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_line_for_an_elif_says_the_branches_above_did_not_run() {
+        let src = "class Table:\n    def add(self, k, v):\n        self._rows[k] = v\n\n    def release(self, k):\n        if self.a:\n            log()\n        elif self.closing:\n            return\n        del self._rows[k]\n";
+        let w = ways_of(
+            "t.py",
+            src,
+            dla_core::runtime::Runtime::Python,
+            "t.py:3",
+            &["t.py:10"],
+        );
+        assert_eq!(
+            w,
+            [
+                "skipped: the remover at t.py:10 is not reached when `self.closing` and the branches above it did not run (leaves at line 9)"
+            ],
             "{w:?}"
         );
     }

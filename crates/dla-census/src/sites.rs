@@ -1454,9 +1454,10 @@ pub fn analyse(raws: &[Raw], usages: &[Usage], files: &[SourceFile]) -> Vec<Opti
 }
 
 /// Python: true when the innermost named, non-literal frame belongs to a class other than the
-/// owner and does not name the owner as a direct base. A site outside any class or method is not. Go needs no such rule: `credible` already
-/// refuses a method of another receiver type (and without setting `dropped` it would matter
-/// only for a parameter of the owner type, which is a real site).
+/// owner and does not name the owner as a direct base. A site outside any class or method is
+/// not. Go needs no such rule: `credible` already refuses a method of another receiver type
+/// (and without setting `dropped` it would matter only for a parameter of the owner type, which
+/// is a real site).
 fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
     if fam != Fam::Python {
         return false;

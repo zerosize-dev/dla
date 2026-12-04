@@ -2441,6 +2441,30 @@ mod tests {
         // A series that was not stopped keeps the other text.
         let v = flat_with_threads(&s, &m, &[]);
         assert!(v.detail.contains("counted no unit threads"), "{}", v.detail);
+        // The trend path hands the short count in: the shortness demotion runs first, the series
+        // reads unknown with the shortened detail and no thread text, and the target keeps waiting.
+        let v = verdicts_lim(
+            &s,
+            &m,
+            vec![Col::gauge("probe:a.CACHE", &[1.0; 9])],
+            |c| tie(c, 1),
+            Some((12, 8)),
+            &[&stopped],
+        )
+        .remove(0);
+        assert_eq!(v.verdict, Verdict::Unknown, "{v:?}");
+        assert!(!v.threads_missed, "{v:?}");
+        assert!(v.detail.contains("series SHORTENED"), "{}", v.detail);
+        assert!(
+            !v.detail.contains("ended early before the thread"),
+            "{}",
+            v.detail
+        );
+        assert!(
+            !v.detail.contains("counted no unit threads"),
+            "{}",
+            v.detail
+        );
     }
 
     #[test]
