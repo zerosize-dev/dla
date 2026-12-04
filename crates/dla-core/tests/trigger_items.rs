@@ -64,6 +64,8 @@ fn ran(dir: &Path, series: &str, h: &str, digest: &str, verdict: Verdict) {
         thresholds: dla_stats::GateThresholds::default(),
         columns: vec![],
         targets: vec![TargetVerdict {
+            undone: false,
+            threads_missed: false,
             finding: FindingId::new(1),
             verdict,
             column: None,

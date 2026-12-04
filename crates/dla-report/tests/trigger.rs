@@ -110,6 +110,8 @@ impl Run {
             targets: verdicts
                 .iter()
                 .map(|(n, v)| TargetVerdict {
+                    undone: false,
+                    threads_missed: false,
                     finding: FindingId::new(*n),
                     verdict: *v,
                     column: None,

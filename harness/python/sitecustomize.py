@@ -40,6 +40,7 @@ except BaseException:  # a broken stdlib must not stop the target
     _re = None
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_AGENT_FILE = os.path.realpath(__file__)
 _T0 = time.monotonic()
 _MAX_OBJECTS = 2_000_000
 _COVERAGE_CAP = 20000
@@ -2194,7 +2195,7 @@ def _freeze_record(rec, limitations):
 
 _BLOCKS_SITES_CAP = 5000  # sites kept per checkpoint (the largest counts), so memory stays bounded
 _BLOCKS_TEST_DIRS = frozenset(("test", "tests", "__tests__", "__mocks__", "testing", "spec", "specs"))
-_blocks = {"own": {}, "files": {}}  # file name -> answer caches: they fill once
+_blocks = {"own": {}, "files": {}, "agent": {}}  # file name -> answer caches: they fill once
 # The drivers the harness writes: the generic hook driver and the pytest loop (the project's own tests).
 _DRIVER_FILES = ("dla_harness.py", "dla_pytest_loop.py")
 
@@ -2257,6 +2258,18 @@ def _source_rel(filename):
     return out
 
 
+def _agent_made(filename):
+    """True when `filename` is this file: a block whose innermost frame is here was made by the
+    agent's own code (the line counter's numbers, the notes it keeps), not by the project line
+    below it."""
+    got = _blocks["agent"].get(filename)
+    if got is None:
+        got = (not filename.startswith("<")) and os.path.realpath(filename) == _AGENT_FILE
+        if len(_blocks["agent"]) < 20000:
+            _blocks["agent"][filename] = got
+    return got
+
+
 def _block_file(filename):
     """The project-relative path of `filename` when blocks made there count, else None."""
     rel = _project_rel(filename) or _source_rel(filename)
@@ -2267,10 +2280,14 @@ def _block_file(filename):
 
 def _block_site(traceback):
     """The `file:line` site of a block: the first frame of its tracemalloc traceback, from the
-    innermost outward, that lies in the project (see `_block_file`), else None."""
+    innermost outward, that lies in the project (see `_block_file`), else None. A block the agent
+    made itself (`_agent_made` of its innermost frame) has no site."""
     files = _blocks["files"]  # file name -> counting path or None, kept across checkpoints
     # tracemalloc lists the oldest frame first; indexing is several times faster than `reversed()`
-    for index in range(len(traceback) - 1, -1, -1):
+    last = len(traceback) - 1
+    if last >= 0 and _agent_made(traceback[last].filename):
+        return None
+    for index in range(last, -1, -1):
         frame = traceback[index]
         name = frame.filename
         rel = files.get(name, 0)
@@ -2577,6 +2594,8 @@ def _raw_site(frames):
     """The site of a block from the raw frames `tracemalloc` keeps for it (innermost first, each
     `(file name, line)`): the same rule as `_block_site`, without a `Traceback` object."""
     files = _blocks["files"]
+    if frames and _agent_made(frames[0][0]):
+        return None
     for frame in frames:
         name = frame[0]
         rel = files.get(name, 0)

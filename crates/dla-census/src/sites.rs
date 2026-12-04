@@ -78,6 +78,8 @@ struct Frame {
     recv: Option<String>,
     recv_type: Option<String>,
     class: Option<String>,
+    /// Python: the base names in the class line (`mod.Base` gives `Base`).
+    bases: Vec<String>,
     /// Java: `public` or `protected` (or a member of an interface), and every class around
     /// it is as well.
     public: bool,
@@ -404,6 +406,26 @@ fn py_frame(n: Node<'_>, src: &str) -> Option<Frame> {
             .child_by_field_name("name")
             .map(|x| text(x, src).to_owned());
         f.private_class = f.class.as_deref().is_some_and(|c| c.starts_with('_'));
+        if let Some(sup) = c.child_by_field_name("superclasses") {
+            let mut w = sup.walk();
+            for b in sup.named_children(&mut w) {
+                // `Base[T]` is read as `Base`, `mod.Base[T]` as `Base`.
+                let b = if b.kind() == "subscript" {
+                    b.child_by_field_name("value").unwrap_or(b)
+                } else {
+                    b
+                };
+                match b.kind() {
+                    "identifier" => f.bases.push(text(b, src).to_owned()),
+                    "attribute" => {
+                        if let Some(a) = b.child_by_field_name("attribute") {
+                            f.bases.push(text(a, src).to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Some(f)
 }
@@ -1437,6 +1459,24 @@ pub fn analyse(raws: &[Raw], usages: &[Usage], files: &[SourceFile]) -> Vec<Opti
         .collect()
 }
 
+/// Python: true when the innermost named, non-literal frame belongs to a class other than the
+/// owner and does not name the owner as a direct base. A site outside any class or method is
+/// not. Go needs no such rule: `credible` already refuses a method of another receiver type
+/// (and without setting `dropped` it would matter only for a parameter of the owner type, which
+/// is a real site).
+fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
+    if fam != Fam::Python {
+        return false;
+    }
+    let Some(owner) = owner else { return false };
+    let Some(f) = chain.iter().rev().find(|f| !f.lit && f.name.is_some()) else {
+        return false;
+    };
+    f.class
+        .as_deref()
+        .is_some_and(|c| c != owner && !f.bases.iter().any(|b| b == owner))
+}
+
 fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis> {
     let fc = proj.file(&raw.file)?;
     let fam = fc.fam;
@@ -1455,6 +1495,7 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
     let decl = classify_decl(fc, raw, &name, &dtext, &longtext);
     let life = lifetime_of(raw);
     facts.lifetime = Some(life);
+    facts.owner_ordinary = raw.ordinary;
     facts.private = Some(decl.private);
     facts.unit = unit;
     facts.bound = Some(decl.bound);
@@ -1548,6 +1589,11 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
         let Some(sfc) = proj.file(rel) else { continue };
         let stmt = sfc.statement(line);
         let chain = sfc.chain(line);
+        // An ordinary field is named by its own class only: a method of another class (or
+        // another receiver type) that touches a same-named attribute is not a site of it.
+        if raw.ordinary && another_owner(fam, &chain, owner_ty.as_deref()) {
+            continue;
+        }
         if !credible(&chain, &stmt, sfc) {
             dropped = true;
             continue;

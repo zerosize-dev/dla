@@ -224,6 +224,72 @@ pub struct TargetVerdict {
     /// verdict `writer_not_executed` (empty for any other).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writers: Vec<WriterCount>,
+    /// True when the adding lines and the remover lines of the target were all counted and the
+    /// removers ran at least as often as the adders did: the unit took only paths that remove, so
+    /// a flat holder says nothing (see [`UNDONE_TEXT`]). Read as a miss by the queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
+    /// True when a second look of a holder kept per thread read `constant` and the threads it
+    /// ran on do not show a reused thread (see [`threads_miss_text`]). Read as a miss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub threads_missed: bool,
+}
+
+/// The sentence a verdict gets when every add of the unit was undone.
+pub const UNDONE_TEXT: &str = "every add was undone: the unit took only paths that remove; take a way out listed under the target in some units";
+
+/// The counts sentence of a detail: `adders ran {a} times, removers {r} times`.
+pub fn counts_text(adders: u64, removers: u64) -> String {
+    format!("adders ran {adders} times, removers {removers} times")
+}
+
+/// Reads the two counts back from a detail that has [`counts_text`].
+pub fn counts_of(detail: &str) -> Option<(u64, u64)> {
+    let rest = detail.split_once("adders ran ")?.1;
+    let (a, rest) = rest.split_once(" times, removers ")?;
+    let r = rest.split_once(" times")?.0;
+    Some((a.trim().parse().ok()?, r.trim().parse().ok()?))
+}
+
+/// How a driver of `runtime` spells the thread helper: Python `dla_on("pool")` and
+/// `dla_on("fresh")`, the others `on("pool")` and `on("shared")`.
+fn thread_helper_names(runtime: crate::runtime::Runtime) -> (&'static str, &'static str) {
+    if runtime == crate::runtime::Runtime::Python {
+        (r#"dla_on("pool") and dla_on("fresh")"#, "dla_on(...)")
+    } else {
+        (r#"on("pool") and on("shared")"#, "on(...)")
+    }
+}
+
+/// The detail of a second look of a holder kept per thread that ran no unit on a reused thread.
+pub fn threads_miss_text(tasks: u64, distinct: u64, runtime: crate::runtime::Runtime) -> String {
+    let (route, _) = thread_helper_names(runtime);
+    format!(
+        "no thread was reused: the units ran {tasks} tasks on {distinct} threads; route the unit through {route}"
+    )
+}
+
+/// The detail when a JVM or Python second look of such a holder counted no threads at all.
+pub fn threads_none_text(runtime: crate::runtime::Runtime) -> String {
+    let (route, any) = thread_helper_names(runtime);
+    format!(
+        "no thread was reused: the run counted no unit threads; the helper {any} is how the tool counts threads; route the unit through {route}"
+    )
+}
+
+/// The detail when a JVM or Python second look of such a holder counted no threads because its
+/// series ended early, before the last round wrote the thread counts.
+pub fn threads_early_text(runtime: crate::runtime::Runtime) -> String {
+    let (route, any) = thread_helper_names(runtime);
+    format!(
+        "no thread was reused: the series ended early before the thread counts were written; the helper {any} is how the tool counts threads; route the unit through {route} and keep the unit short enough for the series to reach its last round"
+    )
+}
+
+/// True when the threads a second look ran on show a reused thread: at least two threads, and a
+/// tenth of the tasks or more on a thread that had already run one.
+pub fn threads_reused(tasks: u64, distinct: u64, reused: u64) -> bool {
+    distinct >= 2 && reused.saturating_mul(10) >= tasks
 }
 
 /// How often one writer line ran in a coverage run.

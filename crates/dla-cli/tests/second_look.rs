@@ -258,7 +258,7 @@ fn one_flat_run_gets_a_second_look_with_a_different_driver_while_budget_lasts() 
         "    # first\n    pass",
         // One unit in sixteen reaches the writer: the heap it leaves stays under the floor below
         // which a heap residual demands a capture (64 KiB over the series).
-        "    # second look\n    if i % 16 == 0:\n        _state['m1'].put_1(key)\n    pass",
+        "    # second look\n    if i % 16 == 0:\n        dla_on('pool', lambda: _state['m1'].put_1(key))\n    pass",
     );
     fs::write(&p, &unit).unwrap();
     let o = r.run(&["harness", "run", "H2", "--mode", "both"]);
@@ -361,6 +361,17 @@ fn one_flat_run_gets_a_second_look_with_a_different_driver_while_budget_lasts() 
         trend["choices"], "the units took 36 combinations of 3 choices",
         "{trend}"
     );
+    // The thread helper's counts ride on the record the way the choices line does: in the run
+    // summary and in the trend (tasks on a pool of 4 threads: every task past the 4th is a reuse).
+    let t = &ran["summary"]["unit_threads"];
+    let (tasks, distinct, reused) = (
+        t["tasks"].as_u64().unwrap(),
+        t["distinct"].as_u64().unwrap(),
+        t["reused"].as_u64().unwrap(),
+    );
+    assert!(tasks >= 1 && (1..=4).contains(&distinct), "{ran}");
+    assert_eq!(reused, tasks - distinct, "{ran}");
+    assert_eq!(trend["unit_threads"], *t, "{trend}");
     assert_eq!(
         trend["slots_given_up"].as_array().unwrap().len(),
         2,

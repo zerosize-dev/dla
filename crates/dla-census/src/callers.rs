@@ -105,6 +105,11 @@ pub struct Call {
     pub guards: Vec<String>,
 }
 
+/// The directory of a project-relative file: everything before the last `/`, empty for the root.
+pub fn dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
 /// A function definition with its extent, for finding the function around a line.
 #[derive(Debug, Clone)]
 struct Def {
@@ -796,8 +801,21 @@ impl Index {
 
     /// Reads the calls of every non-test file of a supported language.
     pub fn build(files: &[SourceFile]) -> Self {
+        Self::build_where(files, |_| true)
+    }
+
+    /// [`Self::build`] for the files whose directory (project-relative, `/` separated, empty for
+    /// the root) is in `dirs`.
+    pub fn build_in(files: &[SourceFile], dirs: &BTreeSet<String>) -> Self {
+        Self::build_where(files, |f| dirs.contains(dir_of(&f.rel)))
+    }
+
+    fn build_where(files: &[SourceFile], keep: impl Fn(&SourceFile) -> bool) -> Self {
         let mut ix = Self::default();
-        for f in files.iter().filter(|f| !f.is_test && supported(f.lang)) {
+        for f in files
+            .iter()
+            .filter(|f| !f.is_test && supported(f.lang) && keep(f))
+        {
             let facts = read_file(f);
             let fi = ix.files.len();
             for (ci, c) in facts.calls.iter().enumerate() {
@@ -807,6 +825,67 @@ impl Index {
             ix.files.push(facts);
         }
         ix
+    }
+
+    /// The functions defined in the files of the directories `dirs` (see [`Self::build_in`]),
+    /// in file order and then line order.
+    pub fn functions_in(&self, dirs: &BTreeSet<String>) -> Vec<Func> {
+        self.files
+            .iter()
+            .filter(|f| dirs.contains(dir_of(&f.rel)))
+            .flat_map(|f| f.defs.iter().map(|d| d.func.clone()))
+            .collect()
+    }
+
+    /// The names of the calls on `line` of `file`, in the order read.
+    pub fn call_names_on(&self, file: &str, line: usize) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|f| f.rel == file)
+            .flat_map(|f| f.calls.iter())
+            .filter(|c| c.line == line)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// True when `from`, or a function it calls, or one of those, up to `depth` calls deep, makes
+    /// a call whose name is in `names`. Calls are matched to functions by name only, so a name
+    /// that two functions share follows both. `depth` 1 reads the calls of `from` itself.
+    pub fn reaches(&self, from: &Func, names: &BTreeSet<String>, depth: usize) -> bool {
+        let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+        seen.insert((from.file.clone(), from.line));
+        let mut frontier = vec![from.clone()];
+        for _ in 0..depth {
+            let mut next: Vec<Func> = Vec::new();
+            for f in &frontier {
+                let calls = self
+                    .files
+                    .iter()
+                    .filter(|x| x.rel == f.file)
+                    .flat_map(|x| x.calls.iter())
+                    .filter(|c| c.caller.line == f.line && c.caller.name == f.name);
+                for c in calls {
+                    if names.contains(&c.name) {
+                        return true;
+                    }
+                    for d in self
+                        .files
+                        .iter()
+                        .flat_map(|x| x.defs.iter())
+                        .filter(|d| d.func.call_name() == c.name)
+                    {
+                        if seen.insert((d.func.file.clone(), d.func.line)) {
+                            next.push(d.func.clone());
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        false
     }
 
     /// Number of files read.

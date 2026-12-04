@@ -335,7 +335,19 @@ fn a_missed_target_gets_a_focus_harness_and_is_given_up_only_by_the_rule() {
     }
     assert!(!block.contains("A target whose code does not run in this harness comes back"));
     // Round AD: the old sentence that sent a target "that needs a peer" to env_unavailable is gone.
-    assert!(!block.contains("a peer"), "{block}");
+    // Round AE: the `Ways out:` line of every block names "a peer that goes away" as one way to
+    // end an object's life, so that line is left out of this check; no other line may say it.
+    assert!(
+        block
+            .lines()
+            .filter(|l| !l.contains("Ways out:"))
+            .all(|l| !l.contains("a peer")),
+        "{block}"
+    );
+    assert!(
+        block.contains("Ways out: a unit covers the life"),
+        "{block}"
+    );
     let _ = &ids;
 
     // The focus harness misses again with another driver: one focused harness and two

@@ -3124,6 +3124,12 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             .collect();
         targets::add_writer_gaps(&ctx.project, rt, &mut described, &misses, &holds);
     }
+    // The lines about the endings of an object's life that skip a remover go into the block of
+    // a driver (not an entry-path block, which has its own rules, nor a command harness, which
+    // has no block).
+    if !manifest.is_entry_path() && driver_info.as_ref().is_some_and(|i| !i.edit.is_empty()) {
+        targets::add_ways_out(&ctx.project, rt, &mut described);
+    }
     if manifest.is_entry_path() {
         targets::add_entry_facts(&ctx.project, rt, &mut described);
         write(

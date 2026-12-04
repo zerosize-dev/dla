@@ -414,6 +414,14 @@
           "description": "The finding.",
           "$ref": "#/$defs/FindingId"
         },
+        "threads_missed": {
+          "description": "True when a second look of a holder kept per thread read `constant` and the threads it\nran on do not show a reused thread (see [`threads_miss_text`]). Read as a miss.",
+          "type": "boolean"
+        },
+        "undone": {
+          "description": "True when the adding lines and the remover lines of the target were all counted and the\nremovers ran at least as often as the adders did: the unit took only paths that remove, so\na flat holder says nothing (see [`UNDONE_TEXT`]). Read as a miss by the queue.",
+          "type": "boolean"
+        },
         "verdict": {
           "description": "The verdict.",
           "$ref": "#/$defs/Verdict"

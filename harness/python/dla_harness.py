@@ -102,6 +102,91 @@ def _choices_note(done):
     return f"the units took {took} combinations of {slots} choices{more}"
 
 
+import itertools as _itertools  # noqa: E402
+import queue as _queue  # noqa: E402
+import threading as _threading  # noqa: E402
+
+_ON_POOL_SIZE = 4
+_ON_LOCK = _threading.Lock()
+_ON_LOCAL = _threading.local()
+_ON_NUMBERS = _itertools.count(1)
+_ON_SEEN = set()  # the numbers of the threads that ran a task (a number is never reused, a thread id can be)
+_ON_STATS = {"tasks": 0, "reused": 0}
+_ON_POOL = []
+_ON_NEXT = [0]
+
+
+def _on_record():
+    num = getattr(_ON_LOCAL, "num", None)
+    if num is None:
+        num = next(_ON_NUMBERS)
+        _ON_LOCAL.num = num
+    with _ON_LOCK:
+        _ON_STATS["tasks"] += 1
+        if num in _ON_SEEN:
+            _ON_STATS["reused"] += 1
+        _ON_SEEN.add(num)
+
+
+def _on_run(fn, out, done):
+    try:
+        _on_record()
+        out.append((True, fn()))
+    except BaseException as exc:
+        out.append((False, exc))
+    finally:
+        done.set()
+
+
+def _on_pool_worker(box):
+    while True:
+        box.get()()
+
+
+def _on_pool_box():
+    with _ON_LOCK:
+        if not _ON_POOL:
+            for _ in range(_ON_POOL_SIZE):
+                box = _queue.SimpleQueue()
+                _threading.Thread(target=_on_pool_worker, args=(box,), name="dla-on-pool", daemon=True).start()
+                _ON_POOL.append(box)
+        box = _ON_POOL[_ON_NEXT[0] % _ON_POOL_SIZE]
+        _ON_NEXT[0] += 1
+        return box
+
+
+def dla_on(where, fn):
+    """Run `fn()` on the threads `where` names, wait for it (the unit stays one unit) and return its
+    result or re-raise its error. The tool counts the tasks and the threads they ran on.
+
+    `where`: "caller" (this thread), "pool" (a fixed pool of 4 threads kept across units, used in
+    turn), "shared" (the same as "pool" in Python), "fresh" (a new thread that ends, joined).
+    """
+    out = []
+    done = _threading.Event()
+    if where == "caller":
+        _on_run(fn, out, done)
+    elif where in ("pool", "shared"):
+        _on_pool_box().put(lambda: _on_run(fn, out, done))
+    elif where == "fresh":
+        _threading.Thread(target=_on_run, args=(fn, out, done), name="dla-on-fresh", daemon=True).start()
+    else:
+        raise ValueError(f"dla_on: where is caller, pool, shared or fresh, not {where!r}")
+    done.wait()
+    ok, value = out[0]
+    if not ok:
+        raise value
+    return value
+
+
+def _threads_note():
+    with _ON_LOCK:
+        tasks, reused, distinct = _ON_STATS["tasks"], _ON_STATS["reused"], len(_ON_SEEN)
+    if tasks == 0:
+        return None
+    return f"the units ran {tasks} tasks on {distinct} threads, {reused} on a reused thread"
+
+
 # DLA-CHOICE-END
 
 
@@ -109,6 +194,7 @@ def unit(i, key):
     """One unit of work for `key` (i is the 1-based unit number)."""
     # Choices: `dla_choice(key, slot, n)` is choice number `slot` of `n` options, taken from the digits of `key` in mixed radix (all combinations of the slots occur within n1*n2*... keys).
     # Write the unit as choices (depth, which object gets the ending call, when intermediates are released, the order of releases, success or failure), not as one fixed sequence.
+    # Targets kept per thread: run the unit's work through dla_on("caller" | "pool" | "shared" | "fresh", fn); the tool counts the tasks, the threads and the tasks on a reused thread.
     # Per-connection targets: vary the connection with dla_choice (long-lived pair, short pair closed, short pair dropped).
     # DLA-HOOK unit: perform exactly one unit of the workload for this key (derive request ids/names/payloads from key so a repeated key reproduces an earlier request)
     raise NotImplementedError("DLA-HOOK unit has not been filled in")
@@ -164,6 +250,8 @@ def main():
             if n == min(MIN_STEP, STEP):
                 fit(round_no, n)
         if round_no == total and (line := _choices_note(done)):
+            dla.note(line)
+        if round_no == total and (line := _threads_note()):
             dla.note(line)
         if dla.checkpoint(done, last=round_no == total) and round_no < total:
             # The agent took the last checkpoint and the retention record here: the time left would not

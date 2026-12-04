@@ -151,6 +151,8 @@ fn run_with(column: Option<ColumnTrend>) -> (R, String) {
         thresholds: GateThresholds::default(),
         columns: column.into_iter().collect(),
         targets: vec![TargetVerdict {
+            undone: false,
+            threads_missed: false,
             finding: f1.parse::<FindingId>().unwrap(),
             verdict: Verdict::Executed,
             column: None,
@@ -286,6 +288,8 @@ fn holder_not_measured_by(h1_finding: Option<&str>, detail: &str) -> String {
     let (r, f1) = run_with(None);
     let id: FindingId = f1.parse().unwrap();
     let verdict = |v: Verdict| TargetVerdict {
+        undone: false,
+        threads_missed: false,
         finding: id.clone(),
         verdict: v,
         column: None,

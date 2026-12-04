@@ -745,3 +745,301 @@ fn a_site_the_credibility_rule_drops_keeps_a_replaced_holder_ranked() {
     let es = entries(&[("pkg/a.py", a)], Runtime::Python);
     assert!(!entry(&es, "Log.items").facts.aliased);
 }
+
+/// Entries of a census whose findings and annotations are read back from the ledger: the
+/// tier and the eligibility the queue reads.
+fn ranked_rows(files: &[(&str, &str)], rt: Runtime) -> Vec<(String, bool, u8)> {
+    let (_d, ctx) = project(files);
+    census(&ctx, rt).unwrap();
+    let ledger = ctx.ledger().unwrap();
+    ledger
+        .findings()
+        .map(|f| {
+            let a = ledger.annotation(&f.id);
+            let tier = dla_core::rank::tier(f, a);
+            assert!(dla_core::rank::eligible_tier(tier) || tier > 4, "{tier}");
+            (
+                f.owner.clone().unwrap_or_default(),
+                a.is_some_and(|a| a.facts.owner_ordinary),
+                tier,
+            )
+        })
+        .collect()
+}
+
+const SINK: &str = "class Sink:\n    def __init__(self):\n        self._rows = []\n\n    def put(self, x):\n        self._rows.append(x)\n";
+
+#[test]
+fn a_private_class_is_a_name_and_its_grown_field_is_listed() {
+    // `_Impl` does not end in a long-lived word; the module-level `_G = _Impl()` names it.
+    let src = "class _Impl:\n    def __init__(self):\n        self._items = []\n\n    def grow(self, x):\n        self._items.append(x)\n\n_G = _Impl()\n";
+    let es = entries(&[("pkg/i.py", src)], Runtime::Python);
+    let e = entry(&es, "_Impl._items");
+    // The class is long-lived through the module-level instance: not an ordinary row.
+    assert!(!e.facts.owner_ordinary, "{e:?}");
+}
+
+#[test]
+fn a_class_that_callers_build_lists_its_field_a_public_method_grows() {
+    let es = entries(&[("pkg/s.py", SINK)], Runtime::Python);
+    assert_eq!(es.len(), 1, "{es:?}");
+    let e = &es[0];
+    assert_eq!(e.owner, "pkg.s.Sink._rows");
+    assert!(e.facts.owner_ordinary);
+    assert_eq!(e.writers, ["pkg/s.py:6"]);
+    let rows = ranked_rows(&[("pkg/s.py", SINK)], Runtime::Python);
+    assert_eq!(rows, [("pkg.s.Sink._rows".to_owned(), true, 2)]);
+}
+
+#[test]
+fn a_field_that_a_method_empties_is_not_listed() {
+    let src = format!("{SINK}\n    def clear(self):\n        self._rows.clear()\n");
+    assert!(entries(&[("pkg/s.py", &src)], Runtime::Python).is_empty());
+    // A reset by assignment outside the constructor is a remover too.
+    let src = format!("{SINK}\n    def reset(self):\n        self._rows = []\n");
+    assert!(entries(&[("pkg/s.py", &src)], Runtime::Python).is_empty());
+}
+
+#[test]
+fn a_field_grown_only_in_the_constructor_is_not_listed() {
+    let src = "class Sink:\n    def __init__(self):\n        self._rows = []\n        self._rows.append(0)\n        self._rows[1] = 2\n\n    def size(self):\n        return len(self._rows)\n";
+    assert!(entries(&[("pkg/s.py", src)], Runtime::Python).is_empty());
+}
+
+#[test]
+fn a_keyed_write_in_a_method_grows_the_field() {
+    let src = "class Sink:\n    def __init__(self):\n        self._rows = {}\n\n    def put(self, k, v):\n        self._rows[k] = v\n";
+    let es = entries(&[("pkg/s.py", src)], Runtime::Python);
+    assert_eq!(es.len(), 1, "{es:?}");
+    assert!(es[0].facts.owner_ordinary);
+}
+
+#[test]
+fn a_dataclass_field_a_method_grows_is_listed() {
+    let src = "from dataclasses import dataclass, field\n\n@dataclass\nclass Sink:\n    rows: list = field(default_factory=list)\n\n    def put(self, x):\n        self.rows.append(x)\n";
+    let es = entries(&[("pkg/s.py", src)], Runtime::Python);
+    assert_eq!(es.len(), 1, "{es:?}");
+    assert!(es[0].facts.owner_ordinary);
+}
+
+/// A `Sink` class number `i` with its own field name (one file's names are matched together),
+/// followed by `extra` methods.
+fn sink(i: usize, extra: &str) -> String {
+    format!(
+        "{}{extra}",
+        SINK.replace("Sink", &format!("Sink{i}"))
+            .replace("_rows", &format!("_rows{i}"))
+    )
+}
+
+#[test]
+fn at_most_forty_fields_of_ordinary_classes_are_kept() {
+    let mut src = String::new();
+    for i in 0..60 {
+        src.push_str(&sink(i, ""));
+        src.push('\n');
+    }
+    let es = entries(&[("pkg/s.py", &src)], Runtime::Python);
+    assert_eq!(es.len(), 40);
+    assert!(es.iter().all(|e| e.facts.owner_ordinary));
+}
+
+#[test]
+fn the_forty_kept_are_the_ones_with_most_adding_functions_then_site_order() {
+    let mut src = String::new();
+    for i in 0..45 {
+        // The last class has three adding methods: it is kept though it comes last.
+        let extra = if i == 44 {
+            "\n    def put2(self, x):\n        self._rows44.append(x)\n\n    def put3(self, x):\n        self._rows44.append(x)\n"
+        } else {
+            ""
+        };
+        src.push_str(&sink(i, extra));
+        src.push('\n');
+    }
+    let es = entries(&[("pkg/s.py", &src)], Runtime::Python);
+    assert_eq!(es.len(), 40);
+    assert!(
+        es.iter().any(|e| e.owner.ends_with("Sink44._rows44")),
+        "{:?}",
+        es.iter()
+            .map(|e| (&e.owner, &e.writers))
+            .collect::<Vec<_>>()
+    );
+    // The others are the first in site order.
+    assert!(es.iter().any(|e| e.owner.ends_with("Sink38._rows38")));
+    assert!(!es.iter().any(|e| e.owner.ends_with("Sink39._rows39")));
+}
+
+#[test]
+fn at_most_a_hundred_and_twenty_ordinary_fields_are_read_before_their_sites_are_searched() {
+    let mut src = String::new();
+    for i in 0..130 {
+        // The last class has the most adding methods: it would lead the kept ones if it were read.
+        let extra = if i == 129 {
+            "\n    def put2(self, x):\n        self._rows129.append(x)\n\n    def put3(self, x):\n        self._rows129.append(x)\n"
+        } else {
+            ""
+        };
+        src.push_str(&sink(i, extra));
+        src.push('\n');
+    }
+    let es = entries(&[("pkg/s.py", &src)], Runtime::Python);
+    assert_eq!(es.len(), 40);
+    assert!(!es.iter().any(|e| e.owner.ends_with("Sink129._rows129")));
+}
+
+const GO_FEED: &str = "package feed\n\ntype Feed struct {\n\tsubs []int\n}\n\nfunc (h *Feed) Add(x int) {\n\th.subs = append(h.subs, x)\n}\n";
+
+#[test]
+fn go_a_field_a_method_grows_is_listed_and_a_reset_removes_it() {
+    let es = entries(&[("feed/f.go", GO_FEED)], Runtime::Go);
+    assert_eq!(es.len(), 1, "{es:?}");
+    assert!(es[0].owner.ends_with("Feed.subs"), "{es:?}");
+    assert!(es[0].facts.owner_ordinary);
+    let src = format!("{GO_FEED}\nfunc (h *Feed) Reset() {{\n\th.subs = nil\n}}\n");
+    assert!(entries(&[("feed/f.go", &src)], Runtime::Go).is_empty());
+    // A field no method grows is not listed.
+    let src = "package feed\n\ntype Feed struct {\n\tsubs []int\n}\n\nfunc (h *Feed) Len() int {\n\treturn len(h.subs)\n}\n";
+    assert!(entries(&[("feed/f.go", src)], Runtime::Go).is_empty());
+}
+
+#[test]
+fn go_a_keyed_write_in_a_method_in_another_file_grows_the_field() {
+    let a = "package feed\n\ntype Feed struct {\n\tby map[string]int\n}\n";
+    let b = "package feed\n\nfunc (h *Feed) Put(k string) {\n\th.by[k] = 1\n}\n";
+    let es = entries(&[("feed/a.go", a), ("feed/b.go", b)], Runtime::Go);
+    assert_eq!(es.len(), 1, "{es:?}");
+    assert!(es[0].facts.owner_ordinary);
+}
+
+const RUST_SINK: &str = "pub struct Sink {\n    rows: Vec<u8>,\n}\n\nimpl Sink {\n    pub fn new() -> Self {\n        Sink { rows: Vec::new() }\n    }\n\n    pub fn put(&mut self, x: u8) {\n        self.rows.push(x);\n    }\n}\n";
+
+#[test]
+fn rust_a_field_a_method_pushes_to_is_listed() {
+    let es = entries(&[("src/s.rs", RUST_SINK)], Runtime::Rust);
+    assert_eq!(es.len(), 1, "{es:?}");
+    assert!(es[0].facts.owner_ordinary);
+    assert_eq!(es[0].writers.len(), 1, "{es:?}");
+    // The same push in `new` or `default` is the constructor filling it: not listed.
+    for ctor in ["new", "default"] {
+        let src = format!(
+            "pub struct Sink {{\n    rows: Vec<u8>,\n}}\n\nimpl Sink {{\n    pub fn {ctor}(&mut self) {{\n        self.rows.push(1);\n    }}\n}}\n"
+        );
+        assert!(
+            entries(&[("src/s.rs", &src)], Runtime::Rust).is_empty(),
+            "{ctor}"
+        );
+    }
+    // The same body in a method named `add` is listed: the constructor guard separates them.
+    let src = "pub struct Sink {\n    rows: Vec<u8>,\n}\n\nimpl Sink {\n    pub fn add(&mut self) {\n        self.rows.push(1);\n    }\n}\n";
+    let es = entries(&[("src/s.rs", src)], Runtime::Rust);
+    assert_eq!(es.len(), 1, "{es:?}");
+}
+
+#[test]
+fn rust_a_field_a_method_empties_is_not_listed() {
+    let src = RUST_SINK.replace(
+        "        self.rows.push(x);\n    }\n",
+        "        self.rows.push(x);\n    }\n\n    pub fn clear(&mut self) {\n        self.rows.clear();\n    }\n",
+    );
+    assert!(entries(&[("src/s.rs", &src)], Runtime::Rust).is_empty());
+}
+
+const TWO_CLASSES: &str = "class Feed:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n\nclass Cache:\n    def __init__(self):\n        self._items = []\n\n    def close(self):\n        self._items.clear()\n";
+
+#[test]
+fn python_another_class_clearing_a_same_named_attribute_does_not_drop_the_field() {
+    let es = entries(&[("pkg/t.py", TWO_CLASSES)], Runtime::Python);
+    let e = entry(&es, "Feed._items");
+    assert!(e.facts.owner_ordinary, "{e:?}");
+    assert_eq!(e.writers.len(), 1, "{e:?}");
+    // Without `Feed.add` nothing grows `Feed._items`: nothing is listed for it.
+    let src = TWO_CLASSES.replace("self._items.append(x)", "return len(self._items)");
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.contains("Feed")), "{es:?}");
+    // A remover inside `Feed` itself still drops it.
+    let src = TWO_CLASSES.replace(
+        "class Cache:",
+        "    def close(self):\n        self._items.clear()\n\nclass Cache:",
+    );
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.contains("Feed")), "{es:?}");
+}
+
+#[test]
+fn go_another_type_resetting_a_same_named_field_does_not_drop_the_field() {
+    let src = format!(
+        "{GO_FEED}\ntype Cache struct {{\n\tsubs []int\n}}\n\nfunc (c *Cache) Close() {{\n\tc.subs = nil\n}}\n"
+    );
+    let es = entries(&[("feed/f.go", &src)], Runtime::Go);
+    assert!(es.iter().any(|e| e.owner.ends_with("Feed.subs")), "{es:?}");
+    // A reset inside `Feed` itself still drops it.
+    let src = format!("{GO_FEED}\nfunc (h *Feed) Reset() {{\n\th.subs = nil\n}}\n");
+    assert!(entries(&[("feed/f.go", &src)], Runtime::Go).is_empty());
+}
+
+const BASE_ONLY: &str = "class Base:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n";
+
+#[test]
+fn python_a_subclass_method_is_not_another_owner() {
+    // A plain base name, a dotted one, and a keyword argument beside it.
+    for head in ["Sub(Base)", "Sub(mod.Base)", "Sub(Base, metaclass=Meta)"] {
+        let src = format!(
+            "{BASE_ONLY}\nclass {head}:\n    def reset(self):\n        self._items.clear()\n"
+        );
+        let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+        assert!(
+            !es.iter().any(|e| e.owner.contains("Base")),
+            "{head}: {es:?}"
+        );
+    }
+    // A class that is not a subclass of the owner is still another owner.
+    let src = format!(
+        "{BASE_ONLY}\nclass Other(Thing):\n    def reset(self):\n        self._items.clear()\n"
+    );
+    let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+    assert!(es.iter().any(|e| e.owner.contains("Base")), "{es:?}");
+}
+
+#[test]
+fn python_a_subclass_with_a_generic_base_is_not_another_owner() {
+    // The base is written with subscripts: by its name, with a module part, beside another base.
+    for head in [
+        "Sub(Base[T])",
+        "Sub(Generic[T], Base[T])",
+        "Sub(mod.Base[T])",
+    ] {
+        let src = format!(
+            "{BASE_ONLY}\nclass {head}:\n    def reset(self):\n        self._items.clear()\n"
+        );
+        let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+        assert!(
+            !es.iter().any(|e| e.owner.contains("Base")),
+            "{head}: {es:?}"
+        );
+    }
+}
+
+#[test]
+fn python_a_field_only_a_subclass_method_adds_to_has_no_row() {
+    // `Base` sets the field and never adds; only `Sub.put` adds. A field of an ordinary class
+    // is a holder only when a method of its own class grows it, so nothing is listed.
+    let src = "class Base:\n    def __init__(self):\n        self._items = []\n\n\nclass Sub(Base):\n    def put(self, x):\n        self._items.append(x)\n";
+    let es = entries(&[("pkg/t.py", src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.ends_with("._items")), "{es:?}");
+}
+
+#[test]
+fn python_an_adder_in_a_subclass_counts_as_a_writer_of_the_owner_field() {
+    // `Base.add` makes the row; `Sub.put` is a second adder of the same field, no remover.
+    let src = "class Base:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n\n\nclass Sub(Base):\n    def put(self, x):\n        self._items.append(x)\n";
+    let es = entries(&[("pkg/t.py", src)], Runtime::Python);
+    let e = es
+        .iter()
+        .find(|e| e.owner.ends_with("._items"))
+        .unwrap_or_else(|| panic!("no row for _items: {es:?}"));
+    assert_eq!(e.owner, "pkg.t.Base._items", "{es:?}");
+    assert_eq!(e.writers, ["pkg/t.py:6", "pkg/t.py:11"], "{es:?}");
+    assert!(e.removers.is_empty(), "{es:?}");
+}

@@ -978,6 +978,10 @@
             }
           ]
         },
+        "owner_ordinary": {
+          "description": "The owner class is not long-lived: it is a class that callers of the project build and\nkeep, and a method other than the constructor grows the field. Ranked a little lower\nthan a holder of a process-lifetime class, and given room in the queue.",
+          "type": "boolean"
+        },
         "pool": {
           "description": "The holder is a pool type (`sync.Pool`).",
           "type": "boolean"

@@ -1302,7 +1302,7 @@ fn the_texts_say_a_holder_kept_per_thread_needs_units_from_many_threads_and_a_se
         "A holder kept per thread (a thread-local, a container of a class that owns one, a container that a thread-local's initializer fills) is not settled by a flat run whose units came from one thread",
         "it waits for its second look at once, with the reason `kept per thread; the units came from one thread`, even while first-pass candidates are pending, and `dla ledger close-rest` leaves it",
         "Only a second look settles it: another driver on the same one thread does not",
-        "Its unit skeleton has a sixth slot, `threads` (the caller's thread, a small fixed pool, the runtime's shared pool where it has one, a new thread per unit that ends), which the unit must use and which cannot be given up",
+        "Its unit skeleton has a sixth slot, `threads`, run through the helper `on(...)` (Python `dla_on(...)`) with `caller`, `pool` (4 threads kept), `shared` or `fresh`; it cannot be given up, and a second look ends the wait only with 2 threads and a tenth of the tasks on a reused thread (else `no thread was reused`)",
     ] {
         assert!(stages.contains(want), "stages.md lacks: {want}");
     }
@@ -1571,4 +1571,22 @@ fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_una
         note.contains("a warning before exit means the object was collected: a missing close, not retained memory"),
         "the ResourceWarning summary note lacks the collected sentence"
     );
+}
+
+#[test]
+fn the_texts_say_the_ways_out_and_what_an_undone_unit_is() {
+    let stages =
+        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/stages.md"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for want in [
+        "The `Ways out` line says some units must end an object's life another way; the `skipped`, `ends without a remover` and `adder runs when` lines under a target name where (by key).",
+        "the Python agent counts each target's site, adding lines and up to 3 remover lines. `detail` carries `adders ran A times, removers R times` where counted, and adds `every add was undone` when removers ran as often as adders: a miss for a hook driver, not a flat reading.",
+    ] {
+        assert!(stages.contains(want), "stages.md lacks: {want}");
+    }
+    assert!(!stages.contains("A unit covers the life of the objects it touches: create, derive"));
+    assert!(!stages.contains("counts the lines of the sites of the targets, not of their writers"));
 }

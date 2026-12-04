@@ -54,7 +54,7 @@ use std::{collections::BTreeMap, fs};
 
 use dla_core::{
     CoverageManifest, EvidenceId, FindingAnnotation, Refusal,
-    census::CensusEntry,
+    census::{CensusEntry, HolderFacts},
     coverage::BackendCoverage,
     error::Error,
     evidence::{CoverageStatus, EvidenceCoverage, EvidenceKind},
@@ -87,6 +87,12 @@ pub fn census(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
     let mut found = enumerate(ctx, lang, &files);
     // Holders read from class files of a source that lies outside the scope.
     found.raws.retain(|r| inside(&r.file));
+    // Fields of ordinary classes are many in a large project: the ones read are capped.
+    let mut ordinary_raws = 0;
+    found.raws.retain(|r| {
+        ordinary_raws += usize::from(r.ordinary);
+        !r.ordinary || ordinary_raws <= ORDINARY_RAWS
+    });
     let usages = usage::find(&found.raws, &files);
     let analysed = sites::analyse(&found.raws, &usages, &files);
     let mut entries: Vec<CensusEntry> = found
@@ -100,7 +106,14 @@ pub fn census(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
             // survivor says what it does. Others keep the census's name matches.
             let (writers, removers, facts) = match a {
                 Some(a) => (a.writers, a.removers, a.facts),
-                None => (u.writers.clone(), u.removers.clone(), Default::default()),
+                None => (
+                    u.writers.clone(),
+                    u.removers.clone(),
+                    HolderFacts {
+                        owner_ordinary: r.ordinary,
+                        ..HolderFacts::default()
+                    },
+                ),
             };
             CensusEntry {
                 kind: r.kind.clone(),
@@ -114,6 +127,7 @@ pub fn census(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
             }
         })
         .collect();
+    admit_ordinary(&mut entries);
     threads::mark(&mut entries, &files);
     platform::mark(&mut entries, &files);
 
@@ -236,6 +250,67 @@ pub fn census(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
             build_logic,
         ),
     })
+}
+
+/// Most fields of ordinary classes read per runtime (before their sites are searched).
+const ORDINARY_RAWS: usize = 120;
+/// Most fields of ordinary classes kept per runtime (after their sites are read).
+const ORDINARY_KEPT: usize = 40;
+
+/// Keeps a field of an ordinary class (see `HolderFacts::owner_ordinary`) only when it is a
+/// container that a public path grows and nothing shrinks: it is a container and not a unit,
+/// an adding site at the holder itself runs after start-up, no remover site exists (a reset in
+/// an initialiser is the initial value, not a remover), and no adding site is scoped. At most
+/// [`ORDINARY_KEPT`] stay: most adding functions first, exported first, then site order.
+fn admit_ordinary(entries: &mut Vec<CensusEntry>) {
+    use dla_core::census::{ContainerClass, SiteKind};
+    // (index, adding functions, exported)
+    let mut admitted: Vec<(usize, usize, bool)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let f = &e.facts;
+        if !f.owner_ordinary {
+            continue;
+        }
+        // A holder in a language the syntax-tree pass does not read has only name matches.
+        if f.lifetime.is_none() {
+            if !e.writers.is_empty() && e.removers.is_empty() {
+                admitted.push((i, e.writers.len(), false));
+            }
+            continue;
+        }
+        let adds: Vec<_> = f
+            .writer_sites
+            .iter()
+            .filter(|s| s.kind.adds() && s.depth == 0 && !s.init && !s.startup)
+            .collect();
+        let removing = f
+            .remover_sites
+            .iter()
+            .any(|s| !(s.kind == SiteKind::Reset && s.init));
+        let container = matches!(
+            f.container,
+            Some(ContainerClass::Container | ContainerClass::Registry)
+        );
+        let scoped = f
+            .writer_sites
+            .iter()
+            .any(|s| s.kind.adds() && f.scoped_sites.contains(&s.site));
+        if !container || f.unit || adds.is_empty() || removing || scoped {
+            continue;
+        }
+        let funcs: std::collections::BTreeSet<&str> =
+            adds.iter().filter_map(|s| s.function.as_deref()).collect();
+        admitted.push((i, funcs.len(), adds.iter().any(|s| s.exported)));
+    }
+    admitted.sort_by_key(|&(i, n, ex)| (std::cmp::Reverse(n), std::cmp::Reverse(ex), i));
+    admitted.truncate(ORDINARY_KEPT);
+    let keep: std::collections::HashSet<usize> = admitted.iter().map(|a| a.0).collect();
+    let mut i = 0;
+    entries.retain(|e| {
+        let k = !e.facts.owner_ordinary || keep.contains(&i);
+        i += 1;
+        k
+    });
 }
 
 /// Records in `coverage.json` that `n` source files of `runtime` lie outside the scope.

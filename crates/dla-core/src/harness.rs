@@ -1075,7 +1075,7 @@ pub const SECOND_LOOK_SLOTS: [(&str, usize, &str); 5] = [
 pub const THREADS_SLOT: (&str, usize, &str) = (
     "threads",
     4,
-    "which threads the unit runs on (the holder is kept per thread): 0 the caller's thread, 1 a small fixed pool of threads that live across units, 2 the runtime's shared pool where it has one, 3 a new thread per unit that ends",
+    "which threads the unit runs on (the holder is kept per thread), through the helper that counts them: 0 the caller's thread, 1 on(pool), 2 on(shared), 3 on(fresh); the helper is dla_on(where, fn) in Python and on(where, task) in the JVM driver, where being \"caller\", \"pool\" (4 threads kept across units), \"shared\" (the runtime's common pool; the same as pool in Python) or \"fresh\" (a new thread that ends); other runtimes: run the unit on such threads yourself",
 );
 
 /// The slots of a second look: the five of [`SECOND_LOOK_SLOTS`], and [`THREADS_SLOT`] when a
@@ -2491,5 +2491,25 @@ mod tests {
             assert_eq!(r.unused, [5], "{rt:?}");
             assert!(r.given_up.is_empty());
         }
+    }
+
+    #[test]
+    fn the_threads_slot_names_the_helper_that_counts_the_threads() {
+        // The helper's place names and its spelling in the two runtimes that have one.
+        let meaning = THREADS_SLOT.2;
+        for word in [
+            "0 the caller's thread",
+            "1 on(pool)",
+            "2 on(shared)",
+            "3 on(fresh)",
+            "dla_on(where, fn)",
+            "on(where, task)",
+        ] {
+            assert!(meaning.contains(word), "{word}");
+        }
+        assert_eq!(THREADS_SLOT.1, 4);
+        // The skeleton line carries it.
+        assert!(unit_skeleton_with(Runtime::Python, true).contains("3 on(fresh)"));
+        assert!(unit_skeleton_with(Runtime::Jvm, true).contains("1 on(pool)"));
     }
 }

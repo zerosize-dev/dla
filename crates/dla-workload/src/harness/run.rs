@@ -1204,7 +1204,9 @@ fn writer_lines(ctx: &ToolCtx, manifest: &HarnessManifest) -> Vec<lines::Wanted>
         .collect();
     for id in ids {
         if let Some(a) = ledger.annotation(id) {
-            for w in a.adding_writer_lines() {
+            // The remover lines come after the adding lines of the target: a unit that ran both
+            // as often undid every add (the trend reads the two counts).
+            for w in a.adding_writer_lines().into_iter().chain(remover_lines(a)) {
                 if !out.contains(&w) {
                     out.push(w);
                 }
@@ -1213,6 +1215,12 @@ fn writer_lines(ctx: &ToolCtx, manifest: &HarnessManifest) -> Vec<lines::Wanted>
     }
     out.truncate(lines::MAX_LINES);
     out
+}
+
+/// The remover sites of a finding's annotation as (project-relative file, 1-based line): the
+/// lines the trend counts ([`dla_core::ledger::Annotation::counted_remover_lines`]).
+fn remover_lines(a: &dla_core::ledger::Annotation) -> Vec<(String, u32)> {
+    a.counted_remover_lines(dla_core::ledger::COUNTED_REMOVERS)
 }
 
 /// The remover lines (`file:line`) of the `N-RELEASE` siblings of the roots of `ids`: the lines
@@ -1258,6 +1266,17 @@ fn target_lines(ctx: &ToolCtx, manifest: &HarnessManifest) -> Vec<String> {
             && !out.contains(&site)
         {
             out.push(site);
+        }
+        // After the site of each target, in rank order: the lines that add to its holder and
+        // its remover lines, whose counts the trend compares. The cap of [`MAX_LINES`] then cuts
+        // the lowest-ranked targets first.
+        if let Some(a) = ledger.annotation(id) {
+            for (file, line) in a.adding_writer_lines().into_iter().chain(remover_lines(a)) {
+                let at = format!("{file}:{line}");
+                if !out.contains(&at) {
+                    out.push(at);
+                }
+            }
         }
     }
     out
@@ -5283,6 +5302,15 @@ fn run_loaded(
     {
         summary["choices"] = json!(line);
     }
+    // The thread helper of the driver counts the tasks and the threads they ran on.
+    if let Some(t) = out
+        .series
+        .first()
+        .and_then(|s| dla_core::series::SeriesFile::load(&ctx.run_dir, s).ok())
+        .and_then(|s| dla_core::series::unit_threads(&s))
+    {
+        summary["unit_threads"] = json!(t);
+    }
     if manifest.is_second_look() {
         let given = dla_core::harness::slots_given_up_lines(&dla_core::harness::slot_report(
             &ctx.run_dir,
@@ -5682,6 +5710,30 @@ mod tests {
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
 
     #[test]
+    fn the_remover_lines_asked_for_skip_an_adding_line_before_the_cap() {
+        // Removers [A, R1, R2, R3] with A an adding line: the run asks for R1, R2 and R3, the
+        // lines the trend counts, so that none of them has no count.
+        let a = dla_core::ledger::Annotation {
+            writers: vec!["src/a.py:5".into()],
+            removers: vec![
+                "src/a.py:5".into(),
+                "src/a.py:11".into(),
+                "src/a.py:12".into(),
+                "src/a.py:13".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::remover_lines(&a),
+            [
+                ("src/a.py".to_owned(), 11),
+                ("src/a.py".to_owned(), 12),
+                ("src/a.py".to_owned(), 13)
+            ]
+        );
+    }
+
+    #[test]
     fn a_stopped_driver_feeds_the_pace_with_the_runners_clock_as_a_lower_bound() {
         let res = super::ExecResult {
             wall_ms: 60_000,
@@ -5699,6 +5751,134 @@ mod tests {
         let none = super::ExecResult::default();
         assert_eq!(super::stop_pace_sample(true, 80.0, &none), None);
         assert_eq!(super::stop_pace_sample(false, 80.0, &none), None);
+    }
+
+    /// A run directory whose ledger has `n` census findings: finding `i` has its site at
+    /// `a/m<i>.py:3`, an adding writer at line 9 and removers at lines 12, 14, 16 and 18 of the
+    /// same file (four: only three are counted).
+    fn ledger_with_removers(n: u32) -> (tempfile::TempDir, ToolCtx) {
+        use dla_core::{
+            NewEvidence, NewFinding, Origin,
+            evidence::{Authority, EvidenceCoverage, EvidenceKind, Source, Tool},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = dla_core::Ledger::create(dir.path()).unwrap();
+        l.add_evidence(NewEvidence {
+            source: Source::Repo {
+                commit: "c".into(),
+                path: None,
+            },
+            tool: Tool {
+                name: "t".into(),
+                version: "1".into(),
+            },
+            authority: Authority::Static,
+            kind: EvidenceKind::CensusHolder,
+            result: json!({"lang": "python"}),
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+        for i in 1..=n {
+            let mut nf = NewFinding::new(
+                Origin::parse("census").unwrap(),
+                vec![dla_core::EvidenceId::new(1)],
+            );
+            nf.site = Some(format!("a/m{i}.py:3"));
+            l.add_finding(nf).unwrap();
+            l.annotate(
+                &dla_core::FindingId::new(i),
+                vec![format!("a/m{i}.py:9")],
+                [12, 14, 16, 18]
+                    .iter()
+                    .map(|n| format!("a/m{i}.py:{n}"))
+                    .collect(),
+                Some("n".into()),
+            )
+            .unwrap();
+        }
+        let ctx = ToolCtx {
+            project: dir.path().to_path_buf(),
+            run_dir: dir.path().to_path_buf(),
+            run_id: "r1".into(),
+            source_commit: "abc".into(),
+            data_flag: None,
+            worker: None,
+        };
+        (dir, ctx)
+    }
+
+    fn manifest_of(n: u32, runtime: dla_core::runtime::Runtime) -> HarnessManifest {
+        let mut m = tests_support::manifest();
+        m.runtime = runtime;
+        m.targets = (1..=n).map(dla_core::FindingId::new).collect();
+        m
+    }
+
+    #[test]
+    fn the_python_lines_of_a_target_are_its_site_its_adders_and_three_removers_in_rank_order() {
+        let (_dir, ctx) = ledger_with_removers(2);
+        let m = manifest_of(2, dla_core::runtime::Runtime::Python);
+        assert_eq!(
+            super::target_lines(&ctx, &m),
+            [
+                "a/m1.py:3",
+                "a/m1.py:9",
+                "a/m1.py:12",
+                "a/m1.py:14",
+                "a/m1.py:16",
+                "a/m2.py:3",
+                "a/m2.py:9",
+                "a/m2.py:12",
+                "a/m2.py:14",
+                "a/m2.py:16",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cap_of_python_lines_cuts_the_lowest_ranked_targets_first() {
+        // 50 targets of 5 lines each: the 200 lines the agent is given are the first 40 targets.
+        let (_dir, ctx) = ledger_with_removers(50);
+        let m = manifest_of(50, dla_core::runtime::Runtime::Python);
+        let env = super::lines_env(&super::target_lines(&ctx, &m)).unwrap();
+        let given: Vec<&str> = env.split(',').collect();
+        assert_eq!(given.len(), 200);
+        assert_eq!(given[0], "a/m1.py:3");
+        assert_eq!(given[199], "a/m40.py:16");
+        assert!(!env.contains("a/m41.py"), "{env}");
+    }
+
+    #[test]
+    fn the_counted_lines_of_rust_go_and_node_have_the_removers_after_the_adders_of_each_target() {
+        let (_dir, ctx) = ledger_with_removers(2);
+        for rt in [
+            dla_core::runtime::Runtime::Rust,
+            dla_core::runtime::Runtime::Go,
+            dla_core::runtime::Runtime::Node,
+        ] {
+            let m = manifest_of(2, rt);
+            let got: Vec<String> = super::writer_lines(&ctx, &m)
+                .into_iter()
+                .map(|(f, l)| format!("{f}:{l}"))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    "a/m1.py:9",
+                    "a/m1.py:12",
+                    "a/m1.py:14",
+                    "a/m1.py:16",
+                    "a/m2.py:9",
+                    "a/m2.py:12",
+                    "a/m2.py:14",
+                    "a/m2.py:16",
+                ],
+                "{rt:?}"
+            );
+        }
     }
 
     #[test]

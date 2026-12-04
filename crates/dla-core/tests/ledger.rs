@@ -805,3 +805,28 @@ fn only_the_writer_sites_that_add_are_the_writer_lines_to_count() {
         [("src/a.rs".to_owned(), 10), ("src/b.rs".to_owned(), 20)]
     );
 }
+
+#[test]
+fn the_remover_lines_to_count_skip_adding_lines_before_the_cap() {
+    let a = dla_core::Annotation {
+        writers: vec!["src/a.rs:10".into()],
+        removers: vec![
+            "src/a.rs:10".into(),
+            "src/a.rs:11".into(),
+            "./src\\a.rs:11".into(),
+            "src/a.rs:12".into(),
+            "src/a.rs:13".into(),
+        ],
+        ..dla_core::Annotation::default()
+    };
+    // The adding line is not a remover to count, a repeat is dropped, and the cap comes last.
+    assert_eq!(
+        a.counted_remover_lines(dla_core::ledger::COUNTED_REMOVERS),
+        [
+            ("src/a.rs".to_owned(), 11),
+            ("src/a.rs".to_owned(), 12),
+            ("src/a.rs".to_owned(), 13)
+        ]
+    );
+    assert_eq!(a.counted_remover_lines(1), [("src/a.rs".to_owned(), 11)]);
+}

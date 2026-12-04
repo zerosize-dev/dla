@@ -54,6 +54,100 @@ public final class @@DLA_CLASS@@ {
         return "the units took " + took + " combinations of " + slots + " choices"
             + (product > took ? " (of " + product + " possible)" : "");
     }
+    private static final int ON_POOL_SIZE = 4;
+    private static final java.util.Set<Long> ON_SEEN = new java.util.HashSet<>(); // ids of the threads that ran a task
+    private static int onTasks;
+    private static int onReused;
+    private static java.util.concurrent.ExecutorService[] onPool;
+    private static int onNext;
+
+    private static synchronized void onRecord() {
+        onTasks++;
+        if (!ON_SEEN.add(Thread.currentThread().getId())) {
+            onReused++;
+        }
+    }
+
+    private static synchronized java.util.concurrent.ExecutorService onPoolNext() {
+        if (onPool == null) {
+            onPool = new java.util.concurrent.ExecutorService[ON_POOL_SIZE];
+            for (int i = 0; i < ON_POOL_SIZE; i++) {
+                onPool[i] = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "dla-on-pool");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+        }
+        return onPool[onNext++ % ON_POOL_SIZE];
+    }
+
+    /**
+     * Runs {@code task} on the threads {@code where} names, waits for it (a unit stays one unit),
+     * re-throws its error, and counts the tasks and the threads they ran on. {@code where}:
+     * "caller" (this thread), "pool" (a fixed pool of 4 threads kept across units, used in turn),
+     * "shared" (the runtime's common fork-join pool; when that pool has a parallelism of 1 or
+     * less, as on a one-CPU machine, a task can run on the caller, so "shared" then runs on the
+     * kept pool, the same as "pool"), "fresh" (a new thread that ends, joined).
+     */
+    static void on(String where, Runnable task) {
+        java.util.concurrent.atomic.AtomicReference<Throwable> failed = new java.util.concurrent.atomic.AtomicReference<>();
+        Runnable run = () -> {
+            onRecord();
+            try {
+                task.run();
+            } catch (Throwable t) {
+                failed.set(t);
+            }
+        };
+        try {
+            switch (where) {
+                case "caller":
+                    run.run();
+                    break;
+                case "pool":
+                    onPoolNext().submit(run).get();
+                    break;
+                case "shared":
+                    if (java.util.concurrent.ForkJoinPool.getCommonPoolParallelism() <= 1) {
+                        onPoolNext().submit(run).get();
+                    } else {
+                        java.util.concurrent.ForkJoinPool.commonPool().submit(run).get();
+                    }
+                    break;
+                case "fresh":
+                    Thread t = new Thread(run, "dla-on-fresh");
+                    t.setDaemon(true);
+                    t.start();
+                    t.join();
+                    break;
+                default:
+                    throw new IllegalArgumentException("on: where is caller, pool, shared or fresh, not " + where);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw new IllegalStateException(e.getCause());
+        }
+        Throwable err = failed.get();
+        if (err instanceof RuntimeException) {
+            throw (RuntimeException) err;
+        }
+        if (err instanceof Error) {
+            throw (Error) err;
+        }
+        if (err != null) {
+            throw new RuntimeException(err);
+        }
+    }
+
+    private static synchronized String threadsNote() {
+        if (onTasks == 0) {
+            return null;
+        }
+        return "the units ran " + onTasks + " tasks on " + ON_SEEN.size() + " threads, " + onReused + " on a reused thread";
+    }
     // DLA-CHOICE-END
 
     /**
@@ -63,6 +157,7 @@ public final class @@DLA_CLASS@@ {
     static void unit(int i, int key) throws Exception {
         // Choices: choice(key, slot, n) is choice number slot of n options, taken from the digits of key in mixed radix (all combinations of the slots occur within n1*n2*... keys).
         // Write the unit as choices (depth, which object gets the ending call, when intermediates are released, the order of releases, success or failure), not as one fixed sequence.
+        // Targets kept per thread: run the unit's work through on("caller" | "pool" | "shared" | "fresh", task); the tool counts the tasks, the threads and the tasks on a reused thread.
         // DLA-HOOK unit: perform exactly one unit of the workload for this key (derive request ids/names/payloads from key so a repeated key reproduces an earlier request)
         throw new UnsupportedOperationException("DLA-HOOK unit has not been filled in");
     }
@@ -153,6 +248,10 @@ public final class @@DLA_CLASS@@ {
                 String line = choicesNote(done);
                 if (line != null) {
                     DlaDump.addLimitations(java.util.List.of(line));
+                }
+                String threads = threadsNote();
+                if (threads != null) {
+                    DlaDump.addLimitations(java.util.List.of(threads));
                 }
             }
             DlaDump.checkpoint(done, round == total);

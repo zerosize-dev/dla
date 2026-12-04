@@ -268,7 +268,7 @@ fn scene(budget: &str, verdict: Verdict) -> R {
             column("os.vm_data", SeriesRegion::Process, GateVerdict::Pass, 3.4e6),
             column("os.rss_anon", SeriesRegion::Process, GateVerdict::Pass, 9e6),
         ],
-        targets: vec![TargetVerdict {
+        targets: vec![TargetVerdict { undone: false, threads_missed: false,
             finding: r.f1.parse::<FindingId>().unwrap(),
             verdict,
             column: None,

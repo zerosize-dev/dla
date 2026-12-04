@@ -54,3 +54,102 @@ re!(
     non_field_base,
     r"^(?:TypedDict|NamedTuple|Protocol|Enum|IntEnum|StrEnum|Flag|IntFlag|ReprEnum)$"
 );
+
+/// Words in the name of a function that say it ends the life of something another way than a
+/// normal remove: an error, a refusal, a timeout, a cancel, a stop. Fixed list.
+const ENDING_WORDS: &[&str] = &[
+    "close",
+    "cancel",
+    "abort",
+    "reject",
+    "refuse",
+    "deny",
+    "fail",
+    "error",
+    "stop",
+    "shutdown",
+    "timeout",
+    "expire",
+    "drop",
+    "discard",
+    "dispose",
+    "release",
+    "disconnect",
+    "unsubscribe",
+    "terminate",
+    "finish",
+];
+
+/// The lower-case words of a name written in snake_case, camelCase or PascalCase; a run of
+/// capitals is one word (`HTTPError` gives `http`, `error`).
+pub fn name_words(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in name.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = part.chars().collect();
+        let mut word = String::new();
+        for (i, c) in chars.iter().enumerate() {
+            let boundary = i > 0
+                && c.is_uppercase()
+                && (chars[i - 1].is_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || chars.get(i + 1).is_some_and(|n| n.is_lowercase())
+                        && chars[i - 1].is_uppercase());
+            if boundary && !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            word.extend(c.to_lowercase());
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// True when a word of the name of a function is one of the fixed ending words (`close`,
+/// `cancel`, `refuse`, `onError`, `handle_timeout`, ...).
+pub fn ending_word(name: &str) -> bool {
+    name_words(name)
+        .iter()
+        .any(|w| ENDING_WORDS.contains(&w.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_split_into_words_in_every_case_style() {
+        assert_eq!(name_words("close_all"), ["close", "all"]);
+        assert_eq!(name_words("onError"), ["on", "error"]);
+        assert_eq!(name_words("HTTPError"), ["http", "error"]);
+        assert_eq!(name_words("Refuse"), ["refuse"]);
+        assert_eq!(name_words("_drop2"), ["drop2"]);
+    }
+
+    #[test]
+    fn an_ending_word_is_a_whole_word_of_the_list() {
+        for yes in [
+            "close",
+            "refuse",
+            "handleTimeout",
+            "on_fail",
+            "Cancel",
+            "releaseAll",
+        ] {
+            assert!(ending_word(yes), "{yes}");
+        }
+        // A word that only contains one, or is not on the list.
+        for no in [
+            "add",
+            "closure",
+            "failover_x",
+            "enclose",
+            "put",
+            "__init__",
+            "dropbox",
+        ] {
+            assert!(!ending_word(no), "{no}");
+        }
+    }
+}
