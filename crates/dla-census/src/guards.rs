@@ -101,23 +101,9 @@ fn starts_function(t: &str) -> bool {
 fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
     let base = indent(lines[at]);
     let mut i = at;
-    let leaves = |t: &str| words(live(t)).any(|w| LEAVES.contains(&w));
-    // The rest of the `if` line: `if x { return; }`.
-    if let Some((_, tail)) = lines[at]
-        .split_once('{')
-        .or_else(|| lines[at].split_once(':'))
-        && leaves(tail)
-    {
-        return Some(at);
-    }
-    // A braceless `if (c) return;`: the text after the paren that closes the condition.
-    if !lines[at].contains('{')
-        && !lines[at].trim_end().ends_with(':')
-        && let Some(tail) = after_condition(lines[at])
-        && !tail.is_empty()
-        && !tail.starts_with('{')
-        && leaves(tail)
-    {
+    let leaves = |t: &str| words(&live(t)).any(|w| LEAVES.contains(&w));
+    // The rest of the `if` line: `if x { return; }`, `if x: return`, `if (c) return;`.
+    if leaves(&split_if(lines[at]).tail) {
         return Some(at);
     }
     i += 1;
@@ -138,43 +124,71 @@ fn leave_line(lines: &[&str], at: usize, before: usize) -> Option<usize> {
     None
 }
 
-/// The part of a tail that runs: cut at the first `//` comment, at a `#` comment (`# ` or a `#`
-/// at the end, not a private name such as `this.#done`) and at the first `else` word.
-fn live(t: &str) -> &str {
-    let hash = t
-        .match_indices('#')
-        .map(|(i, _)| i)
-        .find(|&i| t[i + 1..].chars().next().is_none_or(char::is_whitespace));
-    let end = t
-        .find("//")
-        .into_iter()
-        .chain(hash)
-        .min()
-        .unwrap_or(t.len());
-    let t = &t[..end];
-    let mut at = t.len();
-    for (i, _) in t.match_indices("else") {
-        let before = t[..i].chars().next_back();
-        let after = t[i + 4..].chars().next();
+/// Reads a text from left to right and knows quotes (`'`, `"` and a backtick, with a backslash
+/// escape). Gives the text up to the first comment outside quotes (`//`, or `#` unless a `.`
+/// comes before it, as in the private name `this.#done`) with the inside of each quote
+/// blanked: the same byte length per character, so an index of the result is an index of the
+/// text. A lifetime such as `'a` reads as an open quote and a Python triple quote is not known.
+fn scan(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        let blank = |out: &mut String| out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                blank(&mut out);
+            } else if c == '\\' {
+                escaped = true;
+                blank(&mut out);
+            } else if c == q {
+                quote = None;
+                out.push(c);
+            } else {
+                blank(&mut out);
+            }
+        } else if (c == '/' && chars.peek() == Some(&'/')) || (c == '#' && prev != Some('.')) {
+            break;
+        } else {
+            if matches!(c, '\'' | '"' | '`') {
+                quote = Some(c);
+            }
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// The part of a text that runs: without the comment, with the inside of quotes left out of the
+/// words, and cut at the first `else` word.
+fn live(t: &str) -> String {
+    let mut m = scan(t);
+    for (i, _) in m.match_indices("else") {
+        let before = m[..i].chars().next_back();
+        let after = m[i + 4..].chars().next();
         let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if edge(before) && edge(after) {
-            at = i;
+            m.truncate(i);
             break;
         }
     }
-    &t[..at]
+    m
 }
 
-/// The text after the `)` that closes the first `(` of an `if` line, trimmed.
-fn after_condition(line: &str) -> Option<&str> {
+/// The index of the `)` that closes the `(` at the start of a (masked) text.
+fn closing_paren(m: &str) -> Option<usize> {
     let mut depth = 0i32;
-    for (i, c) in line.char_indices() {
+    for (i, c) in m.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(line[i + 1..].trim());
+                    return Some(i);
                 }
             }
             _ => {}
@@ -204,6 +218,38 @@ struct Found {
 
 fn line_no(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+/// The most lines joined to an `if` line whose condition spans lines.
+const JOIN: usize = 4;
+
+/// The `if` line `lines[at]`, trimmed; when it opens more parentheses than it closes, the next
+/// lines (trimmed, comments cut, one space between) are joined until they balance, at most
+/// [`JOIN`] more lines.
+fn join_condition(lines: &[&str], at: usize) -> String {
+    let open = |t: &str| {
+        scan(t).chars().fold(0i32, |d, c| match c {
+            '(' => d + 1,
+            ')' => d - 1,
+            _ => d,
+        })
+    };
+    let first = lines[at].trim();
+    if open(first) <= 0 {
+        return first.to_owned();
+    }
+    let mut text = first[..scan(first).len()].trim_end().to_owned();
+    for next in lines.iter().skip(at + 1).take(JOIN) {
+        let code = next[..scan(next).len()].trim();
+        if !code.is_empty() {
+            text.push(' ');
+            text.push_str(code);
+        }
+        if open(&text) <= 0 {
+            break;
+        }
+    }
+    text
 }
 
 /// The walk of [`guard_lines`]; with `only_early` only the `if` blocks that leave early are kept.
@@ -246,7 +292,7 @@ fn walk_up(src: &str, line: u32, start: Option<u32>, only_early: bool) -> Vec<Fo
         {
             out.push(Found {
                 line: line_no(i),
-                text: cut(t),
+                text: cut(&join_condition(&lines, i)),
                 leaves: Some(line_no(at)),
             });
         }
@@ -288,24 +334,16 @@ fn is_chained(text: &str) -> bool {
             .is_some_and(|r| r.starts_with("if") && r[2..].starts_with([' ', '(', '\t']))
 }
 
-/// Where the condition of a one-line `if` ends: the first `: ` at bracket depth 0 and outside
-/// quotes (Python `if c: stmt`), else the first `{` at paren depth 0 (`if (c) { stmt }`).
-fn one_line_cut(t: &str) -> Option<usize> {
+/// Where the condition of a one-line `if` ends in a masked text: the first `: ` at bracket
+/// depth 0 (Python `if c: stmt`), else the first `{` at paren depth 0 (`if (c) { stmt }`).
+fn one_line_cut(m: &str) -> Option<usize> {
     let mut depth = 0i32;
-    let mut quote: Option<char> = None;
     let mut colon = None;
     let mut brace = None;
     let mut paren = 0i32;
-    let b: Vec<(usize, char)> = t.char_indices().collect();
+    let b: Vec<(usize, char)> = m.char_indices().collect();
     for (k, &(i, c)) in b.iter().enumerate() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
         match c {
-            '\'' | '"' => quote = Some(c),
             '(' | '[' => {
                 depth += 1;
                 paren += 1;
@@ -330,8 +368,23 @@ fn one_line_cut(t: &str) -> Option<usize> {
     colon.or(brace)
 }
 
-/// The condition of an `if` line: `if (a && b) {` and `if a && b:` give `a && b`.
-fn condition_of(text: &str) -> String {
+/// Python words that follow a parenthesised start of a condition: not a braceless statement.
+const OPERATOR_WORDS: &[&str] = &["and", "or", "not", "in", "is", "if", "else"];
+
+/// An `if` line split into its condition and the rest of the line after it.
+struct Split {
+    /// The condition, with its outer parentheses when it has them.
+    condition: String,
+    /// The statement after the condition on the same line; empty when there is none.
+    tail: String,
+}
+
+/// Splits an `if` line (after the comment is cut off and quotes are masked) by the first rule
+/// that holds: (1) the line ends with `{` or `:`: the condition is the text before it; (2) the
+/// condition starts with `(` and a statement follows the `)` that closes it
+/// (`if (c) return x;`); (3) a one-line `if c: stmt`, `if c { stmt }` or `if (c) { stmt }`;
+/// (4) the whole text is the condition.
+fn split_if(text: &str) -> Split {
     let t = text.trim().trim_start_matches('}').trim_start();
     let t = t.strip_prefix("else").map_or(t, str::trim_start);
     let t = t
@@ -339,20 +392,43 @@ fn condition_of(text: &str) -> String {
         .or_else(|| t.strip_prefix("if"))
         .unwrap_or(t)
         .trim();
-    let t = if let Some(head) = t.strip_suffix('{') {
-        head
-    } else if let Some(head) = t.strip_suffix(':') {
-        head
-    } else if let Some(i) = one_line_cut(t) {
-        &t[..i]
-    } else if let Some(tail) =
-        after_condition(t).filter(|r| t.starts_with('(') && r.starts_with(char::is_alphabetic))
-    {
-        &t[..t.len() - tail.len()]
-    } else {
-        t
+    let m = scan(t);
+    let t = t[..m.len()].trim_end();
+    let m = &m[..t.len()];
+    let whole = |condition: &str| Split {
+        condition: condition.trim().to_owned(),
+        tail: String::new(),
+    };
+    if m.ends_with(['{', ':']) {
+        return whole(&t[..t.len() - 1]);
     }
-    .trim();
+    if m.starts_with('(')
+        && let Some(close) = closing_paren(m)
+    {
+        let rest = t[close + 1..].trim_start();
+        let word = rest
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if rest.starts_with(char::is_alphabetic) && !OPERATOR_WORDS.contains(&word) {
+            return Split {
+                condition: t[..=close].to_owned(),
+                tail: rest.to_owned(),
+            };
+        }
+    }
+    if let Some(i) = one_line_cut(m) {
+        return Split {
+            condition: t[..i].trim().to_owned(),
+            tail: t[i + 1..].to_owned(),
+        };
+    }
+    whole(t)
+}
+
+/// The condition of an `if` line: `if (a && b) {` and `if a && b:` give `a && b`.
+fn condition_of(text: &str) -> String {
+    let t = split_if(text).condition;
     let inner = t
         .strip_prefix('(')
         .and_then(|r| r.strip_suffix(')'))
@@ -367,7 +443,7 @@ fn condition_of(text: &str) -> String {
                 depth >= 0
             }) && depth == 0
         });
-    inner.unwrap_or(t).trim().to_owned()
+    inner.unwrap_or(&t).trim().to_owned()
 }
 
 /// The `if` blocks before `line` (1-based) in `src` that leave early (the `leaves_early` case of
@@ -666,5 +742,63 @@ mod tests {
         assert_eq!((e[0].line, e[0].condition.as_str()), (2, "self.closing"));
         // The guard lines stop at the cap of six before the early return.
         assert_eq!(guard_lines(src, 10, Some(1)).len(), MAX_GUARDS);
+    }
+
+    fn one(src: &str, line: u32) -> Vec<EarlyExit> {
+        early_exit_blocks(src, line, Some(1))
+    }
+
+    #[test]
+    fn a_comment_marker_or_a_leaving_word_inside_quotes_is_text() {
+        let py = "def r(self, k):\n    if url == \"http://x\": return\n    del self._rows[k]\n";
+        let e = one(py, 3);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].condition, "url == \"http://x\"");
+        // A `#` that starts a comment hides a leaving word after it.
+        let py = "def r(self, k):\n    if self.busy:  #return early here\n        log()\n    del self._rows[k]\n";
+        assert!(one(py, 4).is_empty());
+        // A body line with `//` in a string still leaves; a leaving word in a string does not.
+        let py = "def r(self, k):\n    if self.busy:\n        log(\"http://x\"); return\n    del self._rows[k]\n";
+        assert_eq!(one(py, 4).len(), 1);
+        let py = "def r(self, k):\n    if self.busy:\n        print(\"return now\")\n    del self._rows[k]\n";
+        assert!(one(py, 4).is_empty());
+        // A private name is not a comment; a note after the statement is cut off.
+        let js = "function f(k) {\n  if (this.#done) return;\n  g(k);\n}\n";
+        let e = one(js, 3);
+        assert_eq!((e.len(), e[0].condition.as_str()), (1, "this.#done"));
+        let js = "function f(k) {\n  if (a) return; // note: x\n  g(k);\n}\n";
+        let e = one(js, 3);
+        assert_eq!((e.len(), e[0].condition.as_str()), (1, "a"));
+    }
+
+    #[test]
+    fn the_condition_of_a_braceless_if_ends_at_the_paren_that_closes_it() {
+        assert_eq!(condition_of("if (!ok) return a ? b : c;"), "!ok");
+        assert_eq!(condition_of("if (x) return {};"), "x");
+        assert_eq!(condition_of("if (a) return; // note: x"), "a");
+        assert_eq!(condition_of("if (a) and b: return"), "(a) and b");
+        assert_eq!(
+            condition_of("if x := f(); x > 0 { return }"),
+            "x := f(); x > 0"
+        );
+        assert_eq!(condition_of("if (a) in b: return"), "(a) in b");
+        // The line that is shown for an early exit carries the same condition.
+        let js = "function f(k) {\n  if (!ok) return a ? b : c;\n  g(k);\n}\n";
+        assert_eq!(one(js, 3)[0].condition, "!ok");
+    }
+
+    #[test]
+    fn a_condition_that_spans_lines_is_joined() {
+        let js = "function f(k) {\n  if (a &&\n      b) {\n    return;\n  }\n  g(k);\n}\n";
+        let e = one(js, 6);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(
+            (e[0].line, e[0].condition.as_str(), e[0].leaves),
+            (2, "a && b", 4)
+        );
+        let py = "def r(self, k):\n    if (a and\n            b):\n        return\n    del self._rows[k]\n";
+        let e = one(py, 5);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].condition, "a and b");
     }
 }

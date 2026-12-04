@@ -1001,3 +1001,45 @@ fn python_a_subclass_method_is_not_another_owner() {
     let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
     assert!(es.iter().any(|e| e.owner.contains("Base")), "{es:?}");
 }
+
+#[test]
+fn python_a_subclass_with_a_generic_base_is_not_another_owner() {
+    // The base is written with subscripts: by its name, with a module part, beside another base.
+    for head in [
+        "Sub(Base[T])",
+        "Sub(Generic[T], Base[T])",
+        "Sub(mod.Base[T])",
+    ] {
+        let src = format!(
+            "{BASE_ONLY}\nclass {head}:\n    def reset(self):\n        self._items.clear()\n"
+        );
+        let es = entries(&[("pkg/t.py", &src)], Runtime::Python);
+        assert!(
+            !es.iter().any(|e| e.owner.contains("Base")),
+            "{head}: {es:?}"
+        );
+    }
+}
+
+#[test]
+fn python_a_field_only_a_subclass_method_adds_to_has_no_row() {
+    // `Base` sets the field and never adds; only `Sub.put` adds. A field of an ordinary class
+    // is a holder only when a method of its own class grows it, so nothing is listed.
+    let src = "class Base:\n    def __init__(self):\n        self._items = []\n\n\nclass Sub(Base):\n    def put(self, x):\n        self._items.append(x)\n";
+    let es = entries(&[("pkg/t.py", src)], Runtime::Python);
+    assert!(!es.iter().any(|e| e.owner.ends_with("._items")), "{es:?}");
+}
+
+#[test]
+fn python_an_adder_in_a_subclass_counts_as_a_writer_of_the_owner_field() {
+    // `Base.add` makes the row; `Sub.put` is a second adder of the same field, no remover.
+    let src = "class Base:\n    def __init__(self):\n        self._items = []\n\n    def add(self, x):\n        self._items.append(x)\n\n\nclass Sub(Base):\n    def put(self, x):\n        self._items.append(x)\n";
+    let es = entries(&[("pkg/t.py", src)], Runtime::Python);
+    let e = es
+        .iter()
+        .find(|e| e.owner.ends_with("._items"))
+        .unwrap_or_else(|| panic!("no row for _items: {es:?}"));
+    assert_eq!(e.owner, "pkg.t.Base._items", "{es:?}");
+    assert_eq!(e.writers, ["pkg/t.py:6", "pkg/t.py:11"], "{es:?}");
+    assert!(e.removers.is_empty(), "{es:?}");
+}

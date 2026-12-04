@@ -409,6 +409,12 @@ fn py_frame(n: Node<'_>, src: &str) -> Option<Frame> {
         if let Some(sup) = c.child_by_field_name("superclasses") {
             let mut w = sup.walk();
             for b in sup.named_children(&mut w) {
+                // `Base[T]` is read as `Base`, `mod.Base[T]` as `Base`.
+                let b = if b.kind() == "subscript" {
+                    b.child_by_field_name("value").unwrap_or(b)
+                } else {
+                    b
+                };
                 match b.kind() {
                     "identifier" => f.bases.push(text(b, src).to_owned()),
                     "attribute" => {
