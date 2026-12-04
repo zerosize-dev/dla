@@ -1,6 +1,7 @@
 ---
 name: detect-leak-anywhere
 description: Diagnose memory leaks in any runtime. Use when someone reports growing memory, a rising RSS, an out-of-memory kill or OOMKilled pod, a heap that never shrinks, a slow leak, file descriptor or thread growth, or asks to find, prove or rule out a leak in JVM/Kotlin, Go, Rust, Node.js/TypeScript, Python or native/FFI code. Diagnosis only; it never edits project source.
+effort: high
 ---
 
 # Detect Leak Anywhere (DLA), prose edition

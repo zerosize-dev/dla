@@ -122,6 +122,10 @@ pub struct RunArgs {
     /// Maximum agent turns per run.
     #[arg(long, default_value_t = 80)]
     pub max_turns: u32,
+    /// Effort level passed to claude for every arm (the shipped skill and the prose arm ask for
+    /// `high` in their frontmatter; the same flag on every arm keeps the arms comparable).
+    #[arg(long, default_value = "high")]
+    pub effort: String,
     /// Time budget handed to the child's `dla` runs (DLA_DEFAULT_BUDGET):
     /// seconds, minutes or hours, such as 90s, 20m or 2h.
     #[arg(long, default_value = "20m")]
@@ -1658,6 +1662,7 @@ fn execute(ctx: &Ctx, t: &Task) -> Res<RunJson> {
         .arg(&prompt)
         .args(["--output-format", "stream-json", "--verbose"])
         .args(["--max-turns", &args.max_turns.to_string()])
+        .args(["--effort", &args.effort])
         .arg("--settings")
         .arg(&settings_path)
         .arg("--strict-mcp-config")
@@ -2580,6 +2585,7 @@ mod tests {
             probe_prompt: None,
             model: None,
             max_turns: 5,
+            effort: "high".into(),
             child_budget: "20m".into(),
             timeout: 5,
             budget_usd: None,

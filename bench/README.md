@@ -85,7 +85,7 @@ Per (fixture, run index) the runner:
    toolchain cache directories;
 3. builds the ablation (below), then runs
    `claude -p <prompt> --output-format stream-json --verbose --max-turns T
-   --settings <run dir>/settings.json --strict-mcp-config
+   --effort E --settings <run dir>/settings.json --strict-mcp-config
    --no-session-persistence [--model M] [--plugin-dir <variant>]` with the
    copied project as working directory and stdin closed. The permission mode
    is the default one; there is no `bypassPermissions`;
@@ -134,7 +134,8 @@ cleanly is removed; keep it with `--keep-work`, failed runs are always kept.
   same command with `--retry-errored` to redo them and the rest of the queue.
 
 Other flags: `--fixtures a,b|all`, `--fixtures-dir`, `--model`, `--max-turns`
-(default 80), `--timeout` (default 1500), `--child-budget` (default `20m`: the
+(default 80), `--effort` (default `high`, the level the shipped skill and the prose arm set in
+their frontmatter, given to every arm so the arms stay comparable), `--timeout` (default 1500), `--child-budget` (default `20m`: the
 time budget the child's `dla run init` gets when it is given no `--budget`, passed as
 `DLA_DEFAULT_BUDGET`; a duration such as `90s`, `20m` or `2h`. The skill passes
 `--budget ${user_config.time_budget}`, a flag beats the variable, and the plugin default is

@@ -234,6 +234,8 @@ fn no_skill_run_collects_everything_and_resumes() {
     assert_eq!(args[0], "-p");
     assert!(args.contains(&"stream-json") && args.contains(&"--verbose"));
     assert!(args.windows(2).any(|w| w == ["--max-turns", "9"]));
+    // Every arm runs at the effort the shipped skill asks for.
+    assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
     assert!(!args.contains(&"--permission-mode") && !args.contains(&"bypassPermissions"));
     let at = args
         .iter()
