@@ -78,6 +78,8 @@ struct Frame {
     recv: Option<String>,
     recv_type: Option<String>,
     class: Option<String>,
+    /// Python: the base names in the class line (`mod.Base` gives `Base`).
+    bases: Vec<String>,
     /// Java: `public` or `protected` (or a member of an interface), and every class around
     /// it is as well.
     public: bool,
@@ -404,6 +406,20 @@ fn py_frame(n: Node<'_>, src: &str) -> Option<Frame> {
             .child_by_field_name("name")
             .map(|x| text(x, src).to_owned());
         f.private_class = f.class.as_deref().is_some_and(|c| c.starts_with('_'));
+        if let Some(sup) = c.child_by_field_name("superclasses") {
+            let mut w = sup.walk();
+            for b in sup.named_children(&mut w) {
+                match b.kind() {
+                    "identifier" => f.bases.push(text(b, src).to_owned()),
+                    "attribute" => {
+                        if let Some(a) = b.child_by_field_name("attribute") {
+                            f.bases.push(text(a, src).to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Some(f)
 }
@@ -1438,7 +1454,7 @@ pub fn analyse(raws: &[Raw], usages: &[Usage], files: &[SourceFile]) -> Vec<Opti
 }
 
 /// Python: true when the innermost named, non-literal frame belongs to a class other than the
-/// owner. A site outside any class or method is not. Go needs no such rule: `credible` already
+/// owner and does not name the owner as a direct base. A site outside any class or method is not. Go needs no such rule: `credible` already
 /// refuses a method of another receiver type (and without setting `dropped` it would matter
 /// only for a parameter of the owner type, which is a real site).
 fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
@@ -1449,7 +1465,9 @@ fn another_owner(fam: Fam, chain: &[&Frame], owner: Option<&str>) -> bool {
     let Some(f) = chain.iter().rev().find(|f| !f.lit && f.name.is_some()) else {
         return false;
     };
-    f.class.as_deref().is_some_and(|c| c != owner)
+    f.class
+        .as_deref()
+        .is_some_and(|c| c != owner && !f.bases.iter().any(|b| b == owner))
 }
 
 fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis> {
