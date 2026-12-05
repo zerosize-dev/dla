@@ -1,0 +1,17 @@
+// TEMPLATE: not a standalone source. `dla harness gen --dotnet-test` fills the
+// placeholders.
+//
+// DLA loop over the project's own xUnit v2 tests: one process, the tests run again every round,
+// one checkpoint record per round. There is nothing to fill in.
+// Defaults baked in at generation: step @@DLA_STEP@@, warm-up @@DLA_WARMUP@@, rounds @@DLA_ROUNDS@@.
+
+using System;
+
+public static class @@DLA_NAME@@
+{
+    public static int Main(string[] args)
+    {
+        Console.Error.WriteLine("not supported for dotnet: the xUnit v2 loop is not written yet");
+        return 2;
+    }
+}

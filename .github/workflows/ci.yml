@@ -41,6 +41,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The .NET harness projects target net8.0; the tests run on both SDKs' runtimes.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The tests of the Python test loop run the project's tests with pytest and skip without
@@ -57,6 +63,10 @@ jobs:
           python3 -m unittest discover -s harness/python -p 'test_pytest_loop_*.py'
       - name: Test
         run: cargo test --workspace --no-fail-fast
+        env:
+          DLA_EXPECT_DOTNET: "1"
+      - name: .NET harness tests
+        run: dotnet test harness/dotnet/tests
 
   schema:
     name: schemas are up to date

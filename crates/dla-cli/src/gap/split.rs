@@ -109,6 +109,17 @@ fn plan(series: &SeriesFile) -> Res<Plan> {
                 limitation: None,
             }
         }
+        Runtime::Dotnet => Plan {
+            terms: need(&["dotnet.heap_committed"])?
+                .into_iter()
+                .map(|i| (i, 1.0))
+                .collect(),
+            label: "dotnet.heap_committed".into(),
+            limitation: Some(
+                "dotnet.heap_committed counts the managed heap only, not thread stacks, JIT code, loaded assemblies or native allocations"
+                    .into(),
+            ),
+        },
         Runtime::Rust | Runtime::Native => Plan {
             terms: need(&["native.live_bytes"])?.into_iter().map(|i| (i, 1.0)).collect(),
             label: "native.live_bytes".into(),

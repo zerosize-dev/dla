@@ -91,7 +91,7 @@ fn auto_purge(runtime: Runtime) -> &'static str {
         Runtime::Jvm => "trim-native-heap",
         Runtime::Go => "free-os-memory",
         Runtime::Python | Runtime::Rust | Runtime::Native => "trim",
-        Runtime::Node => "gc",
+        Runtime::Node | Runtime::Dotnet => "gc",
     }
 }
 

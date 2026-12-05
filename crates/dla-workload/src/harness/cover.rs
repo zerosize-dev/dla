@@ -799,6 +799,12 @@ pub fn exercised(
                 runtime.as_str()
             ));
         }
+        Runtime::Dotnet => {
+            res.limitations.push(format!(
+                "{} exercised entry points of a dotnet run are not read yet",
+                dla_core::runtime::DOTNET_PENDING_MARKER
+            ));
+        }
     }
     res
 }
@@ -937,6 +943,12 @@ pub fn executed_record_with(
         }
         Runtime::Native => {
             note = "the allocator shim sees allocations, not calls".into();
+        }
+        Runtime::Dotnet => {
+            note = format!(
+                "{} the dotnet coverage record is not read yet",
+                dla_core::runtime::DOTNET_PENDING_MARKER
+            );
         }
     }
     functions.truncate(CAP);

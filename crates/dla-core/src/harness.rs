@@ -132,6 +132,10 @@ string_enum! {
         DriverRust = "driver-rust",
         /// C or C++ loop test.
         DriverNative = "driver-native",
+        /// .NET startup hook (`DOTNET_STARTUP_HOOKS`).
+        DotnetStartupHook = "dotnet-startup-hook",
+        /// .NET loop test.
+        DriverDotnet = "driver-dotnet",
         /// Nothing beyond OS sampling.
         None = "none",
     }
@@ -176,6 +180,10 @@ pub struct CaptureFile {
     pub role: Option<String>,
     /// Size in bytes.
     pub bytes: u64,
+    /// Size in bytes of the dump a small capture file was made from (a .NET heap summary
+    /// is read from a dump that is deleted afterwards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_bytes: Option<u64>,
     /// Time the capture took in the measured process, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
@@ -478,6 +486,23 @@ pub enum ProbeTarget {
         /// Field name.
         field: String,
     },
+    /// A static field of a .NET type, read by reflection.
+    DotnetStatic {
+        /// Type name with its namespace (`Shop.OrderCache`).
+        type_name: String,
+        /// Field name.
+        field: String,
+    },
+    /// Instance fields of a .NET type: needs a heap walk, so the agent refuses it.
+    DotnetInstance {
+        /// Type name with its namespace.
+        type_name: String,
+    },
+    /// Every static field of a .NET type.
+    DotnetClass {
+        /// Type name with its namespace.
+        type_name: String,
+    },
 }
 
 impl ProbeTarget {
@@ -718,6 +743,11 @@ pub struct HarnessAttempt {
 /// test loop: the loop was tried, so the queue goes on with the driver batches.
 pub const PYTEST_ATTEMPT_FILE: &str = "pytest-loop-attempt.json";
 
+/// `harness/dotnet-loop-attempt.json`: the attempt record of a .NET test loop that no harness
+/// directory holds, because `dla harness gen --lang dotnet --dotnet-test` refused. The queue
+/// reads it like [`PYTEST_ATTEMPT_FILE`].
+pub const DOTNET_LOOP_ATTEMPT_FILE: &str = "dotnet-loop-attempt.json";
+
 /// `harness/driver-unavailable.json`: the findings a driver made for them was refused for
 /// (`driver-unavailable`), with the runtime; see [`HarnessAttempt::save_driver_unavailable`].
 pub const DRIVER_UNAVAILABLE_FILE: &str = "driver-unavailable.json";
@@ -753,6 +783,38 @@ impl HarnessAttempt {
     /// True when a pytest-loop generation was refused in this run.
     pub fn pytest_loop_refused(run_dir: &Path) -> bool {
         Self::pytest_loop_path(run_dir).is_file()
+    }
+
+    /// `<run_dir>/harness/dotnet-loop-attempt.json`.
+    pub fn dotnet_loop_path(run_dir: &Path) -> PathBuf {
+        run_dir.join(HARNESS_DIR).join(DOTNET_LOOP_ATTEMPT_FILE)
+    }
+
+    /// Writes the record of a refused .NET test loop generation (a failed attempt).
+    pub fn save_dotnet_loop_refusal(
+        run_dir: &Path,
+        reason: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        let path = Self::dotnet_loop_path(run_dir);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        let now = Self::now();
+        let rec = HarnessAttempt {
+            harness: "dotnet-loop".to_owned(),
+            started_at: now.clone(),
+            finished_at: now,
+            outcome: AttemptOutcome::Failed,
+            reason: Some(reason.to_owned()),
+            message: Some(message.to_owned()),
+        };
+        write_atomic(&path, to_pretty_json(&rec).as_bytes())
+    }
+
+    /// True when a .NET test loop generation was refused in this run.
+    pub fn dotnet_loop_refused(run_dir: &Path) -> bool {
+        Self::dotnet_loop_path(run_dir).is_file()
     }
 
     /// `<run_dir>/harness/driver-unavailable.json`.
@@ -864,6 +926,10 @@ pub const PYTEST_TOOL: &str = "pytest-loop";
 /// that were named, not every test file of the working directory.
 pub const PYTEST_NARROWED_TOOL: &str = "pytest-narrowed";
 
+/// The tool a .NET test loop lists (`dla harness gen --lang dotnet --dotnet-test`): the
+/// project's own xUnit tests in one process, in a loop, with no hooks.
+pub const DOTNET_TEST_TOOL: &str = "dotnet-test-loop";
+
 impl HarnessManifest {
     /// True for a driver whose units the model writes (hooks to fill), as opposed to a
     /// command or a test loop, which run the project's own tests.
@@ -883,6 +949,11 @@ impl HarnessManifest {
         self.mode == HarnessMode::Driver && self.tools.iter().any(|t| t == PYTEST_TOOL)
     }
 
+    /// True for the .NET test loop: a test loop of a C# project.
+    pub fn is_dotnet_loop(&self) -> bool {
+        self.mode == HarnessMode::Driver && self.tools.iter().any(|t| t == DOTNET_TEST_TOOL)
+    }
+
     /// True for a pytest loop generated with `--tests`: it runs part of the test files, so it
     /// does not stand for the loop over all of them.
     pub fn is_pytest_narrowed(&self) -> bool {
@@ -892,7 +963,7 @@ impl HarnessManifest {
     fn names_a_test_loop_tool(&self) -> bool {
         self.tools
             .iter()
-            .any(|t| t == JUNIT_TOOL || t == PYTEST_TOOL)
+            .any(|t| t == JUNIT_TOOL || t == PYTEST_TOOL || t == DOTNET_TEST_TOOL)
     }
 }
 
@@ -982,6 +1053,7 @@ pub fn choice_helper(rt: Runtime) -> &'static str {
         Runtime::Python | Runtime::Native => "dla_choice",
         Runtime::Node | Runtime::Go => "dlaChoice",
         Runtime::Jvm | Runtime::Rust => "choice",
+        Runtime::Dotnet => "Choice",
     }
 }
 
@@ -1121,7 +1193,7 @@ pub fn unit_skeleton_with(rt: Runtime, threads: bool) -> String {
             Runtime::Python => format!("    {name} = {call}"),
             Runtime::Node => format!("  const {name} = {call};"),
             Runtime::Go => format!("\t{name} := {call}"),
-            Runtime::Jvm => format!("        int {name} = {call};"),
+            Runtime::Jvm | Runtime::Dotnet => format!("        int {name} = {call};"),
             Runtime::Rust => format!("    let {name} = {call};"),
             Runtime::Native => format!("    unsigned long {name} = {call};"),
         };
@@ -1998,6 +2070,9 @@ pub struct DumpCapture {
     /// Size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// Size in bytes of the dump the file was made from, before it was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_bytes: Option<u64>,
     /// Milliseconds the capture took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,

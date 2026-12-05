@@ -35,11 +35,13 @@ pub enum Lang {
     C,
     /// C++ (`.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx`).
     Cpp,
+    /// C# (`.cs`).
+    CSharp,
 }
 
 impl Lang {
     /// Every language, in a fixed order.
-    pub const ALL: [Lang; 10] = [
+    pub const ALL: [Lang; 11] = [
         Lang::Java,
         Lang::Kotlin,
         Lang::Go,
@@ -50,6 +52,7 @@ impl Lang {
         Lang::Python,
         Lang::C,
         Lang::Cpp,
+        Lang::CSharp,
     ];
 
     /// The language of a file extension (without the dot, case-insensitive).
@@ -66,6 +69,7 @@ impl Lang {
             "py" => Lang::Python,
             "c" | "h" => Lang::C,
             "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Lang::Cpp,
+            "cs" => Lang::CSharp,
             _ => return None,
         })
     }
@@ -90,6 +94,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::C => "c",
             Lang::Cpp => "cpp",
+            Lang::CSharp => "csharp",
         }
     }
 
@@ -102,6 +107,7 @@ impl Lang {
             Lang::JavaScript | Lang::TypeScript | Lang::Tsx => Runtime::Node,
             Lang::Python => Runtime::Python,
             Lang::C | Lang::Cpp => Runtime::Native,
+            Lang::CSharp => Runtime::Dotnet,
         }
     }
 
@@ -126,6 +132,7 @@ impl Lang {
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
             Lang::C => tree_sitter_c::LANGUAGE.into(),
             Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         }
     }
 }
@@ -168,6 +175,8 @@ pub fn parse(lang: Lang, source: &str) -> Result<Tree, ParseError> {
     parser
         .set_language(&lang.language())
         .map_err(|e| ParseError::Grammar(lang.name(), e.to_string()))?;
+    // A leading byte order mark is not part of the program text.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let tree = parser
         .parse(source, None)
         .ok_or(ParseError::Failed(lang.name()))?;
@@ -279,6 +288,24 @@ mod tests {
         let caps = parse_and_capture(lang, src, query).unwrap();
         assert!(!caps.is_empty(), "no capture for {}", lang.name());
         caps[0].clone()
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_does_not_change_the_tree() {
+        let plain = "namespace N { class C { int x; } }\n";
+        let bom = format!("\u{feff}{plain}");
+        let a = parse(Lang::CSharp, plain).unwrap();
+        let b = parse(Lang::CSharp, &bom).unwrap();
+        assert_eq!(a.root_node().to_sexp(), b.root_node().to_sexp());
+        assert!(!b.root_node().has_error());
+    }
+
+    #[test]
+    fn csharp_is_a_dotnet_language_with_the_cs_extension() {
+        assert_eq!(Lang::from_extension("CS"), Some(Lang::CSharp));
+        assert_eq!(Lang::CSharp.name(), "csharp");
+        assert_eq!(Lang::CSharp.runtime(), Runtime::Dotnet);
+        assert_eq!(Lang::of_runtime(Runtime::Dotnet), vec![Lang::CSharp]);
     }
 
     #[test]

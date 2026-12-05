@@ -260,6 +260,7 @@ fn file_entry(
         x: Some(slot.x),
         role: Some(role.to_owned()),
         bytes: md.len(),
+        dump_bytes: None,
         ms: slot.ms,
         captured_at: capture::rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
         sha256: capture::sha256_file(path),

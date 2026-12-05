@@ -477,6 +477,7 @@ fn toolchain(d: &scan::Detected, timeout: Duration) -> Vec<ToolVersion> {
             }
         }
         Runtime::Python => q.push((build::python_program(), &["--version"], "")),
+        Runtime::Dotnet => q.push(("dotnet", &["--version"], "")),
         Runtime::Native => {
             q.push(("cc", &["--version"], ""));
             if d.build_files.iter().any(|f| f.ends_with("akefile")) {

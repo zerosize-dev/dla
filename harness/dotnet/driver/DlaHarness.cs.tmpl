@@ -1,0 +1,35 @@
+// TEMPLATE: not a standalone source. `dla harness gen` fills the placeholders.
+//
+// DLA loop driver. One process, one checkpoint record per round (x = units completed).
+// Fill the two DLA-HOOK bodies below and nothing else; keep the loop as it is.
+//
+// Keys: DLA_KEY_MODE=fresh uses key = i (every unit sees a new key); DLA_KEY_MODE=repeated
+// uses key = i % repeat. Rounds: DLA_WARMUP warm-up rounds, then DLA_ROUNDS measured rounds
+// of DLA_STEP units each (the defaults are baked in at generation: step @@DLA_STEP@@, warm-up
+// @@DLA_WARMUP@@, rounds @@DLA_ROUNDS@@, repeat @@DLA_REPEAT@@).
+
+using System;
+
+public static class @@DLA_NAME@@
+{
+    /// <summary>Builds the object graph under test once, before the first round.</summary>
+    internal static void Setup()
+    {
+        // DLA-HOOK setup: construct the services, caches and pools the workload needs; keep references in static fields of this class if the unit needs them
+        throw new NotImplementedException("DLA-HOOK setup not filled");
+    }
+
+    /// <summary>One unit of the workload for this key.</summary>
+    internal static void Unit(int key)
+    {
+        // DLA-HOOK unit: perform exactly one unit of the workload for this key (derive request ids, names and payloads from key so a repeated key reproduces an earlier request)
+        throw new NotImplementedException("DLA-HOOK unit not filled");
+    }
+
+    public static int Main(string[] args)
+    {
+        Setup();
+        Unit(0);
+        return 0;
+    }
+}

@@ -461,6 +461,12 @@ pub fn plan(
         Runtime::Go => plan_go(w, iter_arg, layout)?,
         Runtime::Rust => plan_rust(w, iter_arg, layout)?,
         Runtime::Native => plan_native(w, iter_arg, layout),
+        Runtime::Dotnet => {
+            return Err(format!(
+                "{} the dotnet command plan is not written yet",
+                dla_core::runtime::DOTNET_PENDING_MARKER
+            ));
+        }
     };
     if p.run.cwd.is_empty() {
         p.run.cwd = cwd.to_owned();
@@ -1256,6 +1262,12 @@ pub fn plan_driver(
                 gaps: Vec::new(),
                 files: Vec::new(),
             }
+        }
+        Runtime::Dotnet => {
+            return Err(format!(
+                "{} the dotnet driver plan is not written yet",
+                dla_core::runtime::DOTNET_PENDING_MARKER
+            ));
         }
     };
     for (k, v) in &sw.env {

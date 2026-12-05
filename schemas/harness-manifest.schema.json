@@ -244,6 +244,16 @@
           "const": "driver-native"
         },
         {
+          "description": ".NET startup hook (`DOTNET_STARTUP_HOOKS`).",
+          "type": "string",
+          "const": "dotnet-startup-hook"
+        },
+        {
+          "description": ".NET loop test.",
+          "type": "string",
+          "const": "driver-dotnet"
+        },
+        {
           "description": "Nothing beyond OS sampling.",
           "type": "string",
           "const": "none"
@@ -263,6 +273,15 @@
         "captured_at": {
           "description": "When the file was written (UTC, RFC 3339).",
           "type": "string"
+        },
+        "dump_bytes": {
+          "description": "Size in bytes of the dump a small capture file was made from (a .NET heap summary\nis read from a dump that is deleted afterwards).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "kind": {
           "description": "What the file is.",
@@ -811,6 +830,65 @@
             "type_name",
             "field"
           ]
+        },
+        {
+          "description": "A static field of a .NET type, read by reflection.",
+          "type": "object",
+          "properties": {
+            "field": {
+              "description": "Field name.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dotnet-static"
+            },
+            "type_name": {
+              "description": "Type name with its namespace (`Shop.OrderCache`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type_name",
+            "field"
+          ]
+        },
+        {
+          "description": "Instance fields of a .NET type: needs a heap walk, so the agent refuses it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "dotnet-instance"
+            },
+            "type_name": {
+              "description": "Type name with its namespace.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type_name"
+          ]
+        },
+        {
+          "description": "Every static field of a .NET type.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "dotnet-class"
+            },
+            "type_name": {
+              "description": "Type name with its namespace.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type_name"
+          ]
         }
       ]
     },
@@ -846,6 +924,11 @@
           "description": "C and C++.",
           "type": "string",
           "const": "native"
+        },
+        {
+          "description": "C# on .NET.",
+          "type": "string",
+          "const": "dotnet"
         }
       ]
     }

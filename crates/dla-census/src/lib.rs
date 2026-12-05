@@ -452,6 +452,7 @@ fn enumerate(ctx: &ToolCtx, runtime: Runtime, files: &[SourceFile]) -> Found {
                 }
                 Lang::Python => lang::python::holders(&mut cx, root),
                 Lang::C | Lang::Cpp => lang::native::holders(&mut cx, root),
+                Lang::CSharp => lang::csharp::holders(&mut cx, root),
                 Lang::Kotlin => {}
             }
         }

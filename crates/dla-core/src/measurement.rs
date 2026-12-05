@@ -16,7 +16,9 @@
 //!   JVM driver; Python the module `<file stem>`; Node the module path segment
 //!   `harness.<H>.driver.<file stem>` (or `.agent.`), the form the Node summarizer builds from the
 //!   script path;
-//! * the namespace of the JVM agent, [`JVM_AGENT_NAMESPACE`];
+//! * the namespace of the JVM agent, [`JVM_AGENT_NAMESPACE`], and of the .NET agent,
+//!   [`DOTNET_AGENT_NAMESPACE`] (C# driver files count by the namespace they declare plus their
+//!   file name);
 //! * the profiler the capture starts, [`PROFILER_NAMESPACE`] (JFR).
 //!
 //! JDK, runtime and third-party classes stay the project's to answer for (the project can fill a
@@ -33,6 +35,10 @@ use crate::harness::{AgentKind, HarnessManifest};
 
 /// The package of the JVM agent (`harness/jvm/DlaAgent.java`, `DlaDump.java`, `DlaCapture.java`).
 pub const JVM_AGENT_NAMESPACE: &str = "dla.harness.";
+/// The namespace of the .NET agent (`harness/dotnet/agent/`, assembly `DlaAgent`). Its start-up
+/// hook class, `StartupHook`, is in the global namespace and is named by [`Measurement`] when a
+/// file of the agent is among the run's sources.
+pub const DOTNET_AGENT_NAMESPACE: &str = "DlaAgent";
 /// The package of the flight recorder a JVM capture starts.
 pub const PROFILER_NAMESPACE: &str = "jdk.jfr.";
 
@@ -75,6 +81,21 @@ fn declared_package(text: &str) -> String {
                 .collect::<String>()
         })
         .unwrap_or_default()
+}
+
+/// The namespaces a C# source declares: `namespace A.B;` and `namespace A.B {`.
+fn declared_namespaces(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("namespace "))
+        .map(|rest| {
+            rest.trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                .collect::<String>()
+        })
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 /// True for the characters of a qualified class name.
@@ -129,7 +150,9 @@ fn has_segment(owner: &str, segment: &str) -> bool {
 /// profiler: the part of [`Measurement::is_own`] that needs no run.
 pub fn in_measurement_namespace(holder: &str) -> bool {
     let o = owner_of(holder);
-    o.starts_with(JVM_AGENT_NAMESPACE) || o.starts_with(PROFILER_NAMESPACE)
+    o.starts_with(JVM_AGENT_NAMESPACE)
+        || o.starts_with(PROFILER_NAMESPACE)
+        || within_module(o, DOTNET_AGENT_NAMESPACE)
 }
 
 impl Measurement {
@@ -195,6 +218,32 @@ impl Measurement {
                     self.classes.insert(qualify(&format!("{stem}Kt")));
                 }
             }
+            "cs" => {
+                let text = fs::read_to_string(file).unwrap_or_default();
+                let spaces = declared_namespaces(&text);
+                if spaces.is_empty() {
+                    self.classes.insert(stem.to_owned());
+                }
+                for ns in &spaces {
+                    self.classes.insert(format!("{ns}.{stem}"));
+                    // The classes a file declares are not known without parsing it: the
+                    // namespace of a driver or agent file is the measurement's as a whole.
+                    if dir == "agent" || ns.starts_with(DOTNET_AGENT_NAMESPACE) {
+                        self.modules.insert(ns.clone());
+                    }
+                }
+                // The agent's start-up hook is a global class.
+                let in_agent_path = file
+                    .components()
+                    .any(|c| c.as_os_str() == DOTNET_AGENT_NAMESPACE);
+                if text.contains("class StartupHook")
+                    && (in_agent_path
+                        || dir == "agent"
+                        || spaces.iter().any(|n| n == DOTNET_AGENT_NAMESPACE))
+                {
+                    self.classes.insert("StartupHook".to_owned());
+                }
+            }
             "py" => {
                 self.modules.insert(stem.to_owned());
             }
@@ -246,6 +295,26 @@ mod tests {
         }
         let m = Measurement::of_run(dir.path());
         (dir, m)
+    }
+
+    #[test]
+    fn a_growing_static_in_the_dotnet_agent_is_not_a_project_holder() {
+        assert!(in_measurement_namespace("static:DlaAgent.Capture.Seen"));
+        assert!(in_measurement_namespace("DlaAgent.Values.Cache"));
+        assert!(!in_measurement_namespace("static:DlaAgentLike.Cache"));
+        let (_d, m) = run_with(&[
+            (
+                "harness/H1/agent/DlaAgent/StartupHook.cs",
+                "using System;\n\ninternal class StartupHook\n{\n    static void Initialize() {}\n}\n",
+            ),
+            (
+                "harness/H1/driver/DlaHarness.cs",
+                "namespace Shop.Dla;\n\nstatic class DlaHarness {}\n",
+            ),
+        ]);
+        assert!(m.is_own("static:StartupHook.Seen"));
+        assert!(m.is_own("static:Shop.Dla.DlaHarness.Cache"));
+        assert!(!m.is_own("static:Shop.OrderCache.All"));
     }
 
     #[test]

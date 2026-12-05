@@ -543,6 +543,9 @@ pub fn detect(
         }
         Runtime::Rust => rust(&text),
         Runtime::Native => native(&text),
+        // A .NET program reads its count from `args[0]`; the detection is written with the
+        // dotnet workload discovery, so the caller names the argument with `--iter-arg`.
+        Runtime::Dotnet => None,
     }
 }
 

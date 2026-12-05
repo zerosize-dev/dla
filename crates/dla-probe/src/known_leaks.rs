@@ -102,6 +102,7 @@ fn source_exts(rt: Runtime) -> &'static [&'static str] {
         Runtime::Node => &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
         Runtime::Python => &["py"],
         Runtime::Native => &["c", "cc", "cpp", "cxx", "h", "hpp"],
+        Runtime::Dotnet => &["cs"],
     }
 }
 

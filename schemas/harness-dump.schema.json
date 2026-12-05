@@ -329,6 +329,15 @@
           "format": "uint64",
           "minimum": 0
         },
+        "dump_bytes": {
+          "description": "Size in bytes of the dump the file was made from, before it was deleted.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "error": {
           "description": "Why it was not written.",
           "type": [

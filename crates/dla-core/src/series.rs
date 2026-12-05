@@ -691,6 +691,22 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_columns_have_meanings() {
+        use super::{ColumnKind, SeriesRegion, Unit, column_meta, not_a_growth_signal};
+        let used = column_meta("dotnet.heap_used");
+        assert_eq!((used.unit, used.region), (Unit::Bytes, SeriesRegion::Heap));
+        assert!(used.after_gc && used.baseline);
+        let t = column_meta("dotnet.type:Shop.Order.count");
+        assert_eq!(
+            (t.unit, t.kind, t.region, t.baseline),
+            (Unit::Count, ColumnKind::Counter, SeriesRegion::Heap, false)
+        );
+        assert_eq!(column_meta("dotnet.threads").kind, ColumnKind::Counter);
+        assert!(not_a_growth_signal("dotnet.gc_count").is_some());
+        assert!(not_a_growth_signal("dotnet.heap_used").is_none());
+    }
+
+    #[test]
     fn a_newer_schema_is_refused_with_the_schema_error() {
         let dir = tempfile::tempdir().unwrap();
         series().save(dir.path()).unwrap();
@@ -796,7 +812,10 @@ pub fn column_meta(name: &str) -> ColumnMeta {
             meta(Count, Counter, Heap, false, true)
         };
     }
-    if (name.starts_with("jvm.class:") || name.starts_with("py.type:")) && name.ends_with(".count")
+    if (name.starts_with("jvm.class:")
+        || name.starts_with("py.type:")
+        || name.starts_with("dotnet.type:"))
+        && name.ends_with(".count")
     {
         return meta(Count, Counter, Heap, false, true);
     }
@@ -825,6 +844,29 @@ pub fn column_meta(name: &str) -> ColumnMeta {
         "jvm.jit_seconds" => meta(Seconds, Gauge, NonHeap, false, true),
         "jvm.metaspace_used" | "jvm.codecache_used" => meta(Bytes, Gauge, NonHeap, false, true),
         _ if name.starts_with("jvm.nmt.") => meta(Bytes, Gauge, NonHeap, false, true),
+        // .NET. The heap figures are read after the forced collection; the counts of runtime
+        // objects are levels of non-heap resources.
+        "dotnet.heap_used" | "dotnet.heap_size" | "dotnet.heap_committed" => {
+            meta(Bytes, Gauge, Heap, true, true)
+        }
+        "dotnet.heap_fragmented"
+        | "dotnet.gen0_size"
+        | "dotnet.gen1_size"
+        | "dotnet.gen2_size"
+        | "dotnet.loh_size"
+        | "dotnet.poh_size" => meta(Bytes, Gauge, Heap, false, true),
+        "dotnet.threads" => meta(Count, Counter, NonHeap, true, true),
+        "dotnet.threadpool_threads"
+        | "dotnet.timers"
+        | "dotnet.assemblies"
+        | "dotnet.alc_count"
+        | "dotnet.finalizer_pending" => meta(Count, Counter, NonHeap, false, true),
+        // Totals since the process started: they only rise, so they are not figures of what
+        // the process holds (see `not_a_growth_signal`).
+        "dotnet.gc_count" | "dotnet.gc_gen2_count" | "dotnet.jit_methods" => {
+            meta(Count, Counter, NonHeap, false, false)
+        }
+        "dotnet.allocated_bytes" => meta(Bytes, Gauge, Process, false, false),
         // Go.
         "go.heap_live" | "go.heap_objects" | "go.heap_inuse" => {
             meta(Bytes, Gauge, Heap, true, true)
@@ -876,8 +918,18 @@ pub const NOT_GROWTH_REASON: &str = "memory returned to the OS";
 /// says nothing of what the program holds. It is recorded and shown (and the gap split reads
 /// it), but never passes as growth: no finding is raised on it and no alloc-test votes by it.
 pub fn not_a_growth_signal(name: &str) -> Option<&'static str> {
-    (name == "go.released").then_some(NOT_GROWTH_REASON)
+    match name {
+        "go.released" => Some(NOT_GROWTH_REASON),
+        "dotnet.gc_count"
+        | "dotnet.gc_gen2_count"
+        | "dotnet.jit_methods"
+        | "dotnet.allocated_bytes" => Some(CUMULATIVE_REASON),
+        _ => None,
+    }
 }
+
+/// The gate-failure reason of a column that counts since the process started.
+pub const CUMULATIVE_REASON: &str = "a total since the process started, it only rises";
 
 #[cfg(test)]
 mod catalog_tests {

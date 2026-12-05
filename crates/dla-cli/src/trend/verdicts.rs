@@ -670,6 +670,20 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 }
                 class.clone()
             }
+            dla_core::harness::ProbeTarget::DotnetStatic { type_name, field } => {
+                format!("{type_name}.{field}")
+            }
+            dla_core::harness::ProbeTarget::DotnetClass { type_name } => type_name.clone(),
+            dla_core::harness::ProbeTarget::DotnetInstance { type_name } => {
+                // The agent reads no instance field: the coverage speaks and the detail says
+                // why the field was not read.
+                let mut v = coverage_verdict(inp, f);
+                v.detail = format!(
+                    "the instance fields of {type_name} were not measured (not supported for dotnet: instance probes need a heap walk; use the heap capture); {}",
+                    v.detail
+                );
+                return v;
+            }
             dla_core::harness::ProbeTarget::GoVar { package_dir, name } => {
                 format!("{package_dir}.{name}")
             }

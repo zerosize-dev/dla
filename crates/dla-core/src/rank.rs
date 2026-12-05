@@ -184,6 +184,12 @@ fn is_non_product_component(c: &str) -> bool {
     })
 }
 
+/// True for a directory of C# tests: its name ends in `.Tests` or `.Test` (`Shop.Tests`).
+fn is_dotnet_test_dir(dir: &str) -> bool {
+    let d = dir.to_ascii_lowercase();
+    d.ends_with(".tests") || d.ends_with(".test")
+}
+
 /// True when the file name is a test file of some runtime.
 fn is_test_file(name: &str) -> bool {
     name == "conftest.py"
@@ -196,6 +202,8 @@ fn is_test_file(name: &str) -> bool {
         || name.ends_with("Test.java")
         || name.ends_with("Tests.java")
         || name.ends_with("Test.kt")
+        || name.ends_with("Tests.cs")
+        || name.ends_with("Test.cs")
 }
 
 /// English words that end in `test`: a directory of one of these is not a package of test
@@ -246,6 +254,7 @@ pub fn is_non_product_site(site: &str) -> bool {
         .iter()
         .any(|d| NON_PRODUCT_DIRS.contains(&d.to_ascii_lowercase().as_str()))
         || parts.iter().any(|d| is_non_product_component(d))
+        || parts.iter().any(|d| is_dotnet_test_dir(d))
         || is_non_product_component(stem)
         || is_test_file(file)
 }
@@ -735,6 +744,22 @@ mod tests {
             writers: (0..writers).map(|i| format!("a.py:{}", i + 1)).collect(),
             removers: (0..removers).map(|i| format!("a.py:{}", i + 50)).collect(),
             ..Annotation::default()
+        }
+    }
+
+    #[test]
+    fn csharp_test_projects_and_files_are_not_product_code() {
+        for site in [
+            "src/Shop.Tests/OrderCache.cs:9",
+            "src/Shop.Test/Helper.cs:1",
+            "tests/Util.cs:3",
+            "src/Shop/OrderCacheTests.cs:12",
+            "src/Shop/OrderCacheTest.cs:12",
+        ] {
+            assert!(is_non_product_site(site), "{site}");
+        }
+        for site in ["src/Shop/OrderCache.cs:9", "src/Shop.Core/Latest.cs:2"] {
+            assert!(!is_non_product_site(site), "{site}");
         }
     }
 

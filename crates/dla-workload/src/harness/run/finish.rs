@@ -368,6 +368,7 @@ pub(super) fn stack_plan(os_has_signals: bool, runtime: Option<Runtime>) -> Stac
         Runtime::Rust | Runtime::Native => {
             StackAsk::Unsupported("this runtime has no stack on signal")
         }
+        Runtime::Dotnet => StackAsk::Unsupported("not supported for dotnet: stack on timeout"),
     }
 }
 

@@ -127,12 +127,13 @@ pub struct TrendReport {
 /// The live heap columns of a series, in the order an alloc-test summarizes the heap region by
 /// (the first one the series has): the bytes a runtime holds right now, never a high-water mark
 /// (`native.peak_bytes`, `os.vm_hwm`) or a process column (`os.rss`, `os.vm_data`).
-pub const LIVE_HEAP_COLUMNS: [&str; 5] = [
+pub const LIVE_HEAP_COLUMNS: [&str; 6] = [
     "jvm.heap_used",
     "go.heap_live",
     "node.heap_used",
     "py.traced",
     "native.live_bytes",
+    "dotnet.heap_used",
 ];
 
 /// True for a live heap column ([`LIVE_HEAP_COLUMNS`], and the Go heap read while the workload

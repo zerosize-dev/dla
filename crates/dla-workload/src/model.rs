@@ -276,6 +276,17 @@ pub fn is_test_path(rel: &str, lang: Lang, text: &str) -> bool {
         Lang::C | Lang::Cpp => {
             in_test_dir || stem.starts_with("test_") || stem.ends_with("_test") || stem == "test"
         }
+        Lang::CSharp => {
+            in_test_dir
+                || dirs
+                    .iter()
+                    .any(|d| d.ends_with(".Tests") || d.ends_with(".Test"))
+                || stem.ends_with("Tests")
+                || stem.ends_with("Test")
+                || text.contains("using Xunit")
+                || text.contains("using NUnit")
+                || text.contains("Microsoft.VisualStudio.TestTools")
+        }
     }
 }
 
@@ -430,6 +441,36 @@ impl Extract<'_> {
             Lang::Python => self.python(n, owner),
             Lang::JavaScript | Lang::TypeScript | Lang::Tsx => self.js(n, owner),
             Lang::C | Lang::Cpp => self.c(n),
+            Lang::CSharp => self.csharp(n, owner),
+        }
+    }
+
+    fn csharp(&mut self, n: Node, owner: Option<&str>) {
+        match n.kind() {
+            "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "record_declaration" => {
+                let name = self.name_of(n);
+                for c in self.children(n) {
+                    self.csharp(c, Some(&name));
+                }
+            }
+            "method_declaration" => {
+                let private = self
+                    .children(n)
+                    .into_iter()
+                    .any(|c| c.kind() == "modifier" && text(c, self.src) == "private");
+                if !private {
+                    let name = self.name_of(n);
+                    self.push(n, owner, &name);
+                }
+            }
+            _ => {
+                for c in self.children(n) {
+                    self.csharp(c, owner);
+                }
+            }
         }
     }
 

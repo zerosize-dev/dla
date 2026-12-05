@@ -318,6 +318,7 @@ mod tests {
             x: None,
             role: None,
             bytes: 1,
+            dump_bytes: None,
             ms: None,
             captured_at: String::new(),
             sha256: None,

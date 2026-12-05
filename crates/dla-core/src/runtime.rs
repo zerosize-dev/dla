@@ -16,8 +16,14 @@ string_enum! {
         Python = "python",
         /// C and C++.
         Native = "native",
+        /// C# on .NET.
+        Dotnet = "dotnet",
     }
 }
+
+/// Text every temporary dotnet stub carries, so an unfinished path is visible in its
+/// output. No finished path returns it.
+pub const DOTNET_PENDING_MARKER: &str = "[DOTNET-PENDING]";
 
 impl Runtime {
     /// The accepted `--lang` spellings, joined for help and error text.

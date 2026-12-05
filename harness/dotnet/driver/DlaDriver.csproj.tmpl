@@ -1,0 +1,24 @@
+<!-- TEMPLATE: not a standalone project. `dla harness gen` fills the placeholders and
+     writes DlaDriver.csproj outside the work copy. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>@@DLA_TFM@@</TargetFramework>
+    <AssemblyName>DlaDriver</AssemblyName>
+    <RootNamespace>DlaDriver</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="@@DLA_NAME@@.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="@@DLA_PROJECT_REF@@" />
+  </ItemGroup>
+
+</Project>

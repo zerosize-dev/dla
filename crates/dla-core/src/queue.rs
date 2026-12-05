@@ -1358,6 +1358,12 @@ pub const PYTEST_LOOP_COMMAND: &str = "dla harness gen --lang python --pytest";
 /// The command that makes the next batch of `runtime`: the project's own tests in a loop
 /// (`test_loop`, JVM) while a test-loop batch is left, else a driver with hooks.
 pub fn batch_command(runtime: &str, test_loop: bool) -> String {
+    if test_loop && runtime == "dotnet" {
+        return format!(
+            "{} the command of the xUnit loop batch is not written yet",
+            crate::runtime::DOTNET_PENDING_MARKER
+        );
+    }
     if test_loop {
         format!("dla harness gen --lang {runtime} --junit --next")
     } else {

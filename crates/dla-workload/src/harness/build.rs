@@ -123,6 +123,7 @@ fn source_tag(runtime: Runtime, phase: DumpPhase) -> &'static str {
         Runtime::Node => "node-agent",
         Runtime::Go => "go-harness",
         Runtime::Rust | Runtime::Native => "shim",
+        Runtime::Dotnet => "dotnet-agent",
     }
 }
 
@@ -137,6 +138,7 @@ fn type_prefix(runtime: Runtime) -> Option<&'static str> {
     match runtime {
         Runtime::Jvm => Some("jvm.class:"),
         Runtime::Python => Some("py.type:"),
+        Runtime::Dotnet => Some("dotnet.type:"),
         _ => None,
     }
 }
@@ -168,7 +170,10 @@ enum Class {
 
 fn classify(name: &str) -> Class {
     let meta = column_meta(name);
-    if name.starts_with("jvm.class:") || name.starts_with("py.type:") {
+    if name.starts_with("jvm.class:")
+        || name.starts_with("py.type:")
+        || name.starts_with("dotnet.type:")
+    {
         Class::Type
     } else if name.starts_with("probe:") {
         Class::Probe

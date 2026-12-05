@@ -452,6 +452,20 @@ fn targets_for(
         Runtime::Node => module.push(ProbeTarget::NodeModule {
             file: file.to_owned(),
         }),
+        Runtime::Dotnet => {
+            // The census owner is `<Namespace>.<Type>.<field>`: the type and its static field.
+            if let Some((type_name, field)) = c.owner.rsplit_once('.') {
+                if c.kind.contains("static") {
+                    specific.push(ProbeTarget::DotnetStatic {
+                        type_name: type_name.to_owned(),
+                        field: field.to_owned(),
+                    });
+                }
+                module.push(ProbeTarget::DotnetClass {
+                    type_name: type_name.to_owned(),
+                });
+            }
+        }
         Runtime::Go => {
             let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
             if driver && c.kind == "package-var" {

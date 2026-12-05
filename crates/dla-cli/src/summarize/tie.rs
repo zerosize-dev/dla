@@ -99,6 +99,7 @@ fn runtime_of_site(site: &str) -> Option<Runtime> {
         "py" => Some(Runtime::Python),
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some(Runtime::Node),
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Runtime::Native),
+        "cs" => Some(Runtime::Dotnet),
         _ => None,
     }
 }

@@ -578,6 +578,7 @@ pub fn gather(
                         .unwrap_or_else(|| role.to_owned())
                 }),
                 bytes: md.len(),
+                dump_bytes: note.and_then(|(_, c)| c.dump_bytes),
                 ms: note.and_then(|(_, c)| c.ms),
                 captured_at: rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
                 sha256: sha256_file(&e.path()),
@@ -1043,6 +1044,7 @@ mod tests {
             x: Some(x),
             role: None,
             bytes: 10,
+            dump_bytes: None,
             ms: None,
             captured_at: "2026-01-01T00:00:00Z".to_owned(),
             sha256: None,
@@ -1312,6 +1314,7 @@ mod tests {
             file: Some(file.into()),
             role: None,
             bytes: Some(5),
+            dump_bytes: None,
             ms: Some(42),
             error: error.map(str::to_owned),
         };

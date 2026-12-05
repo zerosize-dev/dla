@@ -1077,6 +1077,15 @@ fn write_agent(rt: Runtime, driver: bool, agent: &Path) -> Result<(), Refusal> {
         }
         Runtime::Node => write(&agent.join("dla-preload.cjs"), templates::NODE_AGENT),
         Runtime::Go => Ok(()),
+        Runtime::Dotnet => Err(refuse(
+            codes::TOOL_FAILED,
+            format!(
+                "{} the dotnet agent files are not written yet",
+                dla_core::runtime::DOTNET_PENDING_MARKER
+            ),
+            "the dotnet agent",
+            "wait for the dotnet harness to be finished",
+        )),
         Runtime::Rust | Runtime::Native => {
             if cfg!(windows) || (driver && rt == Runtime::Native) {
                 Ok(())
@@ -1859,6 +1868,17 @@ fn build_driver(d: &DriverCtx<'_>) -> Result<DriverBuild, Refusal> {
             write(&d.driver.join("dla_harness.c"), &text)?;
             out.hooks = templates::hooks(&text);
             out.edit = driver_rel("dla_harness.c");
+        }
+        Runtime::Dotnet => {
+            return Err(refuse(
+                codes::TOOL_FAILED,
+                format!(
+                    "{} the dotnet driver is not generated yet",
+                    dla_core::runtime::DOTNET_PENDING_MARKER
+                ),
+                "the dotnet driver",
+                "wait for the dotnet harness to be finished",
+            ));
         }
     }
     // Place copies where the build needs them now too, so the scratch copy is complete.

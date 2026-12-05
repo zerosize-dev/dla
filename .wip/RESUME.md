@@ -4528,3 +4528,16 @@ unattended run at a time and no builder beside it.
   => HIT 1/5 (finish line 2/5 not met) -> ship rc.1 as measurement tool with rate in README.
   Local build of skill_text test running (bm0hdcw9x). Next: README "Find rate" section + VERIFY section, snapshot, CI, main, bump rc.1, release.
 04:20 grading done -> u194/final-grades.md; HIT 1/5. Writing README+VERIFY.
+04:31 reviewed docs snapshot 29d869e on wip/progress, CI waiting (u194/ci-29d)
+05:30 main 3c637c4 (docs) + 943de54 Version 1.0.0-rc.1 pushed to main and dev branch; CI waiting (u194/ci-main). Next: dispatch release, rel-wait for v1.0.0-rc.1
+
+## 2026-12-05 07:3x — short finish done
+- CI on main 943de54 green 15/15 (run 47484100905; dynamic job slow at ~90 min, dev-branch run 47484102067 on the same commit also green).
+- Release run 47492242057 success; v1.0.0-rc.1 pre-release on 943de54 with 11 assets; linux-musl x86_64 checksum OK, prints "dla 1.0.0-rc.1".
+- Task 146 complete. Next release (1.0.0) only on the owner's go-ahead.
+
+## 2026-12-05 — C# support (task 147+)
+- Owner: "Let's add C# support before Release 1.0.0". Decisions in u195/decisions.md (Measured core; fixtures + 1 real project; rc.2 then 1.0.0 on go-ahead).
+- Survey: u195/survey/*.md (7 maps + critic). SDKs installed via apt: 8.0.134, 10.0.115. Spike workflow wd7tcssd4 -> u195/spike/{dyn,loop}/REPORT.md.
+- Spec: u195/spec.md (revision 2 + CORRECTIONS block). Builder rules: u195/builder-rules.md. Local branch csharp-work (from 943de54).
+- Order: P0 alone (workflow wc6982crl) -> commit locally on csharp-work -> P1/P2/P3 (worktrees off csharp-work) -> wip snapshot for 3-OS ClrMD check -> P4/P5 -> P6 -> CI -> real-project run -> rc.2.

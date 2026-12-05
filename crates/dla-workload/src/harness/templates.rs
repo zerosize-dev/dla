@@ -47,6 +47,31 @@ pub const NATIVE_DRIVER: &str = include_str!("../../../../harness/native/dla_har
 /// Rust driver template.
 pub const RUST_DRIVER: &str = include_str!("../../../../harness/rust/dla_harness.rs");
 
+/// .NET driver project template (`DlaDriver.csproj`).
+pub const DOTNET_DRIVER_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/driver/DlaDriver.csproj.tmpl");
+/// .NET driver source template (hooks to fill).
+pub const DOTNET_DRIVER: &str =
+    include_str!("../../../../harness/dotnet/driver/DlaHarness.cs.tmpl");
+/// .NET xUnit v2 loop project template.
+pub const DOTNET_XUNIT2_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/loop/xunit2/DlaXUnit2Loop.csproj.tmpl");
+/// .NET xUnit v2 loop driver source template (no hooks).
+pub const DOTNET_XUNIT2_LOOP: &str =
+    include_str!("../../../../harness/dotnet/loop/xunit2/DlaXUnit2Loop.cs.tmpl");
+/// .NET agent start-up hook.
+pub const DOTNET_AGENT_HOOK: &str = include_str!("../../../../harness/dotnet/agent/StartupHook.cs");
+/// .NET agent measurement code (also compiled into the xUnit v2 loop driver).
+pub const DOTNET_AGENT_VALUES: &str = include_str!("../../../../harness/dotnet/agent/Values.cs");
+/// .NET agent project file.
+pub const DOTNET_AGENT_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/agent/DlaAgent.csproj");
+/// .NET helper project file (reads dumps and traces).
+pub const DOTNET_TOOLS_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/tools/DlaDotnetTools.csproj");
+/// .NET helper program.
+pub const DOTNET_TOOLS_PROGRAM: &str = include_str!("../../../../harness/dotnet/tools/Program.cs");
+
 /// File name of the Go wrapper test written next to a `package main`.
 pub const GO_WRAPPER_FILE: &str = "zz_dla_harness_test.go";
 /// File name of the Go driver test written into the package under test.
@@ -160,6 +185,9 @@ mod tests {
             ("UNSAFE_EXTERN", ""),
             ("SELECT", "\"shop.CartTest\""),
             ("TESTS", "[\"tests/test_a.py\"]"),
+            ("NAME", "DlaHarness"),
+            ("TFM", "net8.0"),
+            ("PROJECT_REF", "../work/Shop/Shop.csproj"),
         ];
         for t in [
             JVM_DRIVER,
@@ -172,6 +200,10 @@ mod tests {
             GO_DRIVER,
             NATIVE_DRIVER,
             RUST_DRIVER,
+            DOTNET_DRIVER_PROJECT,
+            DOTNET_DRIVER,
+            DOTNET_XUNIT2_PROJECT,
+            DOTNET_XUNIT2_LOOP,
             JVM_AGENT,
             JVM_DUMP,
             PY_AGENT,
@@ -181,6 +213,44 @@ mod tests {
         ] {
             fill(t, &all).unwrap();
         }
+    }
+
+    #[test]
+    fn the_dotnet_templates_render_with_their_placeholders_replaced() {
+        let vars = [
+            ("NAME", "DlaHarness"),
+            ("TFM", "net8.0"),
+            ("PROJECT_REF", "../work/Shop/Shop.csproj"),
+            ("STEP", "100"),
+            ("WARMUP", "2"),
+            ("ROUNDS", "8"),
+            ("REPEAT", "64"),
+        ];
+        let project = fill(DOTNET_DRIVER_PROJECT, &vars).unwrap();
+        assert!(project.contains("<TargetFramework>net8.0</TargetFramework>"));
+        assert!(project.contains("<Compile Include=\"DlaHarness.cs\" />"));
+        assert!(project.contains("../work/Shop/Shop.csproj"));
+        let driver = fill(DOTNET_DRIVER, &vars).unwrap();
+        assert!(driver.contains("public static class DlaHarness"));
+        assert!(!driver.contains("@@DLA_"));
+        // The two hooks of a driver, each followed by the failing stub.
+        assert_eq!(hooks(&driver), vec!["setup", "unit"]);
+        for name in ["setup", "unit"] {
+            assert!(
+                driver.contains(&format!(
+                    "throw new NotImplementedException(\"DLA-HOOK {name} not filled\");"
+                )),
+                "{name}"
+            );
+        }
+        // The xUnit v2 loop has nothing to fill in.
+        let loop_src = fill(DOTNET_XUNIT2_LOOP, &vars).unwrap();
+        assert!(hooks(&loop_src).is_empty());
+        let loop_project = fill(DOTNET_XUNIT2_PROJECT, &vars).unwrap();
+        assert!(loop_project.contains("xunit.runner.utility"));
+        assert!(loop_project.contains("<AssemblyName>DlaHarness</AssemblyName>"));
+        // Without its placeholders the template is refused, never half written.
+        assert!(fill(DOTNET_DRIVER, &[]).is_err());
     }
 
     /// The text between the engine markers of a Go template.
