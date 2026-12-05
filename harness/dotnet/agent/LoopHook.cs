@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DlaAgent
@@ -43,10 +44,32 @@ namespace DlaAgent
 
         internal static void Run(Assembly entry)
         {
-            int code = Loop(entry);
+            int code = AsBackground(() => Loop(entry));
             Console.Out.Flush();
             Console.Error.Flush();
             Environment.Exit(code);
+        }
+
+        /// <summary>
+        /// Runs <paramref name="body"/> with the calling thread marked as a background thread. The
+        /// loop runs on the process's main thread, a foreground thread. The xUnit v3 runner waits
+        /// for foreground threads at the end of each run and forces the process to exit with code 1
+        /// when one is still running after 10 seconds: that is this thread, busy with the capture
+        /// of the checkpoint. A background thread is not waited for. The mark is put back after.
+        /// </summary>
+        internal static int AsBackground(Func<int> body)
+        {
+            Thread self = Thread.CurrentThread;
+            bool was = self.IsBackground;
+            try
+            {
+                self.IsBackground = true;
+                return body();
+            }
+            finally
+            {
+                self.IsBackground = was;
+            }
         }
 
         private static int Say(int code, string text)

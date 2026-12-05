@@ -279,6 +279,57 @@ namespace DlaDotnet.Tests
         }
     }
 
+    public class LoopHookThreadTests
+    {
+        [Fact]
+        public void The_loop_thread_is_a_background_thread_while_it_runs_and_is_restored_after()
+        {
+            bool? during = null;
+            bool? after = null;
+            int? code = null;
+            var t = new System.Threading.Thread(() =>
+            {
+                code = LoopHook.AsBackground(() =>
+                {
+                    during = System.Threading.Thread.CurrentThread.IsBackground;
+                    return 7;
+                });
+                after = System.Threading.Thread.CurrentThread.IsBackground;
+            })
+            {
+                IsBackground = false,
+            };
+            t.Start();
+            t.Join();
+            Assert.True(during);
+            Assert.False(after);
+            Assert.Equal(7, code);
+        }
+
+        [Fact]
+        public void The_mark_is_restored_when_the_body_throws()
+        {
+            bool? after = null;
+            var t = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    LoopHook.AsBackground(() => throw new InvalidOperationException("x"));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                after = System.Threading.Thread.CurrentThread.IsBackground;
+            })
+            {
+                IsBackground = false,
+            };
+            t.Start();
+            t.Join();
+            Assert.False(after);
+        }
+    }
+
     public class LoopHookParseTests
     {
         private const string Pass =

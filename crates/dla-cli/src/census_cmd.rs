@@ -11,7 +11,7 @@ use crate::{ctx::Ctx, fail::Res, parse::parse_enum, stage};
 /// Flags of `dla census`.
 #[derive(Args, Debug)]
 pub struct CensusArgs {
-    /// Runtime to enumerate: jvm | go | rust | node | python | native.
+    /// Runtime to enumerate: jvm | go | rust | node | python | dotnet | native.
     #[arg(long, value_parser = parse_enum::<Runtime>)]
     lang: Runtime,
 }

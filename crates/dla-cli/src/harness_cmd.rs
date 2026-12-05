@@ -51,7 +51,7 @@ impl std::str::FromStr for ProbesChoice {
 /// Flags of `dla harness gen`.
 #[derive(clap::Args, Debug)]
 pub struct GenArgs {
-    /// Runtime: jvm | go | rust | node | python | native.
+    /// Runtime: jvm | go | rust | node | python | dotnet | native.
     #[arg(long, value_parser = parse_enum::<Runtime>)]
     lang: Runtime,
     /// Workload ID from `dla workload discover` (default: the best-ranked main or script

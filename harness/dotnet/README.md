@@ -146,6 +146,14 @@ counts as a passing run.
   failed unit (`failed_units`), keeps the series and exits 0 while some test passed in some unit; exit 2
   when no test passed; exit 3 when it cannot run. An exception thrown by the entry point is counted in
   `aborted` too.
+- **Foreground thread check of the xUnit v3 runner.** After each in-process run the runner waits up to
+  10 seconds for foreground threads and then prints `[FATAL ERROR] Foreground threads were left running,
+  forcing process exit` and exits with code 1. The loop runs on the process's main thread, a foreground
+  thread, and a checkpoint with a histogram and a heap capture keeps it busy longer than that. Before the
+  change, `harness run H1 --capture histogram,heap,alloc` on a v3 test project failed with exit 1 in 3 of
+  3 runs here although every test passed. `LoopHook` now marks the main thread as a background thread while
+  the loop runs (`LoopHook.AsBackground`) and puts the mark back after: 7 of 7 runs exit 0. The runner's
+  line can still be printed; it no longer ends the process.
 - **C8, `Timer.ActiveCount`.** It compiles for `net8.0` and works (0, 2 after two timers, 1 after one
   dispose) on runtime 8 and 10. The column `dotnet.timers` stays.
 - **Runtime that ran.** `DOTNET_ROLL_FORWARD=LatestMajor` moved a `net8.0` app to runtime 10.0.15 here;
