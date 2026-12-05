@@ -384,6 +384,27 @@ pub(crate) fn choose_tfm(frameworks: &[String], sdk: Option<u32>) -> Result<Stri
     }
 }
 
+/// The assembly name of the project file `name` in `dir`. The file's own literal name or its
+/// stem is enough unless the name is an expression or a `Directory.Build.props` sets one;
+/// then MSBuild is asked, as for the run command.
+fn assembly_of_file(dir: &std::path::Path, name: &str, text: &str) -> String {
+    let by_text = assembly_of_text(name, text);
+    if project_info(text, "").assembly_name.is_some() {
+        return by_text;
+    }
+    let props_set_it = || {
+        dir.ancestors()
+            .map(|d| d.join("Directory.Build.props"))
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .any(|t| t.contains("AssemblyName"))
+    };
+    if text.contains("AssemblyName") || props_set_it() {
+        facts(dir, name).assembly.unwrap_or(by_text)
+    } else {
+        by_text
+    }
+}
+
 /// Assembly names of the projects of `root` that are not test projects, for function
 /// coverage. `bin` and `obj` of a project are left out.
 pub(crate) fn project_assemblies(root: &std::path::Path) -> Vec<String> {
@@ -413,7 +434,7 @@ pub(crate) fn project_assemblies(root: &std::path::Path) -> Vec<String> {
                 };
                 let info = project_info(&text, "");
                 if framework(&info).is_none() {
-                    found.insert(assembly_of_text(&name, &text));
+                    found.insert(assembly_of_file(&dir, &name, &text));
                 }
             }
         }
@@ -427,6 +448,32 @@ mod tests {
 
     fn fw(text: &str) -> Option<Framework> {
         framework(&project_info(text, ""))
+    }
+
+    /// Lists the assemblies of a tree with one project; needs `dotnet`.
+    fn assemblies_of(project: &str, props: Option<&str>) -> Option<Vec<String>> {
+        let d = tempfile::tempdir().unwrap();
+        sdk_major(d.path())?;
+        std::fs::write(d.path().join("Shop.csproj"), project).unwrap();
+        if let Some(p) = props {
+            std::fs::write(d.path().join("Directory.Build.props"), p).unwrap();
+        }
+        Some(project_assemblies(d.path()))
+    }
+
+    #[test]
+    fn an_assembly_name_that_is_an_expression_is_what_msbuild_says() {
+        let expr = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>
+<AssemblyName>Acme.$(MSBuildProjectName)</AssemblyName></PropertyGroup></Project>"#;
+        let Some(got) = assemblies_of(expr, None) else {
+            eprintln!("skipped: no dotnet");
+            return;
+        };
+        assert_eq!(got, ["Acme.Shop"]);
+        let plain = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>"#;
+        let props = "<Project><PropertyGroup><AssemblyName>Acme.$(MSBuildProjectName)</AssemblyName></PropertyGroup></Project>";
+        assert_eq!(assemblies_of(plain, Some(props)).unwrap(), ["Acme.Shop"]);
+        assert_eq!(assemblies_of(plain, None).unwrap(), ["Shop"]);
     }
 
     #[test]

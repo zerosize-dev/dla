@@ -186,7 +186,6 @@ fn relax_global_json(dest: &Path) -> bool {
         return false;
     }
     sdk.insert("rollForward".into(), "latestMajor".into());
-    sdk.insert("allowPrerelease".into(), true.into());
     fs::write(
         &path,
         serde_json::to_string_pretty(&v).unwrap_or_default() + "\n",
@@ -2259,7 +2258,33 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
                 .unwrap();
         assert_eq!(v["sdk"]["rollForward"], "latestMajor");
+        assert!(
+            v["sdk"].get("allowPrerelease").is_none(),
+            "a preview SDK must not become eligible"
+        );
+        fs::write(
+            d.path().join("global.json"),
+            r#"{"sdk":{"version":"6.0.100","allowPrerelease":true}}"#,
+        )
+        .unwrap();
+        assert!(relax_global_json(d.path()));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
+                .unwrap();
         assert_eq!(v["sdk"]["allowPrerelease"], true);
+        fs::write(
+            d.path().join("global.json"),
+            r#"{"sdk":{"version":"6.0.100","allowPrerelease":false}}"#,
+        )
+        .unwrap();
+        assert!(relax_global_json(d.path()));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            v["sdk"]["allowPrerelease"], false,
+            "the user's choice stays"
+        );
         fs::write(d.path().join("global.json"), r#"{"projects":["a"]}"#).unwrap();
         assert!(!relax_global_json(d.path()));
     }

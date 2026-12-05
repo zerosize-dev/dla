@@ -408,7 +408,11 @@ fn all_failing(project: &Path) {
 }
 
 fn loop_passes(app: &str, framework: &str) {
-    let fx = project_of(&[app], |_| {});
+    loop_passes_with(app, framework, |_| {});
+}
+
+fn loop_passes_with(app: &str, framework: &str, edit: impl Fn(&Path)) {
+    let fx = project_of(&[app], edit);
     let out = gen_ok(&fx, &loop_opts());
     let m = fx.ctx.harness("H1").unwrap();
     assert!(m.is_test_loop() && m.is_dotnet_loop() && !m.is_hook_driver());
@@ -452,6 +456,46 @@ fn the_xunit3_loop_runs_the_tests_every_round() {
     }
     let _g = lock();
     loop_passes("xunit3", "xunit3");
+}
+
+/// Moves the package versions of the test project into a `Directory.Packages.props` at the
+/// project root (central package management).
+fn central_packages(project: &Path) {
+    let csproj = project.join("Xunit2App.csproj");
+    let text = fs::read_to_string(&csproj).unwrap();
+    let mut versions = String::new();
+    let mut out = String::new();
+    for line in text.lines() {
+        if let (Some(a), Some(b)) = (line.find("Include=\""), line.find(" Version=\"")) {
+            let name = line[a + 9..].split('"').next().unwrap();
+            let version = line[b + 10..].split('"').next().unwrap();
+            versions.push_str(&format!(
+                "    <PackageVersion Include=\"{name}\" Version=\"{version}\" />\n"
+            ));
+            out.push_str(&format!("    <PackageReference Include=\"{name}\" />\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    fs::write(&csproj, out).unwrap();
+    fs::write(
+        project.join("Directory.Packages.props"),
+        format!(
+            "<Project>\n  <PropertyGroup>\n    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>\n  </PropertyGroup>\n  <ItemGroup>\n{versions}  </ItemGroup>\n</Project>\n"
+        ),
+    )
+    .unwrap();
+    fs::write(project.join("Directory.Build.props"), "<Project />\n").unwrap();
+}
+
+#[test]
+fn the_xunit2_loop_builds_where_package_versions_are_central() {
+    if !dotnet_or_skip() {
+        return;
+    }
+    let _g = lock();
+    loop_passes_with("xunit2", "xunit2", central_packages);
 }
 
 fn loop_failures(app: &str) {
