@@ -46,8 +46,9 @@ one reported memory leak. The answer key for each leak
 (what keeps the memory, the line that adds to it, the operation that triggers it) was prepared
 beforehand and kept sealed: nobody working on DLA read it until all five runs had ended.
 
-Each run was the plugin's skill in a headless Claude Code session given only "Find memory leaks in
-this project.", with the repository entry path, a 95-minute time budget and a 2-hour wall limit.
+Each run invoked the plugin's skill by name in a headless Claude Code session with the task "Find
+memory leaks in this project." and a note that the run is unattended and consent for privilege
+tiers 1-4 and raw values is given; the repository entry path, a 95-minute time budget and a 2-hour wall limit.
 The grading rules were written down before any key was read. A run is a **hit** when one finding
 names the documented leak, ends confirmed, and is one of the first three findings in the report.
 
@@ -64,10 +65,10 @@ names the documented leak, ends confirmed, and is one of the first three finding
 - Python client library: found by the holder census only (the exact holder and the line that
   adds to it), ranked 45th in its queue and never measured before the budget ran out.
 - Go library: the static goroutine check named the documented goroutine (one per upload, blocked
-  for ever), ranked 84th of 350 candidates. The run stopped itself after 29 of its 95 minutes
+  forever), ranked 84th of 350 candidates. The run stopped itself after 29 of its 95 minutes
   on a ledger dead end, before measuring it.
 - A second Python client library: the documented holder's probe grew 4,160 bytes per iteration
-  and passed the growth gate in a loop over one of the project's test files, about an hour in.
+  and passed the growth gate in a loop over the project's own test suite, about an hour in.
   The finding was never targeted (ranked 43rd of 99 candidates) and was closed unresolved when
   the budget ran out.
 - TypeScript library: not found. The drivers made only single request/response calls, never the
@@ -76,15 +77,16 @@ names the documented leak, ends confirmed, and is one of the first three finding
   final check did not (counting it gives 5 of 5 found).
 
 The target set before these runs was 2 hits of 5. It was not met. Five runs are a small sample:
-1 of 5 fits a true hit rate anywhere from about 1% to 72% (95% interval). An earlier blind round
+1 of 5 fits a true hit rate anywhere from about 0.5% to 72% (95% interval). An earlier blind round
 on five other projects, with 0.9.0-preview.7, had 0 hits.
 
-What this means in use: read a report as a ranked, measured list of where memory is kept, not
-as a verdict. In these runs the documented leak was more often among the listed but unmeasured
-findings, or among the measured but unresolved ones, than among the confirmed. A longer budget
-(each report states how many more minutes its open candidates need) and the open items at the
-top of the report are where to look next. The runs, the grading and the defects they showed are
-in [docs/VERIFY.md](docs/VERIFY.md#held-out-find-rate).
+What this means in use: read a report as a ranked list of where memory is kept, some places
+measured and some only listed, not as a verdict. In these runs the documented leak was more often
+among the listed but unmeasured findings, or among the measured but unresolved ones, than among the
+confirmed. A longer budget (each report states how many more minutes the findings it closed for
+lack of time would need) and the open items at the top of the report are where to look next. The
+runs, the grading and the defects they showed are in
+[docs/VERIFY.md](docs/VERIFY.md#held-out-find-rate).
 
 ## Status
 
