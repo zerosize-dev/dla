@@ -36,6 +36,56 @@ Memory leaks in open-source projects that were found with DLA, with their upstre
   [axios/axios#11513](https://github.com/axios/axios/pull/11513) (the caches keep the 100 most
   recently used agents), under review.
 
+## Find rate on held-out projects
+
+How often one unattended run finds a real, documented leak, measured with 0.9.0-preview.24,
+whose code this release keeps unchanged apart from the version number. The test used five
+open-source projects that DLA had never been run on or tuned for: three in Python, one in Go and
+one in TypeScript on Node.js. Each was checked out at the last release before an upstream fix of
+one reported memory leak. The answer key for each leak
+(what keeps the memory, the line that adds to it, the operation that triggers it) was prepared
+beforehand and kept sealed: nobody working on DLA read it until all five runs had ended.
+
+Each run was the plugin's skill in a headless Claude Code session given only "Find memory leaks in
+this project.", with the repository entry path, a 95-minute time budget and a 2-hour wall limit.
+The grading rules were written down before any key was read. A run is a **hit** when one finding
+names the documented leak, ends confirmed, and is one of the first three findings in the report.
+
+| Measure | Result |
+|---|---|
+| Hit: the documented leak found, confirmed and among the report's first three findings | **1 of 5** |
+| Found: a finding names the documented leak, in any state | 4 of 5 |
+| Found and confirmed | 1 of 5 |
+| Hit that the blind verifier also agrees with | 1 of 5 |
+
+- Python library: hit. The first finding in the report is the documented holder (a module-level
+  cache keyed by parsed nodes that only an explicit clear empties), confirmed from a measured
+  growth series about 30 minutes in; the verifier agrees.
+- Python client library: found by the holder census only (the exact holder and the line that
+  adds to it), ranked 45th in its queue and never measured before the budget ran out.
+- Go library: the static goroutine check named the documented goroutine (one per upload, blocked
+  for ever), ranked 84th of 350 candidates. The run stopped itself after 29 of its 95 minutes
+  on a ledger dead end, before measuring it.
+- A second Python client library: the documented holder's probe grew 4,160 bytes per iteration
+  and passed the growth gate in a loop over one of the project's test files, about an hour in.
+  The finding was never targeted (ranked 43rd of 99 candidates) and was closed unresolved when
+  the budget ran out.
+- TypeScript library: not found. The drivers made only single request/response calls, never the
+  long streaming call that triggers the leak. The census listed the function the leak is in, but
+  at a different holder and with no mechanism; the two graders counted that row as found, the
+  final check did not (counting it gives 5 of 5 found).
+
+The target set before these runs was 2 hits of 5. It was not met. Five runs are a small sample:
+1 of 5 fits a true hit rate anywhere from about 1% to 72% (95% interval). An earlier blind round
+on five other projects, with 0.9.0-preview.7, had 0 hits.
+
+What this means in use: read a report as a ranked, measured list of where memory is kept, not
+as a verdict. In these runs the documented leak was more often among the listed but unmeasured
+findings, or among the measured but unresolved ones, than among the confirmed. A longer budget
+(each report states how many more minutes its open candidates need) and the open items at the
+top of the report are where to look next. The runs, the grading and the defects they showed are
+in [docs/VERIFY.md](docs/VERIFY.md#held-out-find-rate).
+
 ## Status
 
 Pre-release, milestone M6 (archetype labels, strong findings, explanations, gates, hooks and

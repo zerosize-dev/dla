@@ -4500,3 +4500,31 @@ unattended run at a time and no builder beside it.
 - Bump script now u192/bump.sh (also replaces the dependency versions in Cargo.toml; fails if the old version is left).
 - Blind chain started 21:12: u192/blind-chain.sh, log u192/blind-chain.log; waiter u193/chain-wait.sh (re-arm after each event). CI waiter for main: u193/ci-main.
 - Hidden keys u191/hidden/** NOT read until CHAIN DONE.
+
+## 2026-12-05 00:10 UTC
+- bl-servicebus ended 00:05 (wall 5551 s): INCOMPLETE 209 open, budget used 1h31/1h35; confirmed 3, disputed 8. Run dir /root/dla-real/bl-servicebus/project/.dla/20261204-223259-e8e1. Not graded yet.
+- bl-rclone started 00:05 (pid 1588). Disk was 2.1 GB free: deleted 753 stale dla-* hash dirs in target/debug/build (older than 12-04 18:00), now 6.8 GB free. A full rebuild may be needed before the next local test run.
+- Waiters: chain-wait bnq5mnil2, disk-watch bbyxaobtz (u193/disk-watch.sh, warns < 1.5 GB).
+
+## 2026-12-05 00:37 UTC
+- bl-rclone ended 00:36 (wall 1806 s, 29 of 95 min): ABORTED. incomplete_reason: blocker refusal growth-not-tied. F1 (node) and F3 (go, vfs.VFS retained after Shutdown): alloc-tests favor leak on whole-process columns; confirm refused growth-not-tied (Go has no dump reader; Node growth equal in a control); close-as-unresolved refused leak-favored. Dead end in the ledger rules: a finding that can be neither confirmed nor closed. 1324 Go candidates closed time_budget. Report: confirmed 3, disputed 1, reproduced through public API 4. Run dir /root/dla-real/bl-rclone/project/.dla/20261205-000545-4881. DEFECT to record in VERIFY (no fix in the short finish).
+- bl-connect started 00:36 (pid 29033). chain-wait re-armed.
+
+## 2026-12-05 02:10 UTC
+- bl-connect ended 02:08 (wall 5528 s, 1h31 of 1h35 used): INCOMPLETE 22 open; stop hook let it through after 3 stops with no ledger change (F183-F187). confirmed 1, disputed 3 (N-RELEASE). 8 harness runs only, 34/367 node entry points. Run dir /root/dla-real/bl-connect/project/.dla/20261205-003624-4053.
+- bl-kafka started 02:08 (pid 7696); expected end ~03:45. chain-wait re-armed. Then CHAIN DONE -> grade.
+
+## 2026-12-05 02:40 UTC: container restart
+- Container restarted ~02:37; it killed bl-kafka attempt 1 (~29 min in) and the chain. Moved to /root/dla-real/bl-kafka-killed (+ .driver.log); not read, not graded.
+- Claude Code went 2.1.336 -> 2.1.337 with the restart (runs 1-4 used 2.1.336; the kafka rerun uses 2.1.337). Record in the result.
+- Rerun: u193/kafka-rerun.sh (nohup setsid), started bl-kafka at 02:38 (run.py pid 276); it appends "CHAIN DONE" to u192/blind-chain.log. chain-wait re-armed.
+- Grading rules pre-registered: u193/grade-rules.md (sha256 in u193/grade-rules.sha256), written 02:10 before any key read.
+- target/debug/build stale dirs deleted at 00:10 (6.5 GB); a full rebuild is needed before local tests.
+2026-12-05T04:11 CHAIN DONE; kafka INCOMPLETE 59 open, confirmed 1 + 2 disputed. Blind phase over; hidden keys may now be read.
+04:25 keys split into u194/keys/<name>.md. Grading workflow wf_a85966b6-816 (task wrs60ofo6) running.
+  My own pre-check: astroid HIT (F120 #1, confirmed, verifier agrees); servicebus FOUND F242 (census only, rank 45, suspected);
+  rclone FOUND go/F7 (detector at tus-uploader.go:188, rank 84, run aborted 29 min); kafka FOUND F165 (_pending_tasks, S2 column grew,
+  unresolved(time_budget), rank 43, no alloc-test); connect borderline F165 (run-call.ts:111 abort listener, registration-table, suspected).
+  => HIT 1/5 (finish line 2/5 not met) -> ship rc.1 as measurement tool with rate in README.
+  Local build of skill_text test running (bm0hdcw9x). Next: README "Find rate" section + VERIFY section, snapshot, CI, main, bump rc.1, release.
+04:20 grading done -> u194/final-grades.md; HIT 1/5. Writing README+VERIFY.

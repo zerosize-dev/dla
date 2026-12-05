@@ -604,6 +604,46 @@ Gaps that `jvm-invoice-render` and `node-price-board` exposed in the dynamic pol
 | "Leave the consumer out" was cut off before the model read it, and the next driver slowed the consumer | corrected | Two drivers missed the adding lines of a guarded writer with one set-up; the hold sentence ended with "change `setup()` too (for example, leave out what ...", and the output bound cuts an entry at 160 characters, so the model slowed the consumer, which still drained what the unit added. The sentence now starts with the action ("F1: change `setup()`: leave out what consumes or resets the state (absent, not slowed: a slow consumer still drains it); ..."), the `next` entry of `dla trend` opens with the hold, and the driver block of a held target has the sentence as the first line under the target's own, with the set-up function of that runtime's skeleton. The skill's references (`stages.md`, `rust.md`) say once that a guard that fills when nothing drains it is run with the consumer absent. When the hold applies is unchanged | `queue.rs` (the sentence, 160 characters), `writer_lines.rs` (the block and the trend entry, three mutations); the list line of `dla ledger list` (`focus`) still ends with the harness-gen command after the hold sentence |
 | The harness-graph summaries wrote `source.harness` and nothing pinned it | corrected | Round W made the JVM heap-graph and the Node heap-snapshot summaries write the harness of a series when every dump lies under one `harness/<H>/`; removing that line failed no test. `summarize_jvm.rs` (`a_heap_graph_series_names_its_harness_only_when_every_dump_lies_under_one`) now asserts `source.harness = "H1"` for dumps under one harness and none for dumps outside any harness or under two; `summarize_node.rs` (`a_snapshot_series_names_its_harness_when_every_snapshot_lies_under_one`) asserts the same for one harness and outside any (snapshots of two harnesses are refused before a series is written) | `summarize_jvm.rs`, `summarize_node.rs` (mutation of each line) |
 
+## Held-out find rate
+
+Five unattended runs of 0.9.0-preview.24 on five open-source projects that DLA had never been run
+on or tuned for (three Python, one Go, one TypeScript on Node.js), each at the last release before
+an upstream fix of one reported memory leak. The answer keys (holder, adder, missing removal,
+trigger, and other places a correct report could name) were prepared before the runs and not read
+until all five had ended. Nothing in DLA changed between the first run and the last. Each run: the
+plugin's skill in a headless Claude Code session (effort high, from the skill's frontmatter), the
+prompt "Find memory leaks in this project.", entry path repository, budget 95 minutes, wall limit
+2 hours, one run at a time on one machine with nothing else building. The grading rules were
+written and hashed before any key was read: FOUND (a ledger finding of any state names the key's
+holder, adder, missing-removal site or one of its other places, or the same mechanism at the same
+place; a finding at a different holder that only shares a word does not count), CONFIRMED (that
+finding ends confirmed; confirmed but disputed by the verifier counts and the dispute is reported),
+TOP 3 (it is one of the first three findings of the report) and HIT (all three). Two graders per
+run worked independently and agreed on every FOUND, CONFIRMED and TOP 3 value, so no third grader
+was needed; every grade was then checked against the key text and the cited ledger events.
+
+| Project | Hit | Found | Confirmed | Stopped before | Why |
+|---|---|---|---|---|---|
+| Python library | yes | yes, the first finding | yes, the verifier agrees | - | The census listed the holder, a focus driver parsed and inferred code with the key's trigger, its probe grew 175 entries per iteration, and the finding was confirmed about 30 minutes in |
+| Python client library | no | yes (census only) | no | a driver reaching it | The census listed the exact holder and adder; ranked 45th, never targeted, closed `suspected_static_only(time_budget)`. The run spent its budget on other candidates, and the remedy text says the package's entry points need a message broker, while the key reaches the leak with mock objects |
+| Go library | no | yes (static goroutine check) | no | a driver reaching it | The goroutine check named the key's adder (a goroutine started per upload that never ends); ranked 84th of 350, never targeted. The run aborted itself after 29 of its 95 minutes on the ledger dead end below |
+| TypeScript library | no | no | no | a driver triggering it | The only driver made single request/response calls; the key's trigger is one long streaming call reading many messages. A census row sits at the function the leak is in, at a different holder (an abort-signal listener) with no mechanism. Both graders counted it as found ("partly" at the finding stage); the check did not, under the rule above. Counting it makes FOUND 5 of 5 |
+| Second Python client library | no | yes (census, measured) | no | confirmation | The key's holder grew 4,160 bytes per iteration with a passing growth gate in a loop over one test file, 59 minutes in (41 minutes in at the same slope, below the gate's point count). The finding was ranked 43rd of 99, never targeted, never alloc-tested, and closed `unresolved(time_budget)` at the budget floor |
+
+Result: HIT 1 of 5 (the 95% interval for 1 of 5 is about 1% to 72%), FOUND 4 of 5, FOUND and
+CONFIRMED 1 of 5, HIT without a verifier dispute 1 of 5. The target set before the runs was 2 hits
+of 5; it was not met. Four runs ran on Claude Code 2.1.336. A container restart killed the fifth
+run's first attempt 29 minutes in; that attempt was set aside unread and the run was started again
+from a clean copy on Claude Code 2.1.337, which the restart had installed.
+
+| Item | Status | Evidence | Resolution |
+|---|---|---|---|
+| A finding can be neither confirmed nor closed, and the run aborts with budget left | open | The Go run: two findings had alloc-tests that favored leak on whole-process columns only. `dla ledger confirm` was refused `growth-not-tied` (no probe or heap dump tied the growth to their holders; the Go worker has no heap-dump reader in this setup, and the Node growth was equal in a control), and resolving them `unresolved` was refused `leak-favored`. The model ran `dla run abort --blocker refusal` at 29 of 95 minutes with 1,325 Go candidates unmeasured | Not fixed in this release. A finding whose growth is leak-favored but cannot be tied needs a terminal state of its own (for example unresolved with the reason "growth not attributable") so the run goes on |
+| Measured growth at a census holder from a broad loop is not targeted before the budget floor | open | The second Python client run: the column of the key's holder passed the growth gate in the test-file loop, and the gate listed the finding as closed unresolved with a grown column, but the queue kept its static rank (43rd); no focus driver or alloc-test was made, and close-rest closed it at the floor. Earlier rounds keep measured growth open while the budget is above its floor; at the floor nothing forces it | Not fixed in this release. A finding whose column passed the gate should move to the head of the queue when the growth is measured, not when the budget is spent |
+| The stop hook lets a run end after three stops with no ledger change while items are open | open | Four of five runs ended this way (open items 23, 209, 22 and 59); the first ended with 17 of its 95 budget minutes left | Not fixed in this release. The hook releases the stop to avoid an endless loop; it does not tell a finished run from a stalled one |
+| A remedy text calls a whole package unreachable without a server | open | The first Python client run wrote that most of the package's entry points need a connected receiver or sender on a message broker, for candidates that a mock message and a mock receiver reach in one process | Not fixed in this release |
+| A targeted finding whose code never ran gets no driver of its own | open | The TypeScript run: the finding at the leak's function was in a harness target list, its module was never loaded (probe "module not loaded" in every series), and the run spent the rest of its budget on a growing listener cluster elsewhere | Not fixed in this release |
+
 ## Verification backlog
 
 Detector rule IDs, tool flags and fingerprints that came from memory or secondary sources.
