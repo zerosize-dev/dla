@@ -76,7 +76,13 @@ pub(crate) fn sdk_verb(exe_name: &str, args: &[String]) -> Option<String> {
         return None;
     }
     let verb = args.iter().skip(1).find(|a| !a.starts_with('-'))?;
-    SDK_VERBS.contains(&verb.as_str()).then(|| verb.clone())
+    if SDK_VERBS.contains(&verb.as_str()) {
+        return Some(verb.clone());
+    }
+    // The SDK started by path: `dotnet <sdk>/MSBuild.dll ...` or `dotnet <sdk>/dotnet.dll ...`.
+    let file = verb.rsplit(['/', '\\']).next().unwrap_or(verb);
+    let file = file.to_ascii_lowercase();
+    (file == "msbuild.dll" || file == "dotnet.dll").then_some(file)
 }
 
 /// The major version in the `Microsoft.NETCore.App/<version>/` path of a maps text.
@@ -194,7 +200,7 @@ pub(crate) fn plan(req: &Request) -> Result<Plan, AttachError> {
         };
         return Err(AttachError::not_ready(
             format!(
-                "process {pid} is `dotnet {verb}`, the SDK command, and not the app it starts; the tools would measure the SDK"
+                "{pid} is the dotnet CLI (dotnet {verb}), not the app: attach to its child; the tools would measure the SDK"
             ),
             "the pid of the app process (the child of `dotnet run`), or run the app as `dotnet <app>.dll`",
             hint,
@@ -680,6 +686,25 @@ mod tests {
             None
         );
         assert_eq!(sdk_verb("myapp", &args(&["myapp", "run"])), None);
+    }
+
+    #[test]
+    fn the_sdk_started_by_dll_path_is_the_sdk_and_not_the_app() {
+        for a in [
+            &[
+                "dotnet",
+                "/usr/lib/dotnet/sdk/10.0.115/MSBuild.dll",
+                "/nodemode:1",
+            ][..],
+            &["dotnet", "/usr/lib/dotnet/sdk/10.0.115/dotnet.dll", "run"][..],
+            &["dotnet", "-d", "C:\\sdk\\MSBuild.dll"][..],
+        ] {
+            assert!(sdk_verb("dotnet", &args(a)).is_some(), "{a:?}");
+        }
+        assert_eq!(
+            sdk_verb("dotnet", &args(&["dotnet", "/srv/app/MyMSBuild.dll"])),
+            None
+        );
     }
 
     #[test]

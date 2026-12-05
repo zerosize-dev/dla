@@ -66,7 +66,7 @@ namespace DlaDotnetTools
             var edgeAddr = new List<ulong>();
             var typeIndex = new Dictionary<ulong, int>();
             var typeNames = new List<string>();
-            var typeKind = new List<byte>(); // 0 instance, 1 reference array, 2 value array
+            var typeKind = new List<byte>(); // 0 instance, 1 array that holds references (also structs with references), 2 plain value array
             long strings = 0;
             bool truncated = false;
             foreach (ClrObject obj in heap.EnumerateObjects())
@@ -86,7 +86,7 @@ namespace DlaDotnetTools
                     ti = typeNames.Count;
                     typeIndex[t.MethodTable] = ti;
                     typeNames.Add(TypeNames.Normalize(t.Name));
-                    typeKind.Add((byte)(t.IsArray ? (t.ComponentType != null && t.ComponentType.IsObjectReference ? 1 : 2) : 0));
+                    typeKind.Add((byte)(t.IsArray ? (t.ComponentType != null && (t.ComponentType.IsObjectReference || t.ComponentType.ContainsPointers) ? 1 : 2) : 0));
                 }
                 addrs.Add(obj.Address);
                 sizes.Add((uint)Math.Min(obj.Size, uint.MaxValue));

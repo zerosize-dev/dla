@@ -2912,10 +2912,9 @@ impl UnrunHarness {
                 "jvm" => {
                     "; for a JVM project with JUnit 5 tests, dla harness gen --lang jvm --junit runs an existing test in a loop instead".to_owned()
                 }
-                "dotnet" => format!(
-                    "; {} the hint for the xUnit loop is not written yet",
-                    crate::runtime::DOTNET_PENDING_MARKER
-                ),
+                "dotnet" => {
+                    "; for a C# project with xUnit tests, dla harness gen --lang dotnet --dotnet-test runs the existing tests in a loop instead".to_owned()
+                }
                 _ => String::new(),
             };
             format!(

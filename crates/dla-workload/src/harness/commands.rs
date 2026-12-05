@@ -78,6 +78,35 @@ pub struct Switches {
     /// Driver mode, Kotlin project: the `kotlin-stdlib` jar added to the driver's build and
     /// run class paths.
     pub kotlin_stdlib: Option<String>,
+    /// C#: what the project's files say (command mode).
+    pub dotnet: Option<DotnetSpec>,
+}
+
+/// Which xUnit generation a .NET test loop runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotnetLoop {
+    /// xUnit 2: a rendered loop driver with `xunit.runner.utility`.
+    XUnit2,
+    /// xUnit 3: the test executable itself, with the agent's loop hook.
+    XUnit3,
+}
+
+/// What the .NET plans need from the project's files; `dla harness gen` reads them.
+#[derive(Debug, Clone, Default)]
+pub struct DotnetSpec {
+    /// The project (`*.csproj`, relative to the scratch copy): command mode runs it, a hook
+    /// driver references it, a test loop runs its tests.
+    pub project: String,
+    /// Simple name of that project's assembly.
+    pub assembly: String,
+    /// Target framework the driver or the v2 loop is built for.
+    pub tfm: String,
+    /// The framework the project is built for when it has several (`-f`).
+    pub build_framework: Option<String>,
+    /// Assembly names of the project's own (non-test) projects: function coverage reads them.
+    pub project_assemblies: Vec<String>,
+    /// Set for a test loop.
+    pub test_loop: Option<DotnetLoop>,
 }
 
 /// What a JVM harness needs to measure the native side of a JNI boundary.
@@ -461,12 +490,7 @@ pub fn plan(
         Runtime::Go => plan_go(w, iter_arg, layout)?,
         Runtime::Rust => plan_rust(w, iter_arg, layout)?,
         Runtime::Native => plan_native(w, iter_arg, layout),
-        Runtime::Dotnet => {
-            return Err(format!(
-                "{} the dotnet command plan is not written yet",
-                dla_core::runtime::DOTNET_PENDING_MARKER
-            ));
-        }
+        Runtime::Dotnet => plan_dotnet(w, iter_arg, layout, sw)?,
     };
     if p.run.cwd.is_empty() {
         p.run.cwd = cwd.to_owned();
@@ -868,6 +892,8 @@ pub struct DriverSpec {
     /// runtime class path, see [`ClasspathSet::Main`]) instead of the workload's classes
     /// directory; the hooks driver is compiled and run against it.
     pub main_build: Option<JunitSpec>,
+    /// C#: the project and the loop kind.
+    pub dotnet: Option<DotnetSpec>,
 }
 
 /// Build tool of a JUnit repeat harness.
@@ -998,6 +1024,177 @@ fn plan_resolved(
         gaps,
         files: Vec::new(),
     }
+}
+
+/// Environment of the build commands of a .NET harness: no telemetry, no build server and no
+/// node or compiler process that outlives the build.
+fn dotnet_build_env() -> Vec<(String, String)> {
+    [
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("DOTNET_NOLOGO", "1"),
+        ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
+        ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"),
+        ("MSBUILDDISABLENODEREUSE", "1"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .collect()
+}
+
+/// `dotnet build <project> -c Release -o <out>`: the output directory is outside the copy.
+fn dotnet_build(project: &str, out: &Path, cwd: &str, framework: Option<&str>) -> CommandSpec {
+    let mut argv: Vec<String> = [
+        "dotnet",
+        "build",
+        project,
+        "-c",
+        "Release",
+        "-o",
+        &abs(out),
+        "-nologo",
+        "-v",
+        "q",
+        "-p:UseSharedCompilation=false",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    if let Some(f) = framework {
+        argv.push("-f".to_owned());
+        argv.push(f.to_owned());
+    }
+    CommandSpec {
+        argv,
+        cwd: cwd.to_owned(),
+        env: dotnet_build_env(),
+    }
+}
+
+/// The environment that loads the agent into the target process only: the start-up hook,
+/// the mode, the entry assembly the agent measures and the roll-forward policy. A hook
+/// the caller's environment already names stays in front of ours.
+fn dotnet_run_env(
+    layout: &Layout,
+    mode: &str,
+    entry: &str,
+    projects: &[String],
+) -> Vec<(String, String)> {
+    let hook = abs(&layout.agent.join("DlaAgent.dll"));
+    let hooks = match std::env::var("DOTNET_STARTUP_HOOKS") {
+        Ok(old) if !old.is_empty() => format!("{old}{}{hook}", path_sep()),
+        _ => hook,
+    };
+    let mut env = vec![
+        ("DOTNET_STARTUP_HOOKS".to_owned(), hooks),
+        ("DLA_MODE".to_owned(), mode.to_owned()),
+        ("DLA_ENTRY_ASSEMBLY".to_owned(), entry.to_owned()),
+    ];
+    if !projects.is_empty() {
+        env.push(("DLA_PROJECT_ASSEMBLIES".to_owned(), projects.join(",")));
+    }
+    // An app built for an older runtime runs on the newest one installed, unless the
+    // caller chose a policy.
+    if std::env::var_os("DOTNET_ROLL_FORWARD").is_none() {
+        env.push(("DOTNET_ROLL_FORWARD".to_owned(), "LatestMajor".to_owned()));
+    }
+    env
+}
+
+/// Command mode for C#: the workload's `dotnet run -c Release --project <csproj> -- <args>`
+/// is built once with `dotnet build` and run as `dotnet <out>/<assembly>.dll <args>`, so no
+/// parent process (`dotnet run`) loads the hook.
+fn plan_dotnet(
+    w: &Workload,
+    iter_arg: Option<&str>,
+    layout: &Layout,
+    sw: &Switches,
+) -> Result<Plan, String> {
+    let d = sw
+        .dotnet
+        .as_ref()
+        .ok_or("the project's files were not read")?;
+    let words = shell_words(&w.command)
+        .ok_or_else(|| format!("{:?} is not a plain `dotnet run` command", w.command))?;
+    if words.first().map(String::as_str) != Some("dotnet") || !words.iter().any(|x| x == "run") {
+        return Err(format!("{:?} is not a `dotnet run` command", w.command));
+    }
+    let prog_args = match words.iter().position(|x| x == "--") {
+        Some(i) => words[i + 1..].to_vec(),
+        None => Vec::new(),
+    };
+    let out = layout.driver.join("app");
+    let dll = abs(&out.join(format!("{}.dll", d.assembly)));
+    let mut argv = vec!["dotnet".to_owned(), dll];
+    argv.extend(apply_iter(prog_args, iter_arg));
+    Ok(Plan {
+        build: Some(dotnet_build(
+            &d.project,
+            &out,
+            &w.cwd,
+            d.build_framework.as_deref(),
+        )),
+        run: CommandSpec {
+            argv,
+            cwd: w.cwd.clone(),
+            env: dotnet_run_env(layout, "command", &d.assembly, &d.project_assemblies),
+        },
+        agent: AgentKind::DotnetStartupHook,
+        gaps: Vec::new(),
+        files: Vec::new(),
+    })
+}
+
+/// Driver mode for C#: the rendered driver project (`DlaDriver.csproj` in the driver
+/// directory) is built next to the agent and run as `dotnet DlaDriver.dll`; an xUnit 3 loop
+/// is the test project's own executable.
+fn plan_dotnet_driver(cwd: &str, layout: &Layout, spec: &DriverSpec) -> Result<Plan, String> {
+    let d = spec
+        .dotnet
+        .as_ref()
+        .ok_or("the project's files were not read")?;
+    let out = layout.driver.join("out");
+    let (build, run_dll, mode, entry, mut env) = match d.test_loop {
+        Some(DotnetLoop::XUnit3) => (
+            dotnet_build(&d.project, &out, cwd, d.build_framework.as_deref()),
+            abs(&out.join(format!("{}.dll", d.assembly))),
+            "testloop",
+            d.assembly.clone(),
+            Vec::new(),
+        ),
+        other => {
+            let mut env = Vec::new();
+            if other == Some(DotnetLoop::XUnit2) {
+                env.push((
+                    "DLA_TEST_ASSEMBLY".to_owned(),
+                    abs(&out.join(format!("{}.dll", d.assembly))),
+                ));
+            }
+            (
+                dotnet_build(
+                    &abs(&layout.driver.join("DlaDriver.csproj")),
+                    &out,
+                    cwd,
+                    None,
+                ),
+                abs(&out.join("DlaDriver.dll")),
+                "driver",
+                "DlaDriver".to_owned(),
+                env,
+            )
+        }
+    };
+    env.extend(dotnet_run_env(layout, mode, &entry, &d.project_assemblies));
+    Ok(Plan {
+        build: Some(build),
+        run: CommandSpec {
+            argv: vec!["dotnet".to_owned(), run_dll],
+            cwd: cwd.to_owned(),
+            env,
+        },
+        agent: AgentKind::DriverDotnet,
+        gaps: Vec::new(),
+        files: Vec::new(),
+    })
 }
 
 /// Plans the build and run of a driver-mode harness for runtime `rt`.
@@ -1263,12 +1460,7 @@ pub fn plan_driver(
                 files: Vec::new(),
             }
         }
-        Runtime::Dotnet => {
-            return Err(format!(
-                "{} the dotnet driver plan is not written yet",
-                dla_core::runtime::DOTNET_PENDING_MARKER
-            ));
-        }
+        Runtime::Dotnet => plan_dotnet_driver(cwd, layout, spec)?,
     };
     for (k, v) in &sw.env {
         if !plan.run.env.iter().any(|(ek, _)| ek == k) {
@@ -1871,5 +2063,114 @@ mod tests {
         assert_eq!(p.agent, AgentKind::DriverJvm);
         let jto = env(&p.run, "JAVA_TOOL_OPTIONS").unwrap();
         assert!(jto.contains("-javaagent:"), "{jto}");
+    }
+
+    fn net_spec(test_loop: Option<DotnetLoop>) -> DotnetSpec {
+        DotnetSpec {
+            project: "App/App.csproj".into(),
+            assembly: "App".into(),
+            tfm: "net8.0".into(),
+            build_framework: Some("net8.0".into()),
+            project_assemblies: vec!["App".into(), "Lib".into()],
+            test_loop,
+        }
+    }
+
+    #[test]
+    fn a_dotnet_command_plan_builds_then_runs_the_dll_with_the_hook() {
+        let w = wl(
+            Runtime::Dotnet,
+            "dotnet run -c Release --project App/App.csproj -- --count 100",
+        );
+        let sw = Switches {
+            dotnet: Some(net_spec(None)),
+            ..Switches::default()
+        };
+        let p = plan(&w, Some("--count {n}"), &layout(), &sw, None).unwrap();
+        let build = p.build.unwrap();
+        assert_eq!(build.argv[..2], ["dotnet", "build"]);
+        assert!(build.argv.iter().any(|a| a == "-f"), "{:?}", build.argv);
+        assert_eq!(
+            p.run.argv,
+            [
+                "dotnet",
+                "/r/harness/H1/driver/app/App.dll",
+                "--count",
+                "{n}"
+            ]
+        );
+        assert_eq!(p.agent, AgentKind::DotnetStartupHook);
+        assert_eq!(env(&p.run, "DLA_MODE"), Some("command"));
+        assert_eq!(env(&p.run, "DLA_ENTRY_ASSEMBLY"), Some("App"));
+        assert_eq!(env(&p.run, "DLA_PROJECT_ASSEMBLIES"), Some("App,Lib"));
+        assert!(
+            env(&p.run, "DOTNET_STARTUP_HOOKS").is_some_and(|h| h.ends_with("DlaAgent.dll")),
+            "{:?}",
+            p.run.env
+        );
+        assert!(env(&p.run, "DOTNET_ROLL_FORWARD").is_some());
+    }
+
+    #[test]
+    fn a_dotnet_driver_plan_names_the_driver_assembly_and_the_loop_modes() {
+        let hook = DriverSpec {
+            dotnet: Some(net_spec(None)),
+            ..DriverSpec::default()
+        };
+        let p = plan_driver(
+            Runtime::Dotnet,
+            None,
+            ".",
+            &layout(),
+            &Switches::default(),
+            &hook,
+        )
+        .unwrap();
+        assert_eq!(p.agent, AgentKind::DriverDotnet);
+        assert_eq!(p.run.argv[1], "/r/harness/H1/driver/out/DlaDriver.dll");
+        assert_eq!(env(&p.run, "DLA_MODE"), Some("driver"));
+        assert_eq!(env(&p.run, "DLA_ENTRY_ASSEMBLY"), Some("DlaDriver"));
+        assert_eq!(env(&p.run, "DLA_TEST_ASSEMBLY"), None);
+
+        let v2 = DriverSpec {
+            dotnet: Some(net_spec(Some(DotnetLoop::XUnit2))),
+            ..DriverSpec::default()
+        };
+        let p = plan_driver(
+            Runtime::Dotnet,
+            None,
+            ".",
+            &layout(),
+            &Switches::default(),
+            &v2,
+        )
+        .unwrap();
+        assert_eq!(
+            env(&p.run, "DLA_TEST_ASSEMBLY"),
+            Some("/r/harness/H1/driver/out/App.dll")
+        );
+
+        let v3 = DriverSpec {
+            dotnet: Some(net_spec(Some(DotnetLoop::XUnit3))),
+            ..DriverSpec::default()
+        };
+        let p = plan_driver(
+            Runtime::Dotnet,
+            None,
+            ".",
+            &layout(),
+            &Switches::default(),
+            &v3,
+        )
+        .unwrap();
+        assert_eq!(p.run.argv[1], "/r/harness/H1/driver/out/App.dll");
+        assert_eq!(env(&p.run, "DLA_MODE"), Some("testloop"));
+        assert_eq!(env(&p.run, "DLA_ENTRY_ASSEMBLY"), Some("App"));
+    }
+
+    #[test]
+    fn a_dotnet_plan_without_the_project_files_is_refused() {
+        let w = wl(Runtime::Dotnet, "dotnet run --project App/App.csproj");
+        assert!(plan(&w, None, &layout(), &Switches::default(), None).is_err());
     }
 }

@@ -332,6 +332,11 @@ fn harness_failed_fix(manifest: &HarnessManifest, logs: &str) -> String {
             "read the tail of the logs ({logs}); the pytest loop has no hooks to fill. The reason is the DLA-PYTEST line of the log. If the tests import the project from outside it, build or install the project in place (python3 -m pip install -e . , or python3 setup.py build_ext --inplace for extension modules) and run dla harness gen --lang python --pytest again (the scratch copy is made at generation); if they need a service that is not running (a database, a broker, a cache), start it and dla harness run {id}; if it cannot be started, record dla ledger resolve intake.workload --status unresolved --reason env_unavailable --remedy \"<what {id} needs>\" --runtime {rt} (that closes the queue of {rt} only). The other way on is a driver with hooks: dla harness gen --lang python --driver --next"
         );
     }
+    if manifest.is_dotnet_loop() {
+        return format!(
+            "read the tail of the logs ({logs}); the .NET test loop has no hooks to fill. The reason is the DLA-DOTNET line of the log. If the tests need a service that is not running (a database, a broker, a cache), start it and dla harness run {id}; if it cannot be started, record dla ledger resolve intake.workload --status unresolved --reason env_unavailable --remedy \"<what {id} needs>\" --runtime {rt} (that closes the queue of {rt} only). The other way on is a driver with hooks: dla harness gen --lang dotnet --driver --next"
+        );
+    }
     if manifest
         .tools
         .iter()
@@ -364,6 +369,17 @@ fn pytest_reason(logs: &[(String, PathBuf)]) -> Option<String> {
                     && !l.starts_with("DLA-PYTEST the test loop cut its rounds")
                     && !l.starts_with("DLA-PYTEST the time limit is short for a capture")
             })
+            .map(|l| clip(l, 600))
+    })
+}
+
+/// The reason line of a .NET test loop that stopped: the first `DLA-DOTNET` line of its log
+/// that is not the summary.
+fn dotnet_reason(logs: &[(String, PathBuf)]) -> Option<String> {
+    logs.iter().find_map(|(_, path)| {
+        let text = fs::read_to_string(path).ok()?;
+        text.lines()
+            .find(|l| l.starts_with("DLA-DOTNET ") && !l.starts_with("DLA-DOTNET summary"))
             .map(|l| clip(l, 600))
     })
 }
@@ -1048,12 +1064,29 @@ struct Paths {
     source: Option<String>,
     /// The run's consent allows raw values in captures (`DLA_RAW_VALUES` for a Python agent).
     raw_values: bool,
+    /// C#: the installed diagnostic tools (`DLA_DOTNET_TOOLS`) and the major version of the
+    /// newest installed runtime (which allocation keywords the trace asks for).
+    tools_dir: Option<PathBuf>,
+    dotnet_runtime_major: Option<u32>,
     /// Python: the lines whose executions the agent counts (`DLA_LINES`): the sites of the
     /// harness's targets, and what the run adds.
     lines: Vec<String>,
     /// The shared lock on `work/`, held for as long as the run reads or runs in it; `None` in
     /// tests that build a `Paths` by hand.
     _work_lock: Option<scratch::WorkGuard>,
+}
+
+/// The major version of the newest installed .NET runtime (`dotnet --list-runtimes`).
+fn newest_dotnet_runtime_major() -> Option<u32> {
+    let out = std::process::Command::new("dotnet")
+        .arg("--list-runtimes")
+        .output()
+        .ok()?;
+    dla_probe::dotnet_toolchain::parse_runtimes(&String::from_utf8_lossy(&out.stdout))
+        .iter()
+        .filter(|r| r.starts_with("Microsoft.NETCore.App "))
+        .filter_map(|r| r.split(' ').nth(1)?.split('.').next()?.parse::<u32>().ok())
+        .max()
 }
 
 impl Paths {
@@ -1099,10 +1132,13 @@ impl Paths {
         } else {
             Vec::new()
         };
+        let dotnet = manifest.runtime == dla_core::runtime::Runtime::Dotnet;
         Ok(Self {
             packages,
             source,
             raw_values,
+            tools_dir: dotnet.then(|| ctx.tools_dir()).flatten(),
+            dotnet_runtime_major: dotnet.then(newest_dotnet_runtime_major).flatten(),
             lines,
             out: hdir.join(OUT),
             logs: hdir.join(LOGS),
@@ -1654,6 +1690,25 @@ impl PointEnv<'_> {
                     self.capture_dir().to_string_lossy().into_owned(),
                 );
                 set(dla_core::harness::ENV_CAPTURE_DUMPS, self.dumps.to_string());
+                if m.runtime == dla_core::runtime::Runtime::Dotnet {
+                    // The agent runs the diagnostic tools from here; the runtime writes the
+                    // allocation trace itself when asked.
+                    if let Some(t) = &self.paths.tools_dir
+                        && let Ok(vars) = capture::dotnet_tools_env(t)
+                    {
+                        for (k, v) in vars {
+                            set(&k, v);
+                        }
+                    }
+                    if kinds.alloc {
+                        for (k, v) in capture::dotnet_eventpipe_env(
+                            &self.capture_dir(),
+                            self.paths.dotnet_runtime_major,
+                        ) {
+                            set(&k, v);
+                        }
+                    }
+                }
                 // The Python agent writes dict keys into its holder chains only with this switch.
                 if self.paths.raw_values && m.runtime == dla_core::runtime::Runtime::Python && heap
                 {
@@ -2423,7 +2478,7 @@ fn run_command_mode(
 /// files), so `predicted`, which counts every planned run of the tests, overstates it: the
 /// process cannot outlast the timeout.
 fn driver_estimate(manifest: &HarnessManifest, predicted: f64, timeout: Duration) -> f64 {
-    if manifest.is_pytest_loop() {
+    if manifest.is_pytest_loop() || manifest.is_dotnet_loop() {
         predicted.min(timeout.as_secs_f64())
     } else {
         predicted
@@ -4459,6 +4514,8 @@ pub fn run_points(
             ));
             let reason = if manifest.is_pytest_loop() {
                 pytest_reason(&run.scan_logs)
+            } else if manifest.is_dotnet_loop() {
+                dotnet_reason(&run.scan_logs)
             } else {
                 None
             };
@@ -7050,6 +7107,8 @@ mod tests {
             packages: None,
             source: None,
             raw_values: false,
+            tools_dir: None,
+            dotnet_runtime_major: None,
             lines: Vec::new(),
             _work_lock: None,
         }

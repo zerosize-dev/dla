@@ -278,6 +278,20 @@ pub(super) fn run_tool_points(
     tool: NativeTool,
     out: &mut RunOutput,
 ) -> Result<(), Refusal> {
+    if manifest.runtime == Runtime::Dotnet {
+        return Err(Refusal::new(
+            dla_core::error::codes::INVALID_VALUE,
+            format!(
+                "not supported for dotnet: --tool {} (the native tools measure rust and native harnesses)",
+                tool.as_str()
+            ),
+            "--capture heap,histogram,alloc for a C# harness",
+            format!(
+                "dla harness run {} --capture heap,histogram,alloc",
+                manifest.id
+            ),
+        ));
+    }
     if manifest.mode != HarnessMode::Command
         || !matches!(manifest.runtime, Runtime::Rust | Runtime::Native)
     {

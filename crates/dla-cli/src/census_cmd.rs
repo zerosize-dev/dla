@@ -30,7 +30,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: CensusArgs) -> 
     // works on and the census then only joins its sites.
     let wanted = match a.lang {
         Runtime::Jvm => found("candidates") || found("skipped_duplicates"),
-        Runtime::Python => true,
+        Runtime::Python | Runtime::Dotnet => true,
         _ => false,
     };
     if wanted && let Some(note) = discover_for_the_queue(ctx, &tc, a.lang) {
@@ -65,13 +65,24 @@ fn discover_for_the_queue(
         return None;
     }
     let python = lang == Runtime::Python;
+    let dotnet = lang == Runtime::Dotnet;
     let found = dla_workload::discover_when(
         tc,
         crate::workload_cmd::effective_lang(None, ctx.worker.as_deref()),
-        |report| !python || dla_core::testloop::python_tests(report).is_some(),
+        |report| {
+            if python {
+                dla_core::testloop::python_tests(report).is_some()
+            } else if dotnet {
+                dla_core::testloop::dotnet_tests(report).is_some()
+            } else {
+                true
+            }
+        },
     )
     .ok()??;
-    let tail = if python {
+    let tail = if dotnet {
+        "the queue of a C# project that has a test project starts with the project's own xUnit tests: dla harness gen --lang dotnet --dotnet-test (nothing to write)"
+    } else if python {
         "the queue of a Python project that has test files starts with the project's own tests: dla harness gen --lang python --pytest (nothing to write)"
     } else {
         "the queue of a JVM project starts with the project's own tests"

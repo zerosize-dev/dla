@@ -59,6 +59,8 @@ const JUNIT_STEP: u64 = 2;
 /// Default units (runs of the project's tests) per round of the pytest loop: a run of the
 /// whole test suite is seconds, not milliseconds.
 const PYTEST_STEP: u64 = 1;
+/// Default units (runs of the project's xUnit tests) per round of the .NET test loop.
+const DOTNET_STEP: u64 = 1;
 /// Default timeout of one measured JUnit repeat process: a Spring context start is paid once
 /// and every later unit is a repeat.
 const JUNIT_TIMEOUT_SECS: u64 = 1800;
@@ -651,6 +653,273 @@ fn pytest_pick(ctx: &ToolCtx, opts: &GenOptions) -> Result<PytestPick, Refusal> 
     })
 }
 
+// ---------------------------------------------------------------------------------------
+// .NET test loop
+// ---------------------------------------------------------------------------------------
+
+/// What the .NET test loop runs.
+#[derive(Debug, Clone)]
+struct DotnetPick {
+    /// The test project's workload.
+    workload: Workload,
+    /// The test project (`*.csproj`), relative to the project root.
+    project: String,
+    /// xUnit 2 or xUnit 3.
+    loop_kind: commands::DotnetLoop,
+    /// Simple name of the test project's assembly.
+    assembly: String,
+    /// Lines about the choice, for the manifest's gaps.
+    gaps: Vec<String>,
+}
+
+/// The command a refusal of the .NET test loop names as the other way on.
+const DOTNET_DRIVER_COMMAND: &str = "dla harness gen --lang dotnet --driver --next";
+
+/// Records a refused .NET test loop (the queue then goes on with the driver batches) and
+/// returns the refusal.
+fn dotnet_loop_refusal(
+    ctx: &ToolCtx,
+    reason: &str,
+    code: &str,
+    why: String,
+    fix: String,
+) -> Refusal {
+    // The refusal stands even when the record cannot be written.
+    let _ = dla_core::harness::HarnessAttempt::save_dotnet_loop_refusal(&ctx.run_dir, reason, &why);
+    refuse(code, why, "a supported .NET test project", fix)
+}
+
+/// `--dotnet-test`: the test project to run (see [`dla_core::testloop::dotnet_tests`]), the
+/// workload discovery run first when the run has none.
+fn dotnet_pick(ctx: &ToolCtx, opts: &GenOptions) -> Result<DotnetPick, Refusal> {
+    if let Some(t) = opts.tests.first() {
+        return Err(refuse(
+            codes::INVALID_VALUE,
+            format!("--tests {t}: the .NET test loop runs every test of one test project"),
+            "no --tests",
+            "dla harness gen --lang dotnet --dotnet-test",
+        ));
+    }
+    let report = match load_workloads(ctx)? {
+        Some(r) => r,
+        None => {
+            crate::discover(ctx, Some(Runtime::Dotnet))?;
+            load_workloads(ctx)?.ok_or_else(|| {
+                refuse(
+                    codes::MISSING_EVIDENCE,
+                    "no workload discovery result in this run",
+                    format!("workload/{}", crate::report_file(ctx.worker.as_deref())),
+                    "dla workload discover --lang dotnet",
+                )
+            })?
+        }
+    };
+    let Some(found) = dla_core::testloop::dotnet_tests(&report) else {
+        return Err(refuse(
+            WORKLOAD_REQUIRED,
+            "the workload discovery of this run lists no .NET test project, so the test loop has nothing to run",
+            "a test project (*.csproj with xUnit, or IsTestProject)",
+            format!("{DOTNET_DRIVER_COMMAND}   (a driver with hooks)"),
+        ));
+    };
+    let Some(project) = found.project.clone() else {
+        let why = found.refusal_line().unwrap_or_else(|| {
+            format!(
+                "{} no test project the loop supports",
+                dla_core::testloop::DOTNET_REFUSAL_PREFIX
+            )
+        });
+        return Err(dotnet_loop_refusal(
+            ctx,
+            "not_supported",
+            codes::INVALID_VALUE,
+            why,
+            format!("{DOTNET_DRIVER_COMMAND}   (a driver with hooks)"),
+        ));
+    };
+    if !on_path("dotnet") {
+        let why = format!(
+            "dotnet is not installed, so the test loop cannot build or run the project's tests; {}",
+            dla_probe::dotnet_toolchain::INSTALL_HINT
+        );
+        return Err(dotnet_loop_refusal(
+            ctx,
+            "tool_missing",
+            TOOL_MISSING,
+            why,
+            "install a .NET SDK 8 or newer (https://dotnet.microsoft.com/download) so dotnet is on PATH, then rerun dla harness gen --lang dotnet --dotnet-test".to_owned(),
+        ));
+    }
+    let workload = report
+        .workloads
+        .iter()
+        .find(|w| w.runtime == Runtime::Dotnet && w.kind == WorkloadKind::Test && w.file == project)
+        .cloned()
+        .ok_or_else(|| {
+            refuse(
+                WORKLOAD_REQUIRED,
+                "no .NET test workload to run",
+                "a .NET test workload",
+                "dla workload discover --lang dotnet",
+            )
+        })?;
+    let text = fs::read_to_string(ctx.project.join(&project)).unwrap_or_default();
+    let props = ctx
+        .project
+        .join(&project)
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join("Directory.Build.props"))
+        .find(|p| p.is_file())
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let info = crate::dotnet::project_info(&text, &props);
+    let loop_kind = match crate::dotnet::framework(&info) {
+        Some(crate::dotnet::Framework::XUnit2) => commands::DotnetLoop::XUnit2,
+        Some(crate::dotnet::Framework::XUnit3) => commands::DotnetLoop::XUnit3,
+        Some(f) => {
+            return Err(dotnet_loop_refusal(
+                ctx,
+                "not_supported",
+                codes::INVALID_VALUE,
+                format!("{project}: {}", f.refusal()),
+                format!("{DOTNET_DRIVER_COMMAND}   (a driver with hooks)"),
+            ));
+        }
+        None => {
+            return Err(refuse(
+                WORKLOAD_REQUIRED,
+                format!("{project} is not a test project"),
+                "a test project",
+                "dla workload discover --lang dotnet",
+            ));
+        }
+    };
+    let facts = crate::dotnet::facts(&ctx.project, &project);
+    if !facts.frameworks.is_empty() && !crate::dotnet::has_modern(&facts.frameworks) {
+        return Err(dotnet_loop_refusal(
+            ctx,
+            "not_supported",
+            codes::INVALID_VALUE,
+            format!(
+                "{} {project} targets {} (only .NET Core and .NET 5 and newer run in the test loop)",
+                dla_core::testloop::DOTNET_REFUSAL_PREFIX,
+                facts.frameworks.join(", ")
+            ),
+            format!("{DOTNET_DRIVER_COMMAND}   (a driver with hooks)"),
+        ));
+    }
+    let mut gaps = Vec::new();
+    for other in &found.elsewhere {
+        gaps.push(format!(
+            ".NET test loop: test project {other} left out: the loop runs one test project, {project}"
+        ));
+    }
+    Ok(DotnetPick {
+        workload,
+        assembly: facts
+            .assembly
+            .unwrap_or_else(|| crate::dotnet::assembly_of_text(&project, &text)),
+        project,
+        loop_kind,
+        gaps,
+    })
+}
+
+/// The C# project a hook driver references: `--package <csproj or directory>`, else the
+/// workload's project, else the only non-test project of the copy.
+fn dotnet_hook_project(
+    work: &Path,
+    package: Option<&str>,
+    w: Option<&Workload>,
+) -> Result<String, Refusal> {
+    if let Some(p) = package {
+        let p = p.trim_start_matches("./").trim_end_matches('/');
+        if p.ends_with(".csproj") && work.join(p).is_file() {
+            return Ok(p.to_owned());
+        }
+        let in_dir: Vec<String> = dotnet_projects(work)
+            .into_iter()
+            .filter(|c| c.rsplit_once('/').map_or("", |(d, _)| d) == p)
+            .collect();
+        return match in_dir.as_slice() {
+            [one] => Ok(one.clone()),
+            _ => Err(refuse(
+                codes::INVALID_VALUE,
+                format!("--package {p}: not a .csproj file or a directory with one project"),
+                "a project file or the directory of one project",
+                "dla harness gen --lang dotnet --driver --package src/Shop/Shop.csproj",
+            )),
+        };
+    }
+    if let Some(w) = w {
+        let from_id =
+            w.id.splitn(3, ':')
+                .nth(2)
+                .filter(|f| f.ends_with(".csproj"));
+        if let Some(f) = from_id.filter(|f| work.join(f).is_file()) {
+            return Ok(f.to_owned());
+        }
+    }
+    let all = dotnet_projects(work);
+    match all.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(refuse(
+            DRIVER_UNAVAILABLE,
+            "driver mode needs a project to reference, and the copy has no non-test .csproj",
+            "a .csproj file",
+            "dla harness gen --lang dotnet   (command mode)",
+        )),
+        many => Err(refuse(
+            codes::INVALID_VALUE,
+            format!(
+                "the project has {} projects: {}",
+                many.len(),
+                many.join(", ")
+            ),
+            "--package naming the project the driver references",
+            format!(
+                "dla harness gen --lang dotnet --driver --package {}",
+                many[0]
+            ),
+        )),
+    }
+}
+
+/// The non-test `*.csproj` files under `work` (relative, `/` separated), without `bin` and
+/// `obj` of a project.
+fn dotnet_projects(work: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![work.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let entries: Vec<_> = rd.flatten().collect();
+        let has_project = entries
+            .iter()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".csproj"));
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !(matches!(name.as_str(), ".git" | "node_modules")
+                    || has_project && matches!(name.as_str(), "bin" | "obj"))
+                {
+                    stack.push(e.path());
+                }
+            } else if name.ends_with(".csproj")
+                && let Some(rel) = dla_core::paths::rel_slash(work, &e.path())
+            {
+                let text = fs::read_to_string(e.path()).unwrap_or_default();
+                if crate::dotnet::framework(&crate::dotnet::project_info(&text, "")).is_none() {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Decides whether this harness is a JUnit repeat and, if so, what it runs. `Ok(None)` for
 /// every other harness.
 fn junit_pick(
@@ -1077,15 +1346,7 @@ fn write_agent(rt: Runtime, driver: bool, agent: &Path) -> Result<(), Refusal> {
         }
         Runtime::Node => write(&agent.join("dla-preload.cjs"), templates::NODE_AGENT),
         Runtime::Go => Ok(()),
-        Runtime::Dotnet => Err(refuse(
-            codes::TOOL_FAILED,
-            format!(
-                "{} the dotnet agent files are not written yet",
-                dla_core::runtime::DOTNET_PENDING_MARKER
-            ),
-            "the dotnet agent",
-            "wait for the dotnet harness to be finished",
-        )),
+        Runtime::Dotnet => build_dotnet_agent(agent),
         Runtime::Rust | Runtime::Native => {
             if cfg!(windows) || (driver && rt == Runtime::Native) {
                 Ok(())
@@ -1100,6 +1361,57 @@ fn write_agent(rt: Runtime, driver: bool, agent: &Path) -> Result<(), Refusal> {
             }
         }
     }
+}
+
+/// Writes the agent sources to `agent-src` (next to `agent`: a project below its own output
+/// directory would have its sources excluded) and builds `agent/DlaAgent.dll` with `dotnet
+/// build`.
+fn build_dotnet_agent(agent: &Path) -> Result<(), Refusal> {
+    let src = agent.with_file_name("agent-src");
+    fs::create_dir_all(&src).map_err(|e| io_refusal(&src, e))?;
+    write(
+        &src.join("DlaAgent.csproj"),
+        templates::DOTNET_AGENT_PROJECT,
+    )?;
+    for (name, text) in templates::DOTNET_AGENT_FILES {
+        write(&src.join(name), text)?;
+    }
+    let project = src.join("DlaAgent.csproj");
+    run_dotnet_build(&project, agent).map_err(|why| {
+        refuse(
+            codes::TOOL_FAILED,
+            format!("the .NET agent could not be built: {why}"),
+            "a .NET SDK 8 or newer that builds the agent",
+            "install a .NET SDK 8 or newer (https://dotnet.microsoft.com/download) so `dotnet build` works, then rerun dla harness gen",
+        )
+    })
+}
+
+/// `dotnet build <project> -c Release -o <out>`; `Err` carries the tail of its output.
+fn run_dotnet_build(project: &Path, out: &Path) -> Result<(), String> {
+    let dir = project.parent().unwrap_or(Path::new("."));
+    let result = Command::new("dotnet")
+        .arg("build")
+        .arg(project)
+        .args(["-c", "Release", "-o"])
+        .arg(out)
+        .args(["-nologo", "-v", "q", "-p:UseSharedCompilation=false"])
+        .current_dir(dir)
+        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        .env("DOTNET_NOLOGO", "1")
+        .env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1")
+        .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
+        .env("MSBUILDDISABLENODEREUSE", "1")
+        .output()
+        .map_err(|e| format!("dotnet: {e}"))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&result.stderr));
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(6)..].join(" | ");
+    Err(tail)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1483,6 +1795,8 @@ struct DriverCtx<'a> {
     pytest: Option<&'a PytestPick>,
     /// A plain JVM driver whose class path the project's build resolves.
     main_build: Option<&'a JunitPick>,
+    /// The .NET test loop: what it runs.
+    dotnet: Option<&'a DotnetPick>,
 }
 
 fn driver_vars(d: &DriverCtx<'_>) -> [(String, String); 4] {
@@ -1561,6 +1875,88 @@ fn python_src_note(dir: &str) -> String {
     format!(
         "This project has a `{dir}/` layout. The driver adds `{dir}` to the end of sys.path, so import the code by its import path without `{dir}.` (`import pkg.store`, not `import {dir}.pkg.store`), as the probes do. Do not edit sys.path in the hooks."
     )
+}
+
+/// The .NET driver: a hook driver (`DlaDriver.csproj` compiling `DlaHarness.cs`), the xUnit 2
+/// loop (the same project file with the loop source), or the xUnit 3 loop (nothing rendered:
+/// the test project's own executable runs with the agent's loop hook).
+fn build_dotnet_driver(
+    d: &DriverCtx<'_>,
+    vars: &mut Vec<(String, String)>,
+    out: &mut DriverBuild,
+) -> Result<(), Refusal> {
+    let sdk = crate::dotnet::sdk_major(d.work);
+    let project_assemblies = crate::dotnet::project_assemblies(d.work);
+    let (project, assembly, frameworks, loop_kind) = match d.dotnet {
+        Some(p) => {
+            let facts = crate::dotnet::facts(d.work, &p.project);
+            (
+                p.project.clone(),
+                p.assembly.clone(),
+                facts.frameworks,
+                Some(p.loop_kind),
+            )
+        }
+        None => {
+            let project = dotnet_hook_project(d.work, d.opts.package.as_deref(), d.workload)?;
+            let facts = crate::dotnet::facts(d.work, &project);
+            let assembly = facts.assembly.clone().unwrap_or_default();
+            (project, assembly, facts.frameworks, None)
+        }
+    };
+    let tfm = crate::dotnet::choose_tfm(&frameworks, sdk).map_err(|why| {
+        refuse(
+            DRIVER_UNAVAILABLE,
+            format!("cannot build the driver: {why}"),
+            "a .NET SDK at least as new as the project's framework",
+            "install the newer .NET SDK, or dla harness gen --lang dotnet   (command mode)",
+        )
+    })?;
+    let reference = dla_core::paths::to_slash(&d.work.join(&project));
+    vars.push(("NAME".into(), "DlaHarness".into()));
+    vars.push(("TFM".into(), tfm.clone()));
+    vars.push(("PROJECT_REF".into(), reference));
+    let build_framework = (frameworks.len() > 1)
+        .then(|| crate::dotnet::newest_modern(&frameworks))
+        .flatten();
+    out.spec.dotnet = Some(commands::DotnetSpec {
+        project: project.clone(),
+        assembly: assembly.clone(),
+        tfm,
+        build_framework,
+        project_assemblies,
+        test_loop: loop_kind,
+    });
+    match loop_kind {
+        Some(commands::DotnetLoop::XUnit3) => {}
+        Some(commands::DotnetLoop::XUnit2) => {
+            // The loop driver is named DlaDriver: the agent measures that assembly.
+            if let Some(v) = vars.iter_mut().find(|(k, _)| k == "NAME") {
+                v.1 = "DlaDriver".into();
+            }
+            let text = fill_with(templates::DOTNET_XUNIT2_LOOP, vars)?;
+            write(&d.driver.join("DlaDriver.cs"), &text)?;
+            let project_text = fill_with(templates::DOTNET_XUNIT2_PROJECT, vars)?;
+            write(&d.driver.join("DlaDriver.csproj"), &project_text)?;
+        }
+        None => {
+            let text = fill_with(templates::DOTNET_DRIVER, vars)?;
+            write(&d.driver.join("DlaHarness.cs"), &text)?;
+            let project_text = fill_with(templates::DOTNET_DRIVER_PROJECT, vars)?;
+            write(&d.driver.join("DlaDriver.csproj"), &project_text)?;
+            out.hooks = templates::hooks(&text);
+            out.edit = format!("{DRIVER}/DlaHarness.cs");
+            out.block_notes.push(format!(
+                "The driver references {project} (assembly {assembly}) and is built for {}: the hooks use the public members of the project, or reflection for the rest.",
+                out.spec.dotnet.as_ref().map_or("", |s| s.tfm.as_str())
+            ));
+        }
+    }
+    if loop_kind.is_some() {
+        out.tools
+            .push(dla_core::harness::DOTNET_TEST_TOOL.to_owned());
+    }
+    Ok(())
 }
 
 /// Writes the driver template of the runtime and returns what the caller needs.
@@ -1869,17 +2265,7 @@ fn build_driver(d: &DriverCtx<'_>) -> Result<DriverBuild, Refusal> {
             out.hooks = templates::hooks(&text);
             out.edit = driver_rel("dla_harness.c");
         }
-        Runtime::Dotnet => {
-            return Err(refuse(
-                codes::TOOL_FAILED,
-                format!(
-                    "{} the dotnet driver is not generated yet",
-                    dla_core::runtime::DOTNET_PENDING_MARKER
-                ),
-                "the dotnet driver",
-                "wait for the dotnet harness to be finished",
-            ));
-        }
+        Runtime::Dotnet => build_dotnet_driver(d, &mut vars, &mut out)?,
     }
     // Place copies where the build needs them now too, so the scratch copy is complete.
     for (src, dest) in &out.sync {
@@ -2169,6 +2555,51 @@ fn pytest_hint_text(ctx: &ToolCtx) -> Option<String> {
     Some(format!(
         "this project has Python test files and the first step of the queue has not run: {step} runs the project's own tests in a loop with nothing to fill; run it and read its trend before you fill these hooks"
     ))
+}
+
+/// What the summary of a C# hook driver says while the queue's first step, the xUnit loop,
+/// has not run: the command the queue gives for that step. `None` when the queue has no such step.
+fn dotnet_hint_text(ctx: &ToolCtx) -> Option<String> {
+    let view = dla_core::RunView::load_for(&ctx.run_dir, ctx.worker.as_deref()).ok()?;
+    let step = dla_core::queue::queues(&view, ctx.worker.as_deref())
+        .into_iter()
+        .find(|q| q.runtime == "dotnet" && q.open())?
+        .dotnet_loop?;
+    Some(format!(
+        "this project has xUnit tests and the first step of the queue has not run: {step} runs the project's own tests in a loop with nothing to fill; run it and read its trend before you fill these hooks"
+    ))
+}
+
+/// What the command-mode plan of a C# workload needs: the project, its assembly and the
+/// framework to build for when the project has several.
+fn dotnet_command_spec(work: &Path, w: &Workload) -> Result<commands::DotnetSpec, Refusal> {
+    let project =
+        w.id.splitn(3, ':')
+            .nth(2)
+            .filter(|f| f.ends_with(".csproj"))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                refuse(
+                    codes::INVALID_VALUE,
+                    format!("workload {} names no project file", w.id),
+                    "a dotnet:main workload",
+                    "dla workload discover --lang dotnet",
+                )
+            })?;
+    let facts = crate::dotnet::facts(work, &project);
+    let build_framework = (facts.frameworks.len() > 1)
+        .then(|| crate::dotnet::newest_modern(&facts.frameworks))
+        .flatten();
+    let text = fs::read_to_string(work.join(&project)).unwrap_or_default();
+    Ok(commands::DotnetSpec {
+        assembly: facts
+            .assembly
+            .unwrap_or_else(|| crate::dotnet::assembly_of_text(&project, &text)),
+        project,
+        build_framework,
+        project_assemblies: crate::dotnet::project_assemblies(work),
+        ..commands::DotnetSpec::default()
+    })
 }
 
 /// What the summary of a narrowed pytest loop says while the first step of the queue, the loop
@@ -2558,6 +2989,27 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
     } else {
         opts
     };
+    // `--dotnet-test` (the `pytest` option on a C# run): the xUnit loop, a driver with no hooks.
+    let dotnet_loop = opts.pytest && opts.lang == Runtime::Dotnet;
+    let dotnet_opts;
+    let opts = if dotnet_loop {
+        if opts.junit || opts.next.is_some() || !opts.entry.is_empty() {
+            return Err(refuse(
+                codes::INVALID_VALUE,
+                "--dotnet-test runs the project's own tests and declares no candidate: it cannot be combined with --junit, --next or --entry",
+                "--dotnet-test alone (or with --probe, --step, --iterations)",
+                "dla harness gen --lang dotnet --dotnet-test",
+            ));
+        }
+        dotnet_opts = GenOptions {
+            driver: true,
+            pytest: false,
+            ..opts.clone()
+        };
+        &dotnet_opts
+    } else {
+        opts
+    };
     // `--pytest`: a driver with no hooks (the project's own tests); it declares no target of its
     // own, and `--probe` may still add some.
     let pytest_opts;
@@ -2655,10 +3107,16 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
     } else {
         None
     };
+    let dotnet = if dotnet_loop {
+        Some(dotnet_pick(ctx, opts)?)
+    } else {
+        None
+    };
     let report = load_workloads(ctx)?;
-    let workload = match &pytest {
-        Some(p) => Some(p.workload.clone()),
-        None => choose_workload(ctx, report.as_ref(), opts, !opts.driver)?,
+    let workload = match (&pytest, &dotnet) {
+        (Some(p), _) => Some(p.workload.clone()),
+        (_, Some(p)) => Some(p.workload.clone()),
+        _ => choose_workload(ctx, report.as_ref(), opts, !opts.driver)?,
     };
     let junit = junit_pick(ctx, opts, workload.as_ref())?;
     // A hook driver on a project that has JUnit 5 tests: name the variant with nothing to fill.
@@ -2679,6 +3137,10 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         let (run, all) = pytest.as_ref()?.narrowed?;
         pytest_narrowed_hint_text(ctx, run, all)
     });
+    // A C# hook driver written while the queue's first step, the xUnit loop, has not run.
+    let dotnet_hint = (opts.driver && dotnet.is_none() && rt == Runtime::Dotnet)
+        .then(|| dotnet_hint_text(ctx))
+        .flatten();
     let iter_arg = opts
         .iter_arg
         .clone()
@@ -2740,6 +3202,14 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
                 ));
             }
         }
+    }
+    if rt == Runtime::Dotnet && !on_path("dotnet") {
+        return Err(refuse(
+            TOOL_MISSING,
+            "dotnet is not installed, so the .NET agent cannot be built",
+            "dotnet (a .NET SDK 8 or newer)",
+            "install a .NET SDK 8 or newer (https://dotnet.microsoft.com/download) so dotnet is on PATH, then rerun dla harness gen",
+        ));
     }
     if matches!(rt, Runtime::Rust | Runtime::Native)
         && !opts.driver
@@ -2836,6 +3306,18 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             p.workload.cwd
         ));
     }
+    if let Some(p) = &dotnet {
+        gaps.extend(p.gaps.iter().cloned());
+        gaps.push(format!(
+            "dotnet test loop: the tests of {} run in one process ({})",
+            p.project,
+            match p.loop_kind {
+                commands::DotnetLoop::XUnit2 => "xUnit 2, through xunit.runner.utility",
+                commands::DotnetLoop::XUnit3 =>
+                    "xUnit 3, the test executable runs again every round",
+            }
+        ));
+    }
     if let Some(f) = &test_loop_facts {
         gaps.push(format!(
             "test loop (--junit --next): {} test class(es) with {} tests, chosen for {} target(s): {}",
@@ -2867,6 +3349,8 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
                 JUNIT_STEP
             } else if pytest.is_some() {
                 PYTEST_STEP
+            } else if dotnet.is_some() {
+                DOTNET_STEP
             } else {
                 choose_step(default_count, opts.warmup, opts.iterations)
             }
@@ -2919,12 +3403,21 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             Err(why) => gaps.push(why),
         }
     }
+    let dotnet_spec = if rt == Runtime::Dotnet && !opts.driver {
+        match &workload {
+            Some(w) => Some(dotnet_command_spec(&work, w)?),
+            None => None,
+        }
+    } else {
+        None
+    };
     let switches = commands::Switches {
         jvm_options: det.jvm_options.clone(),
         env: det.env.clone(),
         jfr: false,
         ffi: ffi_switch,
         kotlin_stdlib,
+        dotnet: dotnet_spec,
     };
 
     let mut tools: Vec<String> = Vec::new();
@@ -2944,6 +3437,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             junit: junit.as_ref(),
             pytest: pytest.as_ref(),
             main_build: main_build.as_ref(),
+            dotnet: dotnet.as_ref(),
         };
         let info = build_driver(&dctx)?;
         let mut sw = switches.clone();
@@ -3048,7 +3542,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         warmup: opts.warmup,
         iterations: opts.iterations,
         step,
-        key_modes: if junit.is_some() || pytest.is_some() {
+        key_modes: if junit.is_some() || pytest.is_some() || dotnet.is_some() {
             // A JUnit repeat has no keys: one series, labelled like the first key mode of a
             // driver so `dla alloc-test` and `dla trend` read it the same way.
             vec![KeyMode::Fresh]
@@ -3075,7 +3569,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         gaps: gaps.clone(),
         timeout_secs: if junit.is_some() && test_loop_facts.is_some() {
             TEST_LOOP_TIMEOUT_SECS
-        } else if junit.is_some() || pytest.is_some() {
+        } else if junit.is_some() || pytest.is_some() || dotnet.is_some() {
             JUNIT_TIMEOUT_SECS
         } else {
             TIMEOUT_SECS
@@ -3094,6 +3588,21 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         });
         write(
             &hdir.join("focus.json"),
+            &(serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"),
+        )?;
+    }
+
+    if let Some(p) = &dotnet {
+        let doc = json!({
+            "project": p.project,
+            "framework": match p.loop_kind {
+                commands::DotnetLoop::XUnit2 => "xunit2",
+                commands::DotnetLoop::XUnit3 => "xunit3",
+            },
+            "assembly": p.assembly,
+        });
+        write(
+            &hdir.join("dotnet-tests.json"),
             &(serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"),
         )?;
     }
@@ -3415,6 +3924,17 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             if let Some(hint) = pytest_hint {
                 m.insert("pytest_hint".into(), json!(hint));
             }
+        } else if let Some(p) = &dotnet {
+            m.insert("hooks".into(), json!(info.hooks));
+            m.insert("dotnet_test".into(), json!(true));
+            m.insert(
+                "tests".into(),
+                json!(format!("{} ({})", p.project, p.assembly)),
+            );
+            m.insert(
+                "instructions".into(),
+                json!("nothing to fill: the driver runs the project's own xUnit tests in a loop; run it"),
+            );
         } else if info.spec.junit.is_some() {
             let driver_file = ctx.pointer(&format!(
                 "harness/{id}/{DRIVER}/{}.java",
@@ -3514,6 +4034,9 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             if let Some(hint) = pytest_hint {
                 m.insert("pytest_hint".into(), json!(hint));
             }
+            if let Some(hint) = dotnet_hint {
+                m.insert("dotnet_hint".into(), json!(hint));
+            }
         }
         if !info.extra_files.is_empty() {
             m.insert("also".into(), json!(info.extra_files));
@@ -3522,7 +4045,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
     if let Value::Object(m) = &mut summary {
         m.insert(
             "next".into(),
-            json!(if junit.is_some() || pytest.is_some() {
+            json!(if junit.is_some() || pytest.is_some() || dotnet.is_some() {
                 format!("dla harness run {id}")
             } else if manifest.is_second_look() {
                 format!(

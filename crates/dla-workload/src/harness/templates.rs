@@ -61,11 +61,32 @@ pub const DOTNET_XUNIT2_LOOP: &str =
     include_str!("../../../../harness/dotnet/loop/xunit2/DlaXUnit2Loop.cs.tmpl");
 /// .NET agent start-up hook.
 pub const DOTNET_AGENT_HOOK: &str = include_str!("../../../../harness/dotnet/agent/StartupHook.cs");
-/// .NET agent measurement code (also compiled into the xUnit v2 loop driver).
+/// .NET agent measurement code (compiled into the agent only; the driver reads it through
+/// the agent's published delegates).
 pub const DOTNET_AGENT_VALUES: &str = include_str!("../../../../harness/dotnet/agent/Values.cs");
+/// .NET agent heap and stack dump code.
+pub const DOTNET_AGENT_DUMP: &str = include_str!("../../../../harness/dotnet/agent/Dump.cs");
+/// .NET agent probe code.
+pub const DOTNET_AGENT_PROBE: &str = include_str!("../../../../harness/dotnet/agent/Probe.cs");
+/// .NET agent coverage code.
+pub const DOTNET_AGENT_COVER: &str = include_str!("../../../../harness/dotnet/agent/Cover.cs");
+/// .NET agent in-process capture code.
+pub const DOTNET_AGENT_CAPTURE: &str = include_str!("../../../../harness/dotnet/agent/Capture.cs");
+/// .NET agent test-loop code (xUnit v3).
+pub const DOTNET_AGENT_LOOP: &str = include_str!("../../../../harness/dotnet/agent/LoopHook.cs");
 /// .NET agent project file.
 pub const DOTNET_AGENT_PROJECT: &str =
     include_str!("../../../../harness/dotnet/agent/DlaAgent.csproj");
+/// Every .NET agent source file, by file name; the project file is [`DOTNET_AGENT_PROJECT`].
+pub const DOTNET_AGENT_FILES: &[(&str, &str)] = &[
+    ("StartupHook.cs", DOTNET_AGENT_HOOK),
+    ("Values.cs", DOTNET_AGENT_VALUES),
+    ("Dump.cs", DOTNET_AGENT_DUMP),
+    ("Probe.cs", DOTNET_AGENT_PROBE),
+    ("Cover.cs", DOTNET_AGENT_COVER),
+    ("Capture.cs", DOTNET_AGENT_CAPTURE),
+    ("LoopHook.cs", DOTNET_AGENT_LOOP),
+];
 /// .NET helper project file (reads dumps and traces).
 pub const DOTNET_TOOLS_PROJECT: &str =
     include_str!("../../../../harness/dotnet/tools/DlaDotnetTools.csproj");

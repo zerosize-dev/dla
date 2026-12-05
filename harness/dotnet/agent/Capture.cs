@@ -171,7 +171,17 @@ namespace DlaAgent
                 {
                     return Failed("histogram", file, sw, MissingHint + " (dotnet-gcdump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
                 }
-                Exec r = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "-o", gcdump }, null);
+                // A live listener on the runtime provider makes later dumps print UNKNOWN type names.
+                Cover.Suspend();
+                Exec r;
+                try
+                {
+                    r = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "-o", gcdump }, null);
+                }
+                finally
+                {
+                    Cover.Resume();
+                }
                 if (r.Code != 0 || !File.Exists(gcdump))
                 {
                     return Failed("histogram", file, sw, "dotnet-gcdump collect " + Describe(r));

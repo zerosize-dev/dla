@@ -28,6 +28,7 @@ namespace DlaAgent
         private static readonly HashSet<string> TypeNames = new HashSet<string>(StringComparer.Ordinal);
         private static HashSet<string>? projectAssemblies;
         private static JitListener? listener;
+        private static bool suspended;
         private static int seenAssemblies = -1;
         private static bool noted;
         private static bool jitNoted;
@@ -53,6 +54,47 @@ namespace DlaAgent
             catch (Exception)
             {
                 projectAssemblies = null;
+            }
+        }
+
+        /// <summary>
+        /// Ends the listener while a heap dump is taken. With a listener on the runtime provider alive,
+        /// every dotnet-gcdump after the first prints its types as UNKNOWN addresses (measured on
+        /// runtime 8 and 10), so the type histogram needs the listener gone. Methods compiled during
+        /// the dump are not listed.
+        /// </summary>
+        internal static void Suspend()
+        {
+            JitListener? l = listener;
+            if (l == null)
+            {
+                return;
+            }
+            listener = null;
+            suspended = true;
+            try
+            {
+                l.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        /// <summary>Starts the listener again after <see cref="Suspend"/>.</summary>
+        internal static void Resume()
+        {
+            if (!suspended)
+            {
+                return;
+            }
+            suspended = false;
+            try
+            {
+                listener = new JitListener();
+            }
+            catch (Exception)
+            {
             }
         }
 

@@ -84,6 +84,27 @@ pub struct Scan {
     pub build_logic: BTreeMap<Runtime, u64>,
 }
 
+/// Removes `bin/` and `obj/` of a C# project (a directory that holds a `.csproj`):
+/// build output and generated sources, never project sources.
+fn drop_dotnet_output(all: &mut BTreeSet<String>) {
+    let project_dirs: BTreeSet<String> = all
+        .iter()
+        .filter(|r| r.ends_with(".csproj"))
+        .map(|r| dir_of(r).to_owned())
+        .collect();
+    if project_dirs.is_empty() {
+        return;
+    }
+    all.retain(|r| {
+        let parts: Vec<&str> = r.split('/').collect();
+        !parts.iter().enumerate().any(|(i, p)| {
+            (*p == "obj" || *p == "bin")
+                && i + 1 < parts.len()
+                && project_dirs.contains(&parts[..i].join("/"))
+        })
+    });
+}
+
 pub fn dir_of(rel: &str) -> &str {
     rel.rfind('/').map_or("", |i| &rel[..i])
 }
@@ -157,6 +178,7 @@ impl Scan {
                 }
             }
         }
+        drop_dotnet_output(&mut all);
         let mut infos = BTreeMap::new();
         let mut out_of_scope: BTreeMap<Runtime, u64> = BTreeMap::new();
         let mut build_logic: BTreeMap<Runtime, u64> = BTreeMap::new();

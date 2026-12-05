@@ -28,9 +28,11 @@ fn the_marker_is_one_plain_word_in_brackets() {
 }
 
 #[test]
-fn the_xunit_loop_batch_command_is_visibly_pending() {
+fn the_xunit_loop_batch_command_is_final() {
+    // A .NET queue has no class-by-class test batches: the loop is its own first step.
     let text = batch_command(Runtime::Dotnet.as_str(), true);
-    assert!(text.contains(DOTNET_PENDING_MARKER), "{text}");
+    assert!(!text.contains(DOTNET_PENDING_MARKER), "{text}");
+    assert!(text.contains("--lang dotnet"), "{text}");
 }
 
 #[test]
@@ -41,9 +43,10 @@ fn the_driver_batch_command_is_final() {
 }
 
 #[test]
-fn the_dotnet_hint_of_an_unfilled_driver_is_visibly_pending() {
+fn the_dotnet_hint_of_an_unfilled_driver_names_the_xunit_loop() {
     let text = unrun("dotnet").fix("run-1");
-    assert!(text.contains(DOTNET_PENDING_MARKER), "{text}");
+    assert!(!text.contains(DOTNET_PENDING_MARKER), "{text}");
+    assert!(text.contains("--lang dotnet --dotnet-test"), "{text}");
 }
 
 #[test]
