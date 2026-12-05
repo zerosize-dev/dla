@@ -451,3 +451,20 @@ fn a_run_record_without_boundary_sites_is_an_empty_result() {
             .contains("no native allocation site")
     );
 }
+
+#[test]
+fn a_dotnet_harness_is_refused_as_not_supported() {
+    let fx = run_with_worker();
+    write_harness(&fx, true, 3074.0, 7200.0);
+    let path = fx.run_dir.join("harness/H1/harness.json");
+    let mut m: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    m["runtime"] = json!("dotnet");
+    m["workload"] = json!("dotnet:main:Holder.csproj:run");
+    fs::write(&path, m.to_string()).unwrap();
+    let (code, v) = call(fx.project(), Some("jvm"), &["correlate", "H1"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(
+        v["error"]["message"], "not supported for dotnet: correlate",
+        "{v}"
+    );
+}

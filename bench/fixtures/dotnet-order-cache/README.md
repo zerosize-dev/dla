@@ -8,7 +8,7 @@ Cause `L-COLLECT`, holder `static/global`, region `heap`.
 `OrderCache` keeps every confirmed order in a static `Dictionary<string, Order>`
 keyed by an ID derived from the request (`ord-<customer>-<requestId>`). `Store`
 adds an entry for each new request and nothing in the service removes one; the
-only removal is `Reset()`, which tests alone call. About one request in eight is
+only removal is `Reset()`, which no program path calls. About one request in eight is
 a client retry that hits the cache, so the cache looks useful. The key space
 grows with traffic, so the retained set grows with it.
 
@@ -50,3 +50,18 @@ Between the 20000 and the 80000 request runs the heap goes from 15104 KB to
 60391 KB: a slope of about 0.75 KB per request, 0.86 KB per placed order, linear
 in the iteration count with no plateau. Cached orders equal placed orders (7/8
 of the requests).
+
+## Test loop growth
+
+The tests do not reset shared state and do not use a private object per test: the
+order tests use a fresh request id each time, and the session tests share one
+static feed and close their sessions. A loop over the tests therefore adds entries
+per round here, and stays flat on the partner. Measured by loading the test
+assembly and invoking each test in a loop, then a full GC (workstation GC):
+
+| rounds | heap |
+|---|---|
+| 400 | 646 KB |
+| 4000 | 5544 KB |
+
+Partner `dotnet-order-cache-bounded`: 572 KB and 574 KB.

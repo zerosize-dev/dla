@@ -13,7 +13,7 @@
 //! | native | none | recorded as a blind spot |
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -672,6 +672,102 @@ fn rust_function_lines(cov_dir: &Path) -> BTreeSet<(String, String, u32)> {
     out
 }
 
+/// `Ns.Type::Method` items of the .NET agent as `(type, method)` with the nested-type `+`
+/// written `.` and the generic arity (`` `1 ``) removed.
+fn dotnet_items(items: &BTreeSet<String>) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter_map(|i| {
+            let (ty, method) = i.split_once("::")?;
+            let ty: String = ty
+                .replace('+', ".")
+                .split('.')
+                .map(|seg| seg.split('`').next().unwrap_or(seg))
+                .collect::<Vec<_>>()
+                .join(".");
+            Some((ty, method.to_owned()))
+        })
+        .collect()
+}
+
+/// The discovered entry points (`file::Ns.Type.Method`, or `file::Type.Method` without the
+/// namespace) that the methods the JIT compiled in the project assemblies include.
+fn dotnet_entries(discovered: &[String], items: &BTreeSet<String>) -> BTreeSet<String> {
+    let ran: BTreeSet<String> = dotnet_items(items)
+        .into_iter()
+        .map(|(ty, method)| format!("{ty}.{method}"))
+        .collect();
+    discovered
+        .iter()
+        .filter(|id| {
+            qualified(id).is_some_and(|q| {
+                ran.contains(q) || ran.iter().any(|r| r.ends_with(&format!(".{q}")))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Simple type name to the project-relative `.cs` files that declare it (bounded: at most
+/// 4000 files of at most 512 KiB, no build output).
+fn dotnet_type_files(work: &Path) -> BTreeMap<String, Vec<String>> {
+    fn walk(dir: &Path, work: &Path, out: &mut BTreeMap<String, Vec<String>>, seen: &mut usize) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !matches!(
+                    name.as_str(),
+                    "bin" | "obj" | ".git" | "node_modules" | ".dla"
+                ) {
+                    walk(&path, work, out, seen);
+                }
+                continue;
+            }
+            if !name.ends_with(".cs") || *seen >= 4000 {
+                continue;
+            }
+            *seen += 1;
+            if e.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(rel) = relative_to(work, &path.to_string_lossy()) else {
+                continue;
+            };
+            for line in text.lines() {
+                let mut words = line.split_whitespace();
+                while let Some(w) = words.next() {
+                    if matches!(w, "class" | "struct" | "record" | "interface")
+                        && let Some(n) = words.next()
+                    {
+                        let n: String = n
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        if !n.is_empty() {
+                            let files = out.entry(n).or_default();
+                            if !files.contains(&rel) {
+                                files.push(rel.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    let mut seen = 0;
+    walk(work, work, &mut out, &mut seen);
+    out
+}
+
 /// Text of the limitation when no Rust coverage point wrote functions.
 const NO_RUST_COVERAGE: &str =
     "no Rust coverage data was written to cov/ (the instrumented coverage run did not produce it)";
@@ -800,10 +896,15 @@ pub fn exercised(
             ));
         }
         Runtime::Dotnet => {
-            res.limitations.push(format!(
-                "{} exercised entry points of a dotnet run are not read yet",
-                dla_core::runtime::DOTNET_PENDING_MARKER
-            ));
+            let (items, notes) = dump_items(dump_cov, hdir);
+            res.limitations.extend(notes);
+            if items.is_empty() {
+                res.limitations.push(
+                    "the .NET agent reported no compiled project methods (it lists them only when DLA_PROJECT_ASSEMBLIES names the project assemblies, and only the methods the JIT compiled)"
+                        .to_owned(),
+                );
+            }
+            res.entries = dotnet_entries(discovered, &items);
         }
     }
     res
@@ -945,10 +1046,26 @@ pub fn executed_record_with(
             note = "the allocator shim sees allocations, not calls".into();
         }
         Runtime::Dotnet => {
-            note = format!(
-                "{} the dotnet coverage record is not read yet",
-                dla_core::runtime::DOTNET_PENDING_MARKER
-            );
+            let (items, notes) = dump_items(dump_cov, hdir);
+            note = notes.join("; ");
+            if items.is_empty() {
+                if note.is_empty() {
+                    note = "the .NET agent reported no compiled project methods (it lists them only when DLA_PROJECT_ASSEMBLIES names the project assemblies, and only the methods the JIT compiled)".into();
+                }
+            } else {
+                kind = "functions";
+                let files = dotnet_type_files(&work);
+                for (ty, method) in dotnet_items(&items) {
+                    let simple = ty.rsplit('.').next().unwrap_or(&ty).to_owned();
+                    let name = format!("{simple}.{method}");
+                    for file in files.get(&simple).into_iter().flatten() {
+                        functions.push(serde_json::json!({"file": file, "name": name, "line": 0}));
+                    }
+                }
+                if functions.is_empty() {
+                    note = "no .cs file of the project declares a type the agent listed".into();
+                }
+            }
         }
     }
     functions.truncate(CAP);
@@ -1623,6 +1740,108 @@ mod tests {
         // `com.acme.shop.billing` is inside `com.acme.shop`; a bare `com` is never a package of
         // its own; tests, build output and `buildSrc` are not the project.
         assert_eq!(jvm_project_packages(w), "com.acme.shop,lone,org.other");
+    }
+
+    fn dotnet_cov(items: &[&str]) -> Vec<DumpCoverage> {
+        vec![DumpCoverage {
+            kind: Some("functions".into()),
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn dotnet_entries_are_matched_by_namespace_type_and_method() {
+        let entries: Vec<String> = [
+            "src/Cache.cs::Shop.OrderCache.Add",
+            "src/Cache.cs::OrderCache.Remove",
+            "src/Other.cs::Shop.Other.Run",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let dump = dotnet_cov(&["Shop.OrderCache`1::Add", "Shop.OrderCache::Remove"]);
+        let ex = exercised(
+            Runtime::Dotnet,
+            &entries,
+            &dump,
+            Path::new("/h"),
+            Path::new("/c"),
+            Path::new("/w"),
+        );
+        assert_eq!(
+            ex.entries,
+            BTreeSet::from([
+                "src/Cache.cs::Shop.OrderCache.Add".to_owned(),
+                "src/Cache.cs::OrderCache.Remove".to_owned()
+            ])
+        );
+        assert!(
+            !ex.limitations
+                .iter()
+                .any(|l| l.contains(dla_core::runtime::DOTNET_PENDING_MARKER)),
+            "{:?}",
+            ex.limitations
+        );
+        // No items: the limitation says what the agent needs.
+        let none = exercised(
+            Runtime::Dotnet,
+            &entries,
+            &[],
+            Path::new("/h"),
+            Path::new("/c"),
+            Path::new("/w"),
+        );
+        assert!(none.entries.is_empty());
+        assert!(
+            none.limitations
+                .iter()
+                .any(|l| l.contains("DLA_PROJECT_ASSEMBLIES")),
+            "{:?}",
+            none.limitations
+        );
+    }
+
+    #[test]
+    fn a_dotnet_record_lists_the_methods_with_the_file_that_declares_their_type() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::create_dir_all(t.path().join("obj")).unwrap();
+        fs::write(
+            t.path().join("src/Cache.cs"),
+            "namespace Shop;\npublic sealed class OrderCache\n{\n    public void Add() {}\n}\n",
+        )
+        .unwrap();
+        fs::write(t.path().join("obj/Gen.cs"), "class OrderCache {}\n").unwrap();
+        let dump = dotnet_cov(&["Shop.OrderCache::Add"]);
+        let rec = executed_record(
+            Runtime::Dotnet,
+            &dump,
+            Path::new("/h"),
+            Path::new("/c"),
+            t.path(),
+        );
+        assert_eq!(rec["kind"], "functions");
+        let f = rec["functions"].as_array().unwrap();
+        assert_eq!(f.len(), 1, "{rec}");
+        assert_eq!(f[0]["file"], "src/Cache.cs");
+        assert_eq!(f[0]["name"], "OrderCache.Add");
+        assert!(!rec["note"].as_str().unwrap().contains("DOTNET-PENDING"));
+        // A run that wrote no items says why.
+        let blank = executed_record(
+            Runtime::Dotnet,
+            &[],
+            Path::new("/h"),
+            Path::new("/c"),
+            t.path(),
+        );
+        assert_eq!(blank["kind"], "none");
+        assert!(
+            blank["note"]
+                .as_str()
+                .unwrap()
+                .contains("DLA_PROJECT_ASSEMBLIES")
+        );
     }
 
     #[test]

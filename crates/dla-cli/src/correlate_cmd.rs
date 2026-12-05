@@ -444,6 +444,14 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: CorrelateArgs) 
     RunState::load(&ctx.run_dir)?;
     let tc = stage::tool_ctx(project, ctx, data);
     let manifest = tc.harness(&a.harness)?;
+    if manifest.runtime == dla_core::runtime::Runtime::Dotnet {
+        return Err(Failure::refuse(
+            codes::INVALID_VALUE,
+            "not supported for dotnet: correlate",
+            "a JVM, Python, Node, Go or Rust harness with a foreign-function boundary",
+            "dla harness list   and pick a harness of another runtime",
+        ));
+    }
     let Some(ffi) = manifest.ffi.clone() else {
         return Err(Failure::refuse(
             codes::INVALID_VALUE,

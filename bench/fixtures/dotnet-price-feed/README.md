@@ -51,3 +51,18 @@ with no plateau. Every handler is one entry of the feed's invocation list, so th
 count of connected views equals the number of clients served. Run time grows
 faster than linearly (each new handler copies the list); 20000 clients take
 about 1.8 s.
+
+## Test loop growth
+
+The tests do not reset shared state and do not use a private object per test: the
+order tests use a fresh request id each time, and the session tests share one
+static feed and close their sessions. A loop over the tests therefore adds entries
+per round here, and stays flat on the partner. Measured by loading the test
+assembly and invoking each test in a loop, then a full GC (workstation GC):
+
+| rounds | heap |
+|---|---|
+| 400 | 1681 KB |
+| 4000 | 16068 KB |
+
+Partner `dotnet-price-feed-unsubscribed`: 93 KB at both.

@@ -253,10 +253,13 @@ pub fn counts_of(detail: &str) -> Option<(u64, u64)> {
 }
 
 /// How a driver of `runtime` spells the thread helper: Python `dla_on("pool")` and
-/// `dla_on("fresh")`, the others `on("pool")` and `on("shared")`.
+/// `dla_on("fresh")`, .NET `On("pool")` and `On("shared")`, the others `on("pool")` and
+/// `on("shared")`.
 fn thread_helper_names(runtime: crate::runtime::Runtime) -> (&'static str, &'static str) {
     if runtime == crate::runtime::Runtime::Python {
         (r#"dla_on("pool") and dla_on("fresh")"#, "dla_on(...)")
+    } else if runtime == crate::runtime::Runtime::Dotnet {
+        (r#"On("pool") and On("shared")"#, "On(...)")
     } else {
         (r#"on("pool") and on("shared")"#, "on(...)")
     }

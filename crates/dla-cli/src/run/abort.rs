@@ -109,7 +109,7 @@ fn rm_allowed(run_dir: &Path, path: &Path) -> bool {
     parent.starts_with(&base)
 }
 
-/// Whether `run <argv>` may run: the program is one DLA registers, `jcmd`, `memray`
+/// Whether `run <argv>` may run: the program is one DLA registers, `jcmd`, `memray`, a `dotnet-*` tool
 /// (or the python interpreter running `-m memray`), or the heaptrack stop shim
 /// `attach/<id>/.shim/gdb` inside the run directory.
 fn run_allowed(run_dir: &Path, argv: &[String]) -> bool {
@@ -127,7 +127,8 @@ fn run_allowed(run_dir: &Path, argv: &[String]) -> bool {
         file
     };
     match base {
-        "jcmd" | "memray" => path.is_absolute() || path.components().count() == 1,
+        "jcmd" | "memray" | "dotnet-gcdump" | "dotnet-dump" | "dotnet-trace"
+        | "dotnet-counters" => path.is_absolute() || path.components().count() == 1,
         "gdb" => {
             let attach = run_dir.join("attach");
             is_plain_absolute(path)

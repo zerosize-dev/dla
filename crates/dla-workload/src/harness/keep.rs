@@ -340,15 +340,19 @@ impl Estimate {
     }
 }
 
-/// Bytes of the largest heap dump the lists name, among those of `harness` first.
+/// Bytes of the largest heap dump the lists name, among those of `harness` first. A heap file
+/// that is a reduced record (a `.heap.json` of a .NET run) counts by the size of the dump it was
+/// made from (`dump_bytes`), which is what a later run writes again before it deletes it.
 fn largest_dump(lists: &[Listed], harness: &str) -> Option<u64> {
     let max = |only: Option<&str>| {
         lists
             .iter()
             .filter(|l| only.is_none_or(|h| l.harness == h))
             .flat_map(|l| &l.files)
-            .filter(|f| f.kind == CaptureKind::Heap && capture_keep::is_large(f))
-            .map(|f| f.bytes)
+            .filter(|f| {
+                f.kind == CaptureKind::Heap && (capture_keep::is_large(f) || f.dump_bytes.is_some())
+            })
+            .map(|f| f.dump_bytes.unwrap_or(f.bytes))
             .max()
     };
     max(Some(harness)).or_else(|| max(None))
@@ -590,6 +594,68 @@ pub fn attention(pruned: &[Pruned], limit: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(harness: &str, files: Vec<CaptureFile>) -> Listed {
+        Listed {
+            harness: harness.to_owned(),
+            path: PathBuf::new(),
+            doc: Value::Null,
+            files,
+            dirty: false,
+        }
+    }
+
+    fn heap_file(path: &str, bytes: u64, dump_bytes: Option<u64>) -> CaptureFile {
+        CaptureFile {
+            kind: CaptureKind::Heap,
+            path: path.to_owned(),
+            label: "p1-fresh".to_owned(),
+            seq: 1,
+            x: None,
+            role: None,
+            bytes,
+            dump_bytes,
+            ms: None,
+            captured_at: String::new(),
+            sha256: None,
+            pruned: false,
+        }
+    }
+
+    #[test]
+    fn largest_dump_counts_a_reduced_heap_file_by_the_size_of_its_dump() {
+        let lists = vec![
+            listed(
+                "H1",
+                vec![
+                    heap_file("p/capture/7/dotnet-1.heap.json", 10_000, Some(180_000_000)),
+                    heap_file("p/capture/7/dotnet-2.heap.json", 10_000, None),
+                ],
+            ),
+            listed(
+                "H2",
+                vec![heap_file("p/capture/8/heap-1.hprof", 5_000_000, None)],
+            ),
+        ];
+        assert_eq!(largest_dump(&lists, "H1"), Some(180_000_000));
+        // A harness with no dump of its own falls back to the others.
+        assert_eq!(largest_dump(&lists, "H3"), Some(180_000_000));
+        // A heap record without the size of a dump is not a dump.
+        assert_eq!(
+            largest_dump(
+                &lists[..1]
+                    .iter()
+                    .map(|l| listed(
+                        &l.harness,
+                        vec![heap_file("p/capture/7/dotnet-2.heap.json", 9, None)]
+                    ))
+                    .collect::<Vec<_>>(),
+                "H1"
+            ),
+            None
+        );
+        assert_eq!(largest_dump(&lists, "H2"), Some(5_000_000));
+    }
 
     #[test]
     fn sizes_and_limits_are_spelled_short() {
