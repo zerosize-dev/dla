@@ -47,6 +47,10 @@ pub struct Toolchain {
     /// JDK release, `17` or `21.0.4`; a JDK of that version must be installed on the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java: Option<String>,
+    /// .NET release, `8.0` or `8.0.11`; a runtime of that major version must be installed on
+    /// the host (`dotnet --list-runtimes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotnet: Option<String>,
 }
 
 impl Toolchain {
@@ -57,6 +61,7 @@ impl Toolchain {
             ("node", self.node.is_some()),
             ("python", self.python.is_some()),
             ("java", self.java.is_some()),
+            ("dotnet", self.dotnet.is_some()),
         ]
         .into_iter()
         .filter_map(|(n, on)| on.then_some(n))
@@ -65,7 +70,11 @@ impl Toolchain {
 
     /// True when no tool is named.
     pub fn is_empty(&self) -> bool {
-        self.go.is_none() && self.node.is_none() && self.python.is_none() && self.java.is_none()
+        self.go.is_none()
+            && self.node.is_none()
+            && self.python.is_none()
+            && self.java.is_none()
+            && self.dotnet.is_none()
     }
 }
 
@@ -87,6 +96,9 @@ pub struct RunToolchain {
     /// Rust, from `rustc --version` (`1.99.1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust: Option<String>,
+    /// .NET, the newest runtime of the requested major in `dotnet --list-runtimes` (`8.0.11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotnet: Option<String>,
 }
 
 impl RunToolchain {
@@ -160,7 +172,7 @@ pub fn check(e: &Expected, go_mod: Option<&str>, out: &mut Vec<String>) {
     }
     if tc.is_empty() {
         out.push(
-            "[toolchain] names no tool; give go, node, python or java, or drop the table"
+            "[toolchain] names no tool; give go, node, python, java or dotnet, or drop the table"
                 .to_owned(),
         );
     }
@@ -194,6 +206,13 @@ pub fn check(e: &Expected, go_mod: Option<&str>, out: &mut Vec<String>) {
         java_version,
         "\"17\" or \"21.0.4\"",
         Runtime::Jvm,
+    );
+    need(
+        "dotnet",
+        &tc.dotnet,
+        java_version,
+        "\"8.0\"",
+        Runtime::Dotnet,
     );
     if let (Some(go), Some(text)) = (&tc.go, go_mod)
         && three_part(go)
@@ -229,6 +248,8 @@ pub struct Host {
     pub go: PathBuf,
     /// The `uv` command.
     pub uv: PathBuf,
+    /// The `dotnet` command.
+    pub dotnet: PathBuf,
     /// The `curl` command.
     pub curl: PathBuf,
     /// The `tar` command.
@@ -252,6 +273,7 @@ impl Host {
         Host {
             go: "go".into(),
             uv: "uv".into(),
+            dotnet: "dotnet".into(),
             curl: "curl".into(),
             tar: "tar".into(),
             node_dist: std::env::var("DLA_BENCH_NODE_DIST")
@@ -349,6 +371,9 @@ pub fn provide(host: &Host, store: &Path, tc: &Toolchain) -> Res<Provided> {
     }
     if let Some(v) = &tc.java {
         provide_java(host, v, &mut p)?;
+    }
+    if let Some(v) = &tc.dotnet {
+        provide_dotnet(host, v)?;
     }
     Ok(p)
 }
@@ -595,6 +620,55 @@ fn provide_java(host: &Host, version: &str, p: &mut Provided) -> Res<()> {
     ))
 }
 
+/// The versions of the `Microsoft.NETCore.App` runtimes in the output of
+/// `dotnet --list-runtimes` (`Microsoft.NETCore.App 8.0.11 [/usr/share/dotnet/shared/...]`).
+pub fn parse_dotnet_runtimes(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "Microsoft.NETCore.App")
+                .then(|| w.next().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+/// The runtime of `versions` that satisfies `want` (`8.0` or `8.0.11`): the same leading
+/// parts; the newest one when several do.
+fn dotnet_match<'a>(versions: &'a [String], want: &str) -> Option<&'a String> {
+    let wanted: Vec<&str> = want.split('.').collect();
+    let key = |v: &str| -> Vec<u64> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    };
+    versions
+        .iter()
+        .filter(|v| {
+            let parts: Vec<&str> = v.split('.').collect();
+            parts.len() >= wanted.len() && parts[..wanted.len()] == wanted[..]
+        })
+        .max_by_key(|v| key(v))
+}
+
+/// The runner does not download a .NET runtime: one of the requested major must be on the host.
+fn provide_dotnet(host: &Host, version: &str) -> Res<()> {
+    let out = crate::spawn::output(Command::new(&host.dotnet).arg("--list-runtimes"))
+        .map_err(|e| format!("`dotnet --list-runtimes`: cannot start: {e}"))?;
+    let versions = parse_dotnet_runtimes(&String::from_utf8_lossy(&out.stdout));
+    if dotnet_match(&versions, version).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "no .NET runtime {version} on this host (found: {}); install it (the runner does not download .NET)",
+        if versions.is_empty() {
+            "none".to_owned()
+        } else {
+            versions.join(", ")
+        }
+    ))
+}
+
 /// The version a JDK home reports: the `JAVA_VERSION` of its `release` file, else the
 /// output of `bin/java -version`.
 fn jdk_version(home: &Path) -> Option<String> {
@@ -708,6 +782,16 @@ pub fn observe(env: &[(String, String)], cwd: &Path, e: &Expected) -> RunToolcha
                 rt.rust = ask("rustc", &["--version"]).and_then(|t| parse_rustc_version(&t));
             }
             Runtime::Native => {}
+            Runtime::Dotnet => {
+                let want = e.toolchain.as_ref().and_then(|t| t.dotnet.clone());
+                rt.dotnet = ask("dotnet", &["--list-runtimes"]).and_then(|t| {
+                    let all = parse_dotnet_runtimes(&t);
+                    match &want {
+                        Some(w) => dotnet_match(&all, w).cloned(),
+                        None => all.last().cloned(),
+                    }
+                });
+            }
         }
     }
     rt
@@ -741,6 +825,34 @@ mod tests {
                 .any(|p| p.contains("schema_version 2 is for fixtures with a [toolchain]")),
             "{v2:?}"
         );
+    }
+
+    #[test]
+    fn a_dotnet_toolchain_names_a_release_and_needs_the_dotnet_runtime() {
+        assert!(problems(&exp("dotnet", 2, "[toolchain]\ndotnet = \"8.0\""), None).is_empty());
+        let p = problems(&exp("dotnet", 2, "[toolchain]\ndotnet = \"8.x\""), None);
+        assert!(p.iter().any(|m| m.contains("exact version")), "{p:?}");
+        let p = problems(&exp("go", 2, "[toolchain]\ndotnet = \"8.0\""), None);
+        assert!(p.iter().any(|m| m.contains("no Dotnet runtime")), "{p:?}");
+    }
+
+    #[test]
+    fn dotnet_runtimes_are_read_and_matched_by_leading_parts() {
+        let text = "Microsoft.AspNetCore.App 8.0.9 [/x]\nMicrosoft.NETCore.App 8.0.9 [/x]\n\
+                    Microsoft.NETCore.App 8.0.11 [/x]\nMicrosoft.NETCore.App 10.0.1 [/x]\n";
+        let all = parse_dotnet_runtimes(text);
+        assert_eq!(all, ["8.0.9", "8.0.11", "10.0.1"]);
+        assert_eq!(
+            dotnet_match(&all, "8.0").map(String::as_str),
+            Some("8.0.11")
+        );
+        assert_eq!(
+            dotnet_match(&all, "8.0.9").map(String::as_str),
+            Some("8.0.9")
+        );
+        assert_eq!(dotnet_match(&all, "10").map(String::as_str), Some("10.0.1"));
+        assert_eq!(dotnet_match(&all, "9.0"), None);
+        assert_eq!(dotnet_match(&all, "1"), None);
     }
 
     #[test]
@@ -908,6 +1020,7 @@ mod provide_tests {
         Host {
             go: root.join("fake/go"),
             uv: root.join("fake/uv"),
+            dotnet: root.join("fake/dotnet"),
             curl: "curl".into(),
             tar: "tar".into(),
             node_dist: format!("file://{}", root.join("dist").display()),
@@ -925,6 +1038,7 @@ mod provide_tests {
             node: o(node),
             python: o(python),
             java: o(java),
+            dotnet: None,
         }
     }
 

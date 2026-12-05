@@ -495,8 +495,21 @@ fn short(mut s: String) -> String {
     s
 }
 
+/// What the probe tells a reader when it has no known-leak entries for a runtime it found.
+pub const DOTNET_NOTE: &str =
+    "known leaks not checked for dotnet: dotnet entries are not shipped in 1.0";
+
+/// The note for runtimes that are detected but have no entries to check (dotnet).
+pub(crate) fn no_entries_note(detected: &[Detected]) -> Option<String> {
+    detected
+        .iter()
+        .any(|d| d.probe.runtime == Runtime::Dotnet)
+        .then(|| DOTNET_NOTE.to_owned())
+}
+
 /// Checks every entry of `file` whose runtime is in `detected`. Entries of runtimes the
-/// project does not use are skipped.
+/// project does not use are skipped. Dotnet gives an explicit empty result: no entry is
+/// shipped for it in 1.0 (see [`no_entries_note`]), and one added later is not checked yet.
 pub(crate) fn evaluate(
     tree: &Tree,
     detected: &[Detected],
@@ -505,6 +518,7 @@ pub(crate) fn evaluate(
     let entries: Vec<&KnownLeak> = file
         .leak
         .iter()
+        .filter(|e| e.runtime != Runtime::Dotnet)
         .filter(|e| detected.iter().any(|d| d.probe.runtime == e.runtime))
         .collect();
     if entries.is_empty() {
@@ -540,5 +554,40 @@ fn check(f: &Facts, e: &KnownLeak) -> Res {
         (Tri::Maybe, _) => lib,
         (_, Tri::Maybe) => when,
         (Tri::True, Tri::True) => (Tri::True, short(format!("{}; {}", lib.1, when.1))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::detect;
+
+    #[test]
+    fn dotnet_gives_an_explicit_empty_result_with_a_note() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("App.csproj"), "<Project />").unwrap();
+        std::fs::write(d.path().join("Program.cs"), "class P {}").unwrap();
+        let tree = Tree::walk(d.path());
+        let detected = detect(&tree);
+        assert_eq!(detected[0].probe.runtime, Runtime::Dotnet);
+        let file = KnownLeaksFile::parse(
+            r#"[[leak]]
+id = "dotnet-sample"
+runtime = "dotnet"
+library = "dotnet"
+versions = "*"
+effect = "x"
+holder = "registration-table"
+archetype = "L-REGISTER"
+evidence = "https://example.org/page"
+remedy = "y"
+"#,
+            "known-leaks.toml",
+        )
+        .unwrap();
+        assert!(evaluate(&tree, &detected, &file).is_empty());
+        let note = no_entries_note(&detected).unwrap();
+        assert!(note.contains("dotnet entries are not shipped in 1.0"));
+        assert!(no_entries_note(&[]).is_none());
     }
 }

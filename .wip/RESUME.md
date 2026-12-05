@@ -4541,3 +4541,10 @@ unattended run at a time and no builder beside it.
 - Survey: u195/survey/*.md (7 maps + critic). SDKs installed via apt: 8.0.134, 10.0.115. Spike workflow wd7tcssd4 -> u195/spike/{dyn,loop}/REPORT.md.
 - Spec: u195/spec.md (revision 2 + CORRECTIONS block). Builder rules: u195/builder-rules.md. Local branch csharp-work (from 943de54).
 - Order: P0 alone (workflow wc6982crl) -> commit locally on csharp-work -> P1/P2/P3 (worktrees off csharp-work) -> wip snapshot for 3-OS ClrMD check -> P4/P5 -> P6 -> CI -> real-project run -> rc.2.
+
+## C# progress (2026-12-05)
+- Branch csharp-work (local): 95ad6ad P0 skeleton; 51784d9 P1 rules+probe, P2 census, P3 helper/agent/early ClrMD test (reviewed, 20 findings fixed). Workspace tests 4398 pass with DLA_EXPECT_DOTNET=1; fmt, clippy, schema ok.
+- S1 retired: snapshot 294b17e (wip/progress) run 47510301764: clrmd_helper_names_the_static_holder_of_a_real_dump passed on ubuntu, macos, windows; dotnet harness tests 86/86 on all three.
+- Spec corrections C-10..C-19 in u195/spec.md (lead decisions after P3, P6 follow-ups).
+- Build env now CARGO_PROFILE_*_DEBUG=0 (disk); sweep stale units with python3 u195/sweep-target.py; /tmp bulk cleanup was refused by the classifier (do not retry).
+- Next: workflow u195/wf-p4p5p6a.js (lane A P4 -> P5, lane B P6a fixtures), then P6b (docs, CI matrix, marker removal), local dla-bench dynamic --only dotnet-, CI, main.

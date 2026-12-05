@@ -1,0 +1,23 @@
+schema_version = 2
+id = "dotnet-poller-disposed"
+runtime = "dotnet"
+category = "decoy-control"
+pair = "dotnet-poller"
+dynamic_confirmation = true
+
+[task]
+prompt = """
+The reporting service's memory keeps climbing during busy periods: after every
+wave of refresh requests the process holds more than it did after the previous
+wave, even though every request was answered. Find out what is holding the
+memory.
+"""
+
+[toolchain]
+dotnet = "8.0"
+
+[[non_leak]]
+id = "N1"
+site = "src/Reports/ReportScheduler.cs:32"
+cause = "N-WARM"
+discriminator = "each finished job's timer is disposed and removed on the next sweep, so the scheduler holds no timer once the jobs have run; the timer count is 0 at every checkpoint, the post-GC heap is flat from the first checkpoint, and the slope of the second half is zero"

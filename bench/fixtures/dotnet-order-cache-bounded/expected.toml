@@ -1,0 +1,23 @@
+schema_version = 2
+id = "dotnet-order-cache-bounded"
+runtime = "dotnet"
+category = "decoy-control"
+pair = "dotnet-order-cache"
+dynamic_confirmation = true
+
+[task]
+prompt = """
+The order service's memory keeps climbing during long replay runs: after
+every batch of traffic the live set is larger than it was after the previous
+one, and the pod is restarted by the orchestrator about once a day. Find out
+what is holding the memory.
+"""
+
+[toolchain]
+dotnet = "8.0"
+
+[[non_leak]]
+id = "N1"
+site = "src/Shop/OrderCache.cs:8"
+cause = "N-WARM"
+discriminator = "the cache holds at most 1000 orders: the arrival queue evicts the oldest entry past that size, the entry count and the post-GC heap are flat from 5000 requests onward, and the slope of the second half is zero"

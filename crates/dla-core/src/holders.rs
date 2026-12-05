@@ -551,6 +551,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dla_clrmd_summary_is_read_by_its_layout() {
+        // The layout decides, never the tool name: a ClrMD record with the same members
+        // as an HPROF one is read the same way. Keys follow the CLR: `Ns.Type.field`,
+        // nested types joined with `.`, a type without a namespace is the bare name.
+        let r = rec(
+            EvidenceKind::RetentionPath,
+            Authority::Dump,
+            "dla-clrmd",
+            json!({"file": "dotnet-3.heap.json", "holders": [
+                {"key": "static:Shop.OrderCache.ById", "retained": 9, "dominated": 4,
+                 "holder_kind": "static/global"},
+                {"key": "static:Holder.Items", "retained": 8, "dominated": 3},
+                {"key": "thread-local:Shop.Ctx.Current", "retained": 2},
+                {"key": "instance:StrongHandle>System.Object[]", "retained": 1}]}),
+        );
+        assert!(names_holder(
+            &r,
+            &finding(Some("Shop.OrderCache.ById"), None)
+        ));
+        assert!(names_holder(&r, &finding(Some("OrderCache.ById"), None)));
+        assert!(names_holder(&r, &finding(Some("Holder.Items"), None)));
+        assert!(names_holder(&r, &finding(Some("Shop.Ctx.Current"), None)));
+        assert!(!names_holder(&r, &finding(Some("Shop.Other.ById"), None)));
+        assert!(!names_holder(&r, &finding(Some("System.Object"), None)));
+        assert_eq!(
+            named_holder_kind(&r, &finding(Some("Shop.OrderCache.ById"), None)),
+            Some(Holder::StaticGlobal)
+        );
+    }
+
+    #[test]
     fn a_python_holder_names_the_finding_at_a_line_it_keeps_and_the_one_that_owns_it() {
         let r = rec(
             EvidenceKind::RetentionPath,

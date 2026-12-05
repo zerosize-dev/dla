@@ -60,7 +60,14 @@ pub fn list_files_with(
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
+        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        // `bin` and `obj` hold build output where a .NET project file sits beside them; a
+        // `bin` directory of scripts in another project is source.
+        let dotnet_project = entries.iter().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".csproj") || n.ends_with(".fsproj") || n.ends_with(".vbproj")
+        });
+        for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
             let child_rel = if rel.is_empty() {
@@ -72,6 +79,7 @@ pub fn list_files_with(
                 let build_dir = matches!(name.as_str(), "target" | "build" | "out" | "dist");
                 let always = matches!(name.as_str(), ".git" | ".dla");
                 if always
+                    || (dotnet_project && matches!(name.as_str(), "bin" | "obj"))
                     || defaults.prune_dir(&child_rel).is_some()
                     || (SKIP_DIRS.contains(&name.as_str()) && !(through_build_dirs && build_dir))
                 {
@@ -188,6 +196,28 @@ fn is_node_derived(root: &Path, rel: &str) -> bool {
         ) && is_built_from_sources(root, rel))
 }
 
+/// True when the text has a CR that is not followed by LF.
+fn has_lone_cr(t: &str) -> bool {
+    t.as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && t.as_bytes().get(i + 1) != Some(&b'\n'))
+}
+
+/// The text with each lone CR turned into LF (CRLF stays).
+fn lone_cr_to_lf(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\r' && it.peek() != Some(&'\n') {
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// True for files that hold tests rather than production code.
 pub fn is_test_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -199,10 +229,21 @@ pub fn is_test_path(rel: &str) -> bool {
             "test" | "tests" | "__tests__" | "spec" | "specs" | "testdata" | "testing" | "e2e"
         )
     });
+    // C#: a project named `*.Tests` or `*.Test` (`*.UnitTests`, ...) holds tests.
+    let csharp_test_dir = lower.ends_with(".cs")
+        && rel.split('/').rev().skip(1).any(|c| {
+            c.rsplit_once('.').is_some_and(|(_, last)| {
+                last.eq_ignore_ascii_case("test")
+                    || last.eq_ignore_ascii_case("tests")
+                    || last.ends_with("Test")
+                    || last.ends_with("Tests")
+            })
+        });
     let orig = rel.rsplit('/').next().unwrap_or(rel);
     let stem = orig.rsplit_once('.').map_or(orig, |(s, _)| s);
     let lstem = stem.to_ascii_lowercase();
     dir_test
+        || csharp_test_dir
         || stem.ends_with("Test")
         || stem.ends_with("Tests")
         || stem.ends_with("IT")
@@ -306,6 +347,19 @@ pub fn source_files_in(
         };
         let Some(lang) = Lang::from_path(Path::new(&rel)) else {
             continue;
+        };
+        // The tree is built without a leading byte order mark (see `parse`), so its offsets
+        // fit the text only when the text has none either. C# files often start with one.
+        let text = if lang == Lang::CSharp && text.starts_with('\u{feff}') {
+            text.trim_start_matches('\u{feff}').to_owned()
+        } else {
+            text
+        };
+        // C# also ends a line with a lone CR; the parser counts rows by LF only.
+        let text = if lang == Lang::CSharp && has_lone_cr(&text) {
+            lone_cr_to_lf(&text)
+        } else {
+            text
         };
         out.push(SourceFile {
             is_test: is_test_path(&rel),
@@ -481,5 +535,64 @@ mod tests {
         assert_eq!(all, ["a/X.java"]);
         let with_build = list_files(t.path(), true, &|_| true);
         assert_eq!(with_build, ["a/X.java", "target/classes/Z.class"]);
+    }
+
+    #[test]
+    fn dotnet_build_output_is_skipped_beside_a_project_file_only() {
+        let t = tempfile::tempdir().unwrap();
+        for f in [
+            "App/App.csproj",
+            "App/Program.cs",
+            "App/bin/Debug/net8.0/Gen.cs",
+            "App/obj/Debug/App.AssemblyInfo.cs",
+            "App/src/bin/Tool.cs",
+            "scripts/bin/run.cs",
+        ] {
+            let p = t.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let got = list_files(t.path(), false, &|r| r.ends_with(".cs"));
+        assert_eq!(
+            got,
+            [
+                "App/Program.cs",
+                "App/src/bin/Tool.cs",
+                "scripts/bin/run.cs"
+            ]
+        );
+    }
+
+    #[test]
+    fn csharp_test_projects_and_files_are_test_paths() {
+        for yes in [
+            "Shop.Tests/OrderTests.cs",
+            "src/Shop.Test/Helper.cs",
+            "tests/Shop/Helper.cs",
+            "test/Helper.cs",
+            "src/Shop.UnitTests/Helper.cs",
+            "src/Shop/OrderTest.cs",
+            "src/Shop/OrderTests.cs",
+        ] {
+            assert!(is_test_path(yes), "{yes}");
+        }
+        for no in [
+            "src/Shop/Order.cs",
+            "src/Shop/Contest.cs",
+            "src/Shop.Contests/Order.cs",
+            "src/Shop.Testing/Order.cs",
+        ] {
+            assert!(!is_test_path(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_csharp_file_with_a_byte_order_mark_is_read_without_it() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("A.cs"), "\u{feff}class A {}\n").unwrap();
+        fs::write(t.path().join("B.cs"), "class B {}\n").unwrap();
+        let files = source_files(t.path(), Runtime::Dotnet);
+        let texts: Vec<&str> = files.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(texts, ["class A {}\n", "class B {}\n"]);
     }
 }

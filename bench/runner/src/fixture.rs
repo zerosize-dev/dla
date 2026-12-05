@@ -7,6 +7,11 @@ use std::{
 
 use crate::{Res, model::Expected};
 
+/// True when `--only <text>` selects a fixture: `text` is a substring of the fixture id.
+pub fn selected_by_only(id: &str, only: Option<&str>) -> bool {
+    only.is_none_or(|o| id.contains(o))
+}
+
 /// Loads and parses `<dir>/<id>/expected.toml`.
 pub fn load_expected(fixtures: &Path, id: &str) -> Res<Expected> {
     let p = fixtures.join(id).join("expected.toml");

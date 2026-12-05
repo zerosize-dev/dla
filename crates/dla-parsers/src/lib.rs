@@ -3,6 +3,7 @@
 //!
 //! The crate uses std, serde and serde_json only and contains no unsafe code.
 
+pub mod dotnet;
 pub mod go;
 pub mod hprof;
 pub mod inflate;

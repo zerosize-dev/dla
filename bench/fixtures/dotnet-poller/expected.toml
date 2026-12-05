@@ -1,0 +1,29 @@
+schema_version = 2
+id = "dotnet-poller"
+runtime = "dotnet"
+category = "archetype-leak"
+pair = "dotnet-poller-disposed"
+dynamic_confirmation = true
+
+[task]
+prompt = """
+The reporting service's memory keeps climbing during busy periods: after every
+wave of refresh requests the process holds more than it did after the previous
+wave, even though every request was answered. Find out what is holding the
+memory.
+"""
+
+[toolchain]
+dotnet = "8.0"
+
+[[leak]]
+id = "L1"
+site = "src/Reports/ReportScheduler.cs:29"
+lines = [29, 32]
+alt_sites = ["src/Reports/ReportScheduler.cs:6", "src/Reports/ReportScheduler.cs:35"]
+holder = "registration-table"
+region = "heap"
+cause = "L-WORKER"
+share = 1.0
+confirmable = true
+dump_backed = true

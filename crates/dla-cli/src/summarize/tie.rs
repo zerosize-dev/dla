@@ -432,7 +432,7 @@ fn passing_holder_keys(ledger: &Ledger) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for e in ledger.evidence() {
         if e.kind != EvidenceKind::GrowthSeries
-            || e.tool.name != "dla-hprof"
+            || !matches!(e.tool.name.as_str(), "dla-hprof" | "dla-clrmd")
             || e.result.get("gate").and_then(Value::as_str) != Some("pass")
         {
             continue;
@@ -458,7 +458,7 @@ fn passing_holder_keys(ledger: &Ledger) -> BTreeSet<String> {
 
 impl AccIndex {
     /// Reads `summaries/*.json` of the run directory: the accumulation class of each
-    /// holder that passed a dump series of the run (`holder:<key>` in a `dla-hprof`
+    /// holder that passed a dump series of the run (`holder:<key>` in a `dla-hprof` or `dla-clrmd`
     /// growth evidence). Files that are not heap summaries are skipped.
     pub fn load(ledger: &Ledger, run_dir: &Path) -> Self {
         let mut idx = Self::default();

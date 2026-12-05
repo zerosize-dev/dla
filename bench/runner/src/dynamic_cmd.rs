@@ -98,7 +98,7 @@ use serde_json::Value;
 
 use crate::{
     Res,
-    fixture::{fixture_dirs, load_expected},
+    fixture::{fixture_dirs, load_expected, selected_by_only},
     fixture_toolchain::{Host, Provided, Toolchain, provide_all},
     grade::{Finding, Source, State, findings_from_ledger, grade_findings, site_matches},
     model::{Category, Entry, Expected},
@@ -1398,6 +1398,16 @@ fn analyse(fx: &mut Fx, ran: &[Ran]) {
         .filter(|r| r.runtime == "jvm" && !r.series.is_empty())
     {
         ops::correlate(fx, &r.harness);
+    }
+    // The dotnet correlate refusal is permanent: say so once per harness instead of calling.
+    for r in ran
+        .iter()
+        .filter(|r| r.runtime == "dotnet" && !r.series.is_empty())
+    {
+        fx.step(format!(
+            "{}: correlate skipped: not supported for dotnet: correlate",
+            r.harness
+        ));
     }
     let mut trends: Vec<TrendInfo> = Vec::new();
     for r in ran {
@@ -2718,7 +2728,7 @@ fn run_in(
         .filter(|d| {
             let name = d.file_name().map(|n| n.to_string_lossy().into_owned());
             name.as_ref()
-                .is_some_and(|n| args.only.as_ref().is_none_or(|o| n.contains(o.as_str())))
+                .is_some_and(|n| selected_by_only(n, args.only.as_deref()))
                 && d.join("expected.toml").is_file()
         })
         .collect();

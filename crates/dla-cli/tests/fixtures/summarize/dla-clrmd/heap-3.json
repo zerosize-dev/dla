@@ -1,0 +1,509 @@
+{
+ "header": {
+  "version": "dotnet-clrmd",
+  "id_size": 8,
+  "timestamp_ms": 1796463941145
+ },
+ "counts": {
+  "objects": 11059,
+  "classes": 81,
+  "instances": 318,
+  "object_arrays": 51,
+  "primitive_arrays": 10247,
+  "strings": 217,
+  "frames": 0,
+  "edges": 6774,
+  "gc_roots": 70,
+  "reachable": 5777,
+  "unreachable": 2401
+ },
+ "gc_roots_by_kind": {
+  "PinnedHandle": 1,
+  "Stack": 6,
+  "Static": 51,
+  "StrongHandle": 12
+ },
+ "top_classes": [
+  {
+   "class": "System.Byte[]",
+   "count": 10192,
+   "shallow": 22411804
+  },
+  {
+   "class": "System.Byte[][]",
+   "count": 17,
+   "shallow": 66392
+  },
+  {
+   "class": "System.String",
+   "count": 217,
+   "shallow": 38522
+  },
+  {
+   "class": "System.Object[]",
+   "count": 5,
+   "shallow": 32896
+  },
+  {
+   "class": "System.String[]",
+   "count": 24,
+   "shallow": 3936
+  },
+  {
+   "class": "System.Int32[]",
+   "count": 11,
+   "shallow": 3568
+  },
+  {
+   "class": "System.Char[]",
+   "count": 5,
+   "shallow": 658
+  },
+  {
+   "class": "System.Buffers.SharedArrayPool<System.Byte>.ThreadLocalArray[]",
+   "count": 1,
+   "shallow": 456
+  },
+  {
+   "class": "System.Globalization.CultureData",
+   "count": 1,
+   "shallow": 456
+  },
+  {
+   "class": "System.Diagnostics.Tracing.RuntimeEventSource",
+   "count": 1,
+   "shallow": 400
+  },
+  {
+   "class": "System.Diagnostics.Tracing.EventSource.OverrideEventProvider",
+   "count": 6,
+   "shallow": 384
+  },
+  {
+   "class": "System.Globalization.NumberFormatInfo",
+   "count": 1,
+   "shallow": 312
+  },
+  {
+   "class": "System.IntPtr[]",
+   "count": 3,
+   "shallow": 312
+  },
+  {
+   "class": "System.String[,]",
+   "count": 1,
+   "shallow": 296
+  },
+  {
+   "class": "System.Collections.Generic.Dictionary<System.Char,System.String>.Entry[]",
+   "count": 2,
+   "shallow": 288
+  },
+  {
+   "class": "System.Collections.Generic.Dictionary<System.String,System.Object>.Entry[]",
+   "count": 1,
+   "shallow": 288
+  },
+  {
+   "class": "System.Diagnostics.Process",
+   "count": 1,
+   "shallow": 264
+  },
+  {
+   "class": "Microsoft.Win32.SafeHandles.SafeFileHandle",
+   "count": 4,
+   "shallow": 256
+  },
+  {
+   "class": "System.Buffers.SharedArrayPool<System.Byte>.Partitions[]",
+   "count": 1,
+   "shallow": 240
+  },
+  {
+   "class": "System.Globalization.CultureInfo",
+   "count": 2,
+   "shallow": 224
+  },
+  {
+   "class": "System.Globalization.CalendarData[]",
+   "count": 1,
+   "shallow": 208
+  },
+  {
+   "class": "System.RuntimeType",
+   "count": 5,
+   "shallow": 200
+  },
+  {
+   "class": "System.Diagnostics.Tracing.EventPipeEventProvider",
+   "count": 3,
+   "shallow": 192
+  },
+  {
+   "class": "System.Buffers.ArrayPoolEventSource",
+   "count": 1,
+   "shallow": 184
+  },
+  {
+   "class": "System.Diagnostics.Tracing.NativeRuntimeEventSource",
+   "count": 1,
+   "shallow": 184
+  }
+ ],
+ "holders": [
+  {
+   "key": "static:Holder.Items",
+   "kind": "static",
+   "owner_class": "Holder",
+   "field": "Items",
+   "retained": 21055372,
+   "dominated_count": 5097,
+   "path": [
+    "root class Holder",
+    "static Holder.Items -> System.Collections.Generic.List<System.Byte[]>",
+    "List._items -> System.Byte[][]"
+   ],
+   "accumulation": {
+    "class": "System.Byte[][]",
+    "children": 5093
+   }
+  },
+  {
+   "key": "instance:StrongHandle>System.Object[]",
+   "kind": "instance",
+   "owner_class": "System.Object[]",
+   "retained": 38774,
+   "dominated_count": 38,
+   "path": [
+    "root instance:StrongHandle>System.Object[]"
+   ],
+   "accumulation": {
+    "class": "instance:StrongHandle>System.Object[]",
+    "children": 5
+   }
+  },
+  {
+   "key": "static:Holder.Window",
+   "kind": "static",
+   "owner_class": "Holder",
+   "field": "Window",
+   "retained": 4800,
+   "dominated_count": 18,
+   "path": [
+    "root class Holder",
+    "static Holder.Window -> System.Collections.Generic.Queue<System.Byte[]>",
+    "Queue._array -> System.Byte[][]"
+   ],
+   "accumulation": {
+    "class": "System.Byte[][]",
+    "children": 16
+   }
+  },
+  {
+   "key": "static:System.Number.s_smallNumberCache",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_smallNumberCache",
+   "retained": 2424,
+   "dominated_count": 1,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_smallNumberCache -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 0
+   }
+  },
+  {
+   "key": "thread:AKIAIOSFODNN7EXAMPLE1",
+   "kind": "thread",
+   "owner_class": "AKIAIOSFODNN7EXAMPLE1",
+   "retained": 1200,
+   "dominated_count": 4,
+   "path": [
+    "root thread AKIAIOSFODNN7EXAMPLE1",
+    "stack local -> System.Byte[]"
+   ]
+  },
+  {
+   "key": "static:System.Console.s_out",
+   "kind": "static",
+   "owner_class": "System.Console",
+   "field": "s_out",
+   "retained": 848,
+   "dominated_count": 6,
+   "path": [
+    "root class System.Console",
+    "static System.Console.s_out -> System.IO.TextWriter.SyncTextWriter",
+    "SyncTextWriter._out -> System.IO.StreamWriter",
+    "StreamWriter._charBuffer -> System.Char[]"
+   ],
+   "accumulation": {
+    "class": "System.Char[]",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.Globalization.CultureInfo.s_userDefaultCulture",
+   "kind": "static",
+   "owner_class": "System.Globalization.CultureInfo",
+   "field": "s_userDefaultCulture",
+   "retained": 768,
+   "dominated_count": 13,
+   "path": [
+    "root class System.Globalization.CultureInfo",
+    "static System.Globalization.CultureInfo.s_userDefaultCulture -> System.Globalization.CultureInfo",
+    "CultureInfo._numInfo -> System.Globalization.NumberFormatInfo",
+    "NumberFormatInfo._nativeDigits -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 10
+   }
+  },
+  {
+   "key": "static:System.Number.s_negCurrencyFormats",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_negCurrencyFormats",
+   "retained": 662,
+   "dominated_count": 18,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_negCurrencyFormats -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 17
+   }
+  },
+  {
+   "key": "static:System.Buffers.ArrayPoolEventSource.Log",
+   "kind": "static",
+   "owner_class": "System.Buffers.ArrayPoolEventSource",
+   "field": "Log",
+   "retained": 660,
+   "dominated_count": 9,
+   "path": [
+    "root class System.Buffers.ArrayPoolEventSource",
+    "static System.Buffers.ArrayPoolEventSource.Log -> System.Buffers.ArrayPoolEventSource"
+   ],
+   "accumulation": {
+    "class": "System.Buffers.ArrayPoolEventSource",
+    "children": 4
+   }
+  },
+  {
+   "key": "static:System.Diagnostics.Tracing.NativeRuntimeEventSource.Log",
+   "kind": "static",
+   "owner_class": "System.Diagnostics.Tracing.NativeRuntimeEventSource",
+   "field": "Log",
+   "retained": 652,
+   "dominated_count": 9,
+   "path": [
+    "root class System.Diagnostics.Tracing.NativeRuntimeEventSource",
+    "static System.Diagnostics.Tracing.NativeRuntimeEventSource.Log -> System.Diagnostics.Tracing.NativeRuntimeEventSource"
+   ],
+   "accumulation": {
+    "class": "System.Diagnostics.Tracing.NativeRuntimeEventSource",
+    "children": 4
+   }
+  },
+  {
+   "key": "static:System.Number.s_negPercentFormats",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_negPercentFormats",
+   "retained": 468,
+   "dominated_count": 13,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_negPercentFormats -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 12
+   }
+  },
+  {
+   "key": "static:System.Number.TwoDigitsCharsAsBytes",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "TwoDigitsCharsAsBytes",
+   "retained": 424,
+   "dominated_count": 1,
+   "path": [
+    "root class System.Number",
+    "static System.Number.TwoDigitsCharsAsBytes -> System.Byte[]"
+   ],
+   "accumulation": {
+    "class": "System.Byte[]",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.Diagnostics.Tracing.XplatEventLogger.seq_mapping",
+   "kind": "static",
+   "owner_class": "System.Diagnostics.Tracing.XplatEventLogger",
+   "field": "seq_mapping",
+   "retained": 324,
+   "dominated_count": 3,
+   "path": [
+    "root class System.Diagnostics.Tracing.XplatEventLogger",
+    "static System.Diagnostics.Tracing.XplatEventLogger.seq_mapping -> System.Collections.Generic.Dictionary<System.Char,System.String>",
+    "Dictionary._entries -> System.Collections.Generic.Dictionary<System.Char,System.String>.Entry[]"
+   ],
+   "accumulation": {
+    "class": "System.Collections.Generic.Dictionary<System.Char,System.String>.Entry[]",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.ConsolePal.s_fgbgAndColorStrings",
+   "kind": "static",
+   "owner_class": "System.ConsolePal",
+   "field": "s_fgbgAndColorStrings",
+   "retained": 296,
+   "dominated_count": 1,
+   "path": [
+    "root class System.ConsolePal",
+    "static System.ConsolePal.s_fgbgAndColorStrings -> System.String[,]"
+   ],
+   "accumulation": {
+    "class": "System.String[,]",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.Environment.s_commandLineArgs",
+   "kind": "static",
+   "owner_class": "System.Environment",
+   "field": "s_commandLineArgs",
+   "retained": 286,
+   "dominated_count": 2,
+   "path": [
+    "root class System.Environment",
+    "static System.Environment.s_commandLineArgs -> System.String[]",
+    "[] -> System.String"
+   ],
+   "accumulation": {
+    "class": "System.String",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.Number.TwoDigitsBytes",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "TwoDigitsBytes",
+   "retained": 224,
+   "dominated_count": 1,
+   "path": [
+    "root class System.Number",
+    "static System.Number.TwoDigitsBytes -> System.Byte[]"
+   ],
+   "accumulation": {
+    "class": "System.Byte[]",
+    "children": 0
+   }
+  },
+  {
+   "key": "static:System.Number.s_negNumberFormats",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_negNumberFormats",
+   "retained": 200,
+   "dominated_count": 6,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_negNumberFormats -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 5
+   }
+  },
+  {
+   "key": "static:System.Number.s_posCurrencyFormats",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_posCurrencyFormats",
+   "retained": 164,
+   "dominated_count": 5,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_posCurrencyFormats -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 4
+   }
+  },
+  {
+   "key": "static:System.Number.s_posPercentFormats",
+   "kind": "static",
+   "owner_class": "System.Number",
+   "field": "s_posPercentFormats",
+   "retained": 164,
+   "dominated_count": 5,
+   "path": [
+    "root class System.Number",
+    "static System.Number.s_posPercentFormats -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 4
+   }
+  },
+  {
+   "key": "static:System.Text.EncodingHelper.s_localeEnvVars",
+   "kind": "static",
+   "owner_class": "System.Text.EncodingHelper",
+   "field": "s_localeEnvVars",
+   "retained": 156,
+   "dominated_count": 4,
+   "path": [
+    "root class System.Text.EncodingHelper",
+    "static System.Text.EncodingHelper.s_localeEnvVars -> System.String[]"
+   ],
+   "accumulation": {
+    "class": "System.String[]",
+    "children": 3
+   }
+  },
+  {
+   "key": "static:System.ConsolePal.s_terminalFormatStringsInstance",
+   "kind": "static",
+   "owner_class": "System.ConsolePal",
+   "field": "s_terminalFormatStringsInstance",
+   "retained": 136,
+   "dominated_count": 3,
+   "path": [
+    "root class System.ConsolePal",
+    "static System.ConsolePal.s_terminalFormatStringsInstance -> System.Lazy<System.TerminalFormatStrings>"
+   ],
+   "accumulation": {
+    "class": "System.Lazy<System.TerminalFormatStrings>",
+    "children": 2
+   }
+  }
+ ],
+ "notes": [
+  "statics read by DAC",
+  "runtime 0.0 dac libmscordaccore.so"
+ ],
+ "truncated": false,
+ "warnings": [],
+ "stats": {
+  "file_bytes": 100630528,
+  "gzip": false,
+  "dominator_passes": 1,
+  "compressed_oops": false,
+  "inflate_ms": 0,
+  "pass1_ms": 55,
+  "pass2_ms": 156,
+  "dominators_ms": 10,
+  "peak_rss_kib": 63240
+ }
+}

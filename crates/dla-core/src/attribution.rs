@@ -75,6 +75,45 @@ fn deproxy(segment: &str) -> &str {
     segment.split("$$").next().unwrap_or(segment)
 }
 
+/// Splits at the dots that sit outside `<...>`, so the arguments of a generic type
+/// (`Cache<System.String,Shop.Foo>`) stay in their segment.
+fn split_outside_angles(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// One dotted segment of a CLR name, as the source writes it, or `None` for a segment the
+/// compiler made up: the closure class (`<>c`, `<>c__DisplayClass4_0`) and the state machine of
+/// an async or iterator method (`<Run>d__3`) are not names the source has. A generic arity
+/// (``Cache`1``) or an argument list (`Cache<int>`) is dropped and a backing field
+/// (`<Name>k__BackingField`) is its property.
+fn clr_segment(segment: &str) -> Option<&str> {
+    let Some(inner) = segment.strip_prefix('<') else {
+        let name = segment.split('<').next().unwrap_or(segment);
+        return Some(name.split('`').next().unwrap_or(name));
+    };
+    let (name, rest) = inner.split_once('>')?;
+    if rest == "k__BackingField" && !name.is_empty() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
 /// The owner `pkg.Class.field` in a holder key or owner string, or `None` for a key that
 /// names no field (`thread:main`, `jni-global:...`, `instance:...`). Accepts
 /// `static:<pkg.Class>.<field>`, `<pkg.Class>.<field>` and `<pkg.Class$Inner>.<field>`;
@@ -86,14 +125,32 @@ pub fn normalize(key_or_owner: &str) -> Option<String> {
         Some(_) => return None,
         None => s,
     };
-    if s.is_empty() || s.contains(char::is_whitespace) || s.contains('>') {
+    if s.is_empty() || s.contains(char::is_whitespace) {
         return None;
     }
-    let cleaned: Vec<String> = s
-        .split('.')
+    // A CLR name writes a nested type with `+` and a generic type with its arity.
+    let s = if s.contains('+') {
+        std::borrow::Cow::Owned(s.replace('+', "."))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    let parts = split_outside_angles(&s);
+    // A last segment the compiler made up (`<init>`, `<>9`) names no field.
+    if parts
+        .last()
+        .is_none_or(|p| p.starts_with('<') && clr_segment(p).is_none())
+    {
+        return None;
+    }
+    let cleaned: Vec<String> = parts
+        .into_iter()
+        .filter_map(clr_segment)
         .map(deproxy)
         .map(|p| p.replace('$', "."))
         .collect();
+    if cleaned.iter().any(|p| p.contains(['<', '>'])) {
+        return None;
+    }
     let joined = cleaned.join(".");
     let joined = joined.trim_matches('.').to_owned();
     // At least `Class.field`.
@@ -654,6 +711,31 @@ mod tests {
             normalize("static:a.Svc$$SpringCGLIB$$0.cache").as_deref(),
             Some("a.Svc.cache")
         );
+        assert_eq!(
+            normalize("static:Shop.Outer+Inner.Cache`1.items").as_deref(),
+            Some("Shop.Outer.Inner.Cache.items")
+        );
+        assert_eq!(
+            normalize("Shop.Svc.<>c__DisplayClass3_0.count").as_deref(),
+            Some("Shop.Svc.count")
+        );
+        assert_eq!(
+            normalize("Shop.Svc.<Items>k__BackingField").as_deref(),
+            Some("Shop.Svc.Items")
+        );
+        assert_eq!(
+            normalize("Shop.Svc.<Run>d__2.state").as_deref(),
+            Some("Shop.Svc.state")
+        );
+        assert_eq!(
+            normalize("Shop.Cache<System.String,Shop.Foo>.Items").as_deref(),
+            Some("Shop.Cache.Items")
+        );
+        assert_eq!(normalize("a.B.<init>"), None);
+        assert_eq!(normalize("a.B.<clinit>"), None);
+        assert_eq!(normalize("Shop.Svc.<>c.<>9"), None);
+        assert_eq!(normalize("Shop.Svc+<>c.<>9__3_0"), None);
+        assert_eq!(normalize("Shop.A.<>f__mg$cache0"), None);
         assert_eq!(normalize("thread:main"), None);
         assert_eq!(normalize("jni-global:a.B"), None);
         assert_eq!(normalize("instance:root>a.B"), None);

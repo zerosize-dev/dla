@@ -468,6 +468,8 @@ pub fn run_diff(
         // columns exist for Node only.
         let columns = if origin.runtime == Some(Runtime::Node) {
             "a column at its site or named after its owner (a timers, listeners or resource group column, or a holder: column of dla summarize heap-graph)"
+        } else if origin.runtime == Some(Runtime::Dotnet) {
+            "a column at its site or a holder: column of dla summarize heap-graph on the dotnet-<n>.heap.json captures (dotnet-gcdump names no declaring class for a static)"
         } else {
             "a column at its site"
         };
@@ -520,5 +522,20 @@ mod tests {
         assert_eq!(normalize_type("shop.User$HibernateProxy$x1"), "shop.User");
         assert_eq!(normalize_type("shop.Outer$Inner"), "shop.Outer$Inner");
         assert_eq!(normalize_type("shop.Svc$$Lambda/0x1234"), "shop.Svc");
+    }
+
+    #[test]
+    fn dotnet_type_names_pass_through_unchanged() {
+        // The dotnet adapter normalizes names when it reads a report; the shared step must
+        // not alter them again.
+        for n in [
+            "Shop.Order",
+            "System.Byte[]",
+            "System.Collections.Generic.Dictionary<System.String,Shop.Order>",
+            "Shop.Order.Line[]",
+            "System.String[,]",
+        ] {
+            assert_eq!(normalize_type(n), n);
+        }
     }
 }

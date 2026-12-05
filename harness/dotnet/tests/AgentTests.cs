@@ -154,6 +154,66 @@ namespace DlaDotnet.Tests
         }
     }
 
+    public static class ProbeCfg
+    {
+        public static string Name = "hello world";
+        public static int N = 3;
+        public static List<int> L = new List<int> { 1, 2 };
+        public static object Bad = new Thrower();
+        public static HashSet<int> H = new HashSet<int> { 1, 2, 3 };
+    }
+
+    public class Thrower
+    {
+        public int Count => throw new InvalidOperationException("boom");
+    }
+
+    public class FixPassTests
+    {
+        [Fact]
+        public void Tool_processes_get_no_event_pipe_settings()
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("dotnet");
+            psi.Environment["DOTNET_EnableEventPipe"] = "1";
+            psi.Environment["DOTNET_EventPipeOutputPath"] = "/x/dotnet-{pid}.nettrace";
+            psi.Environment["DOTNET_EventPipeConfig"] = "a:1:5";
+            psi.Environment["DOTNET_EventPipeOutputStreaming"] = "1";
+            psi.Environment["DOTNET_STARTUP_HOOKS"] = "/x/DlaAgent.dll";
+            Capture.ToolEnvironment(psi);
+            Assert.DoesNotContain(psi.Environment.Keys, k => k.StartsWith("DOTNET_EventPipe", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain("DOTNET_EnableEventPipe", psi.Environment.Keys);
+            Assert.DoesNotContain("DOTNET_STARTUP_HOOKS", psi.Environment.Keys);
+        }
+
+        [Fact]
+        public void A_small_heap_still_has_a_dump_estimate_with_a_fixed_base()
+        {
+            Assert.True(Capture.DumpEstimate(2L * 1024 * 1024) >= 200L * 1024 * 1024);
+            Assert.True(Capture.DumpEstimate(1L << 30) >= (long)(4.0 * (1L << 30) * 1.2));
+        }
+
+        [Fact]
+        public void A_class_probe_skips_strings_and_keeps_going_after_a_field_that_throws()
+        {
+            var spec = Probe.Parse("[{\"id\":\"P1\",\"kind\":\"dotnet-class\",\"type_name\":\"DlaDotnet.Tests.ProbeCfg\"}]");
+            var rows = new List<ProbeResult>();
+            Probe.ReadOne(spec[0], rows);
+            Assert.DoesNotContain(rows, r => r.Name == "Name");
+            Assert.Contains(rows, r => r.Name == "L" && r.Size == 2);
+            Assert.Contains(rows, r => r.Name == "H" && r.Size == 3);
+            Assert.Contains(rows, r => r.Name == "Bad" && r.Error != null);
+        }
+
+        [Fact]
+        public void A_tool_looking_name_is_measured_when_it_is_the_wanted_entry()
+        {
+            Assert.Null(Agent.Filter("dotnet-drv", "dotnet-drv"));
+            Assert.Null(Agent.Filter("dotnet-drv", "DOTNET-DRV"));
+            Assert.Equal("", Agent.Filter("dotnet-drv", "Shop"));
+            Assert.Equal("", Agent.Filter("testhost", "Shop"));
+        }
+    }
+
     public class CaptureScheduleTests
     {
         [Theory]

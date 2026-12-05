@@ -24,7 +24,7 @@
 //! closures and (Rust) `Rc` cycles. For the JVM, class files under the project are
 //! read first by a small reader ([`classfile`]); the source files they cover are not
 //! parsed again. Writers and removers are first found by name over the project ([`usage`]) and
-//! labelled heuristic, then read in the syntax tree ([`sites`], [`events`]; Go, Java, Python,
+//! labelled heuristic, then read in the syntax tree ([`sites`], [`events`]; Go, Java, C#, Python,
 //! JavaScript and TypeScript): sites that cannot name the holder are dropped, and each site and
 //! each holder carries the facts the ranking reads (`dla_core::census::HolderFacts`).
 //!
@@ -398,7 +398,7 @@ fn sort_dedup(raws: &mut Vec<Raw>) {
         a.file == b.file
             && a.line == b.line
             && a.holder == b.holder
-            && (a.kind != "coroutine-capture" || a.owner == b.owner)
+            && ((a.kind != "coroutine-capture" && !a.file.ends_with(".cs")) || a.owner == b.owner)
     });
 }
 
@@ -421,6 +421,7 @@ fn enumerate(ctx: &ToolCtx, runtime: Runtime, files: &[SourceFile]) -> Found {
     for f in files {
         match f.lang {
             Lang::Java => info.selfref.extend(lang::java::selfref(&f.text)),
+            Lang::CSharp => info.selfref.extend(lang::csharp::selfref(&f.text)),
             Lang::Go => {
                 info.selfref.extend(lang::go::selfref(&f.text));
                 lang::go::collect(&f.text, &mut info);
@@ -435,6 +436,19 @@ fn enumerate(ctx: &ToolCtx, runtime: Runtime, files: &[SourceFile]) -> Found {
         .iter()
         .filter(|f| !f.is_test && !covered.contains(&f.rel))
     {
+        // A C# file that was cut off lacks closing braces: read it as if it had them.
+        let closed = (f.lang == Lang::CSharp)
+            .then(|| parse_source(f.lang, &f.text).ok())
+            .flatten()
+            .filter(|t| t.root_node().has_error())
+            .and_then(|_| lang::csharp::closed(&f.text))
+            .map(|text| SourceFile {
+                rel: f.rel.clone(),
+                text,
+                lang: f.lang,
+                is_test: f.is_test,
+            });
+        let f = closed.as_ref().unwrap_or(f);
         let mut cx = Cx::new(f, &info);
         if f.lang == Lang::Kotlin {
             lang::kotlin::holders(&mut cx);

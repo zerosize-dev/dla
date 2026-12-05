@@ -49,6 +49,10 @@ pub fn check(earlier: &HeapSummary, later: &HeapSummary) -> Result<(), String> {
             a.timestamp_ms
         ));
     }
+    // The ClrMD helper writes no class sets: its summaries are checked by header and time.
+    if a.version == "dotnet-clrmd" {
+        return Ok(());
+    }
     let app_total = earlier.app_class_hashes.len();
     let app_common = shared(&earlier.app_class_hashes, &later.app_class_hashes);
     if app_total > 0 && (app_common as f64) < CLASS_OVERLAP * app_total as f64 {

@@ -58,7 +58,12 @@ namespace DlaAgent
         /// </summary>
         internal static string? Filter(string? entry, string? wanted)
         {
-            if (entry == null || IsTool(entry))
+            if (entry == null)
+            {
+                return "";
+            }
+            // A project that is named like a tool is still measured when it is the wanted one.
+            if (IsTool(entry) && !string.Equals(wanted, entry, StringComparison.OrdinalIgnoreCase))
             {
                 return "";
             }

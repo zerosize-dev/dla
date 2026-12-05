@@ -18,8 +18,8 @@ use crate::{
     schema_cmd,
 };
 
-const SOURCE_EXTENSIONS: [&str; 11] = [
-    "java", "kt", "go", "rs", "js", "mjs", "cjs", "ts", "py", "c", "h",
+const SOURCE_EXTENSIONS: [&str; 12] = [
+    "java", "kt", "go", "rs", "js", "mjs", "cjs", "ts", "py", "c", "h", "cs",
 ];
 /// Source file extensions per runtime, for the multi-runtime rule.
 fn runtime_extensions(r: Runtime) -> &'static [&'static str] {
@@ -30,6 +30,7 @@ fn runtime_extensions(r: Runtime) -> &'static [&'static str] {
         Runtime::Node => &["js", "mjs", "cjs", "ts"],
         Runtime::Python => &["py"],
         Runtime::Native => &["c", "h"],
+        Runtime::Dotnet => &["cs"],
     }
 }
 
@@ -40,6 +41,9 @@ const DUMP_HEADER_BYTES: usize = 64;
 /// The text every HPROF file starts with.
 const HPROF_MAGIC: &str = "JAVA PROFILE 1.0.";
 const BUILD_DIRS: [&str; 4] = ["target", "node_modules", "__pycache__", "build"];
+/// Build directories of a .NET project: one counts only next to a `.csproj`, because `bin`
+/// is also an ordinary source directory in other runtimes.
+const DOTNET_BUILD_DIRS: [&str; 2] = ["bin", "obj"];
 const BUILD_EXTENSIONS: [&str; 6] = ["class", "o", "pyc", "so", "dll", "exe"];
 
 fn hint_re() -> &'static Regex {
@@ -283,6 +287,7 @@ fn check_project(p: &Project, entry: Entry, id: &str, out: &mut Vec<String>) {
         if components[..components.len() - 1]
             .iter()
             .any(|c| BUILD_DIRS.contains(c))
+            || in_dotnet_build_dir(p, &components)
             || BUILD_EXTENSIONS.contains(&ext)
         {
             out.push(format!(
@@ -358,6 +363,19 @@ fn check_project(p: &Project, entry: Entry, id: &str, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// True when the file sits in a `bin` or `obj` directory whose parent holds a `.csproj`.
+fn in_dotnet_build_dir(p: &Project, components: &[&str]) -> bool {
+    let dirs = &components[..components.len() - 1];
+    dirs.iter().enumerate().any(|(i, c)| {
+        DOTNET_BUILD_DIRS.contains(c) && {
+            let parent = dirs[..i].join("/");
+            p.files.keys().any(|f| {
+                f.ends_with(".csproj") && f.rsplit_once('/').map_or("", |(d, _)| d) == parent
+            })
+        }
+    })
 }
 
 fn scan_hints(text: &str, mut hit: impl FnMut(&str)) {

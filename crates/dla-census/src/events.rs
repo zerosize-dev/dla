@@ -10,7 +10,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::usage::{R_EXACT, R_PREFIX, W_EXACT, W_PREFIX, empty_rhs};
+use crate::usage::{
+    CS_R_EXACT, CS_R_PREFIX, CS_W_EXACT, CS_W_PREFIX, R_EXACT, R_PREFIX, W_EXACT, W_PREFIX,
+    empty_rhs,
+};
 
 /// What a statement does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,14 +69,24 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("static pattern"))
 }
 
-fn w_verb(v: &str) -> bool {
+fn w_verb(v: &str, cs: bool) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, &format!(r"^(?:(?:{W_PREFIX})\w*|(?:{W_EXACT}))$")).is_match(v)
+    static C: OnceLock<Regex> = OnceLock::new();
+    if cs {
+        re(&C, &format!(r"^(?:(?:{CS_W_PREFIX})\w*|(?:{CS_W_EXACT}))$")).is_match(v)
+    } else {
+        re(&R, &format!(r"^(?:(?:{W_PREFIX})\w*|(?:{W_EXACT}))$")).is_match(v)
+    }
 }
 
-fn r_verb(v: &str) -> bool {
+fn r_verb(v: &str, cs: bool) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, &format!(r"^(?:(?:{R_PREFIX})\w*|(?:{R_EXACT}))$")).is_match(v)
+    static C: OnceLock<Regex> = OnceLock::new();
+    if cs {
+        re(&C, &format!(r"^(?:(?:{CS_R_PREFIX})\w*|(?:{CS_R_EXACT}))$")).is_match(v)
+    } else {
+        re(&R, &format!(r"^(?:(?:{R_PREFIX})\w*|(?:{R_EXACT}))$")).is_match(v)
+    }
 }
 
 fn is_ident(b: u8) -> bool {
@@ -131,9 +144,20 @@ fn depth_of(n: usize) -> u8 {
 
 /// Every event on `name` in `line` (one logical statement, comments and strings blanked).
 pub fn events(line: &str, name: &str) -> Vec<Event> {
+    events_in(line, name, false)
+}
+
+/// [`events`] for a C# statement: PascalCase verbs, `??=`, and `-=` as a removal (an event
+/// handler taken off).
+pub fn events_cs(line: &str, name: &str) -> Vec<Event> {
+    events_in(line, name, true)
+}
+
+fn events_in(line: &str, name: &str, cs: bool) -> Vec<Event> {
     static METHOD: OnceLock<Regex> = OnceLock::new();
     static FNSTYLE: OnceLock<Regex> = OnceLock::new();
     static ASSIGN: OnceLock<Regex> = OnceLock::new();
+    static ASSIGN_CS: OnceLock<Regex> = OnceLock::new();
     static SEND: OnceLock<Regex> = OnceLock::new();
     let method = re(
         &METHOD,
@@ -143,7 +167,14 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
         &FNSTYLE,
         r"\b(append|delete|close|free|clearTimeout|clearInterval|clearImmediate|del)\b\s*\(?\s*[\w.*&\[\]]*$",
     );
-    let assign = re(&ASSIGN, r"^\s*(?:\?\.|\.)?\s*([-+*|&^]?)=([^=>~].*|)$");
+    let assign = if cs {
+        re(
+            &ASSIGN_CS,
+            r"^\s*(?:\?\.|\.)?\s*(\?\?|[-+*|&^]?)=([^=>~].*|)$",
+        )
+    } else {
+        re(&ASSIGN, r"^\s*(?:\?\.|\.)?\s*([-+*|&^]?)=([^=>~].*|)$")
+    };
     let send = re(&SEND, r"^\s*<-");
     static RECV: OnceLock<Regex> = OnceLock::new();
     let recv = re(&RECV, r"<-\s*[\w.*&]*$");
@@ -174,9 +205,9 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
             } else {
                 String::new()
             };
-            let kind = if r_verb(verb) {
+            let kind = if r_verb(verb, cs) {
                 Some(Ev::Remove)
-            } else if w_verb(verb) {
+            } else if w_verb(verb, cs) {
                 Some(Ev::Grow)
             } else {
                 None
@@ -276,7 +307,11 @@ pub fn events(line: &str, name: &str) -> Vec<Event> {
                 // that can grow.
                 let own = holds_itself(&rhs, name)
                     || own_append.as_ref().is_some_and(|r| r.is_match(&rhs));
-                let kind = if op == "-" || empty_rhs().is_match(&rhs) {
+                let kind = if cs && op == "-" {
+                    Ev::Remove
+                } else if cs && op == "??" {
+                    Ev::Grow
+                } else if op == "-" || empty_rhs().is_match(&rhs) {
                     Ev::Reset
                 } else if own || op == "+" || op == "|" {
                     Ev::Grow
@@ -490,5 +525,32 @@ mod tests {
         assert_eq!(one("v := <-s.jobs", "jobs"), [(Ev::Remove, 0)]);
         assert_eq!(one("s.jobs <- v", "jobs"), [(Ev::Grow, 0)]);
         assert!(one("case <-tick.C:", "tick").is_empty());
+    }
+    fn one_cs(line: &str, name: &str) -> Vec<(Ev, u8)> {
+        events_cs(line, name)
+            .iter()
+            .map(|e| (e.kind, e.depth))
+            .collect()
+    }
+
+    #[test]
+    fn csharp_verbs_assignments_and_event_operators() {
+        assert_eq!(one_cs("ById.Add(o.Id, o);", "ById"), [(Ev::Grow, 0)]);
+        assert_eq!(one_cs("ById.TryAdd(o.Id, o);", "ById"), [(Ev::Grow, 0)]);
+        assert_eq!(one_cs("ById[o.Id] = o;", "ById"), [(Ev::Grow, 0)]);
+        assert_eq!(one_cs("ById.Remove(id);", "ById"), [(Ev::Remove, 0)]);
+        assert_eq!(one_cs("ById.Clear();", "ById"), [(Ev::Remove, 0)]);
+        assert_eq!(one_cs("Tick += handler;", "Tick"), [(Ev::Grow, 0)]);
+        assert_eq!(one_cs("feed.Tick -= handler;", "Tick"), [(Ev::Remove, 0)]);
+        assert_eq!(one_cs("_memo ??= new();", "_memo"), [(Ev::Grow, 0)]);
+        assert_eq!(
+            one_cs("_memo = new Dictionary<int, int>();", "_memo"),
+            [(Ev::Reset, 0)]
+        );
+        assert_eq!(one_cs("_memo = other;", "_memo"), [(Ev::Reassign, 0)]);
+        assert_eq!(one_cs("_q.Enqueue(x);", "_q"), [(Ev::Grow, 0)]);
+        assert_eq!(one_cs("_q.TryDequeue(out var x);", "_q"), [(Ev::Remove, 0)]);
+        assert_eq!(one_cs("_t.Dispose();", "_t"), [(Ev::Remove, 0)]);
+        assert!(one_cs("var n = ById.Count;", "ById").is_empty());
     }
 }

@@ -24,6 +24,7 @@ use dla_core::{
     finding::{Holder as FindingHolder, Region},
     fsutil::{to_pretty_json, write_atomic},
     ids::EvidenceId,
+    runtime::Runtime,
     series::{
         Axis, Column, ColumnKind, ColumnScope, Point, SeriesFile, SeriesRegion, SeriesSource,
         SeriesSourceKind, Unit,
@@ -82,9 +83,30 @@ impl Adapter for DlaHprof {
         is_hprof(input)
     }
     fn run(&self, ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
-        heap_graph(ctx, inputs, opts)
+        heap_graph(ctx, inputs, opts, &HPROF_READER)
     }
 }
+
+/// How a heap-graph reader turns one input into a [`HeapSummary`], and what the run records
+/// about it. The HPROF reader and the ClrMD reader share every step after this one.
+pub(super) struct Reader {
+    /// Tool name of the evidence and its signal (`dla-hprof`, `dla-clrmd`).
+    pub tool: &'static str,
+    /// The runtime of the measured process: whose findings the holders may tie to.
+    pub runtime: Runtime,
+    /// Reads one input.
+    pub load: fn(&Input, &Options) -> Res<HeapSummary>,
+}
+
+fn load_hprof(i: &Input, opts: &Options) -> Res<HeapSummary> {
+    hprof::summarize(&i.abs, opts).map_err(|e| parse_failure(&i.rel, &e))
+}
+
+const HPROF_READER: Reader = Reader {
+    tool: "dla-hprof",
+    runtime: Runtime::Jvm,
+    load: load_hprof,
+};
 
 const SUPPORTED_SHORT: &str =
     ".hprof and .hprof.gz heap dumps (other dump formats arrive in a later milestone)";
@@ -114,11 +136,11 @@ fn fail(code: &str, message: String, missing: &str, fix: &str) -> Failure {
 /// `<stem>-<sha8>.json`, with the stem cleaned and shortened.
 pub fn summary_name(rel: &str, sha: &str) -> String {
     let file = rel.rsplit('/').next().unwrap_or(rel);
-    let stem = file
-        .strip_suffix(".gz")
-        .unwrap_or(file)
+    let ungz = file.strip_suffix(".gz").unwrap_or(file);
+    let stem = ungz
         .strip_suffix(".hprof")
-        .unwrap_or(file.strip_suffix(".gz").unwrap_or(file));
+        .or_else(|| ungz.strip_suffix(".heap.json"))
+        .unwrap_or(ungz);
     format!("{}-{}.json", emit::clean_stem(stem), &sha[..8])
 }
 
@@ -398,7 +420,12 @@ fn limitations(d: &Dump) -> Vec<String> {
     v
 }
 
-fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
+pub(super) fn heap_graph(
+    ctx: &Ctx<'_>,
+    inputs: &[Input],
+    a: &Opts,
+    reader: &Reader,
+) -> Res<AdapterOut> {
     let tc = ctx.tc;
     // ---- parse (no writes yet)
     let tmp = tc.tmp_dir()?;
@@ -418,7 +445,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
     })?;
     let mut dumps: Vec<Dump> = Vec::new();
     for (k, i) in inputs.iter().enumerate() {
-        let mut summary = hprof::summarize(&i.abs, &opts).map_err(|e| parse_failure(&i.rel, &e))?;
+        let mut summary = (reader.load)(i, &opts)?;
         redact_threads(&mut summary, &ctx.redactor);
         add_via_holders(&mut summary);
         let summary_file = format!("summaries/{}", summary_name(&i.rel, &i.sha256));
@@ -527,7 +554,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
         }
         let mut spec = EvidenceSpec::new(
             EvidenceKind::RetentionPath,
-            "dla-hprof",
+            reader.tool,
             env!("CARGO_PKG_VERSION"),
             result,
         );
@@ -546,7 +573,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
             total: None,
         };
         spec.limitations = limitations(d);
-        let signal = Signal::new("dla-hprof", tool_class::DUMP_PARSER, &d.sha256);
+        let signal = Signal::new(reader.tool, tool_class::DUMP_PARSER, &d.sha256);
         let rec = ctx.record(ledger, spec, &signal, &raw)?;
         let id = rec.id.clone();
         dump_json.push(json!({
@@ -589,6 +616,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
     let mut cands: Vec<CandidateRow> = Vec::new();
     let series_raw = series_part(
         ctx,
+        reader,
         ledger,
         &dumps,
         &retention,
@@ -734,6 +762,7 @@ struct Tie {
 #[allow(clippy::too_many_arguments)]
 fn series_part(
     ctx: &Ctx<'_>,
+    reader: &Reader,
     ledger: &mut Ledger,
     dumps: &[Dump],
     retention: &[EvidenceId],
@@ -829,7 +858,7 @@ fn series_part(
     // ---- candidates for the passing holders, tied to an existing finding by owner or
     // by the field's declaration site
     let latest_retention = retention[retention.len() - 1].clone();
-    let who = tie::Who::new(tc.worker.as_deref(), Some(dla_core::runtime::Runtime::Jvm));
+    let who = tie::Who::new(tc.worker.as_deref(), Some(reader.runtime));
     let holder_owners: Vec<String> = keys
         .iter()
         .filter_map(|k| latest(k))
@@ -1084,7 +1113,7 @@ fn series_part(
     let series_rel = format!("series/{id}.json");
     let mut spec = EvidenceSpec::new(
         EvidenceKind::GrowthSeries,
-        "dla-hprof",
+        reader.tool,
         env!("CARGO_PKG_VERSION"),
         result,
     );
@@ -1109,7 +1138,7 @@ fn series_part(
     ];
     let dump_shas: Vec<&str> = dumps.iter().map(|d| d.sha256.as_str()).collect();
     let signal = Signal::new(
-        "dla-hprof",
+        reader.tool,
         tool_class::DUMP_PARSER,
         &emit::combined_sha(&dump_shas),
     );
@@ -1173,7 +1202,7 @@ fn series_part(
         }
         let mut spec = EvidenceSpec::new(
             EvidenceKind::Discriminator,
-            "dla-hprof",
+            reader.tool,
             env!("CARGO_PKG_VERSION"),
             r.to_value(),
         );

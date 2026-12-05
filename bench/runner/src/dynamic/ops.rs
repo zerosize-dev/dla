@@ -232,7 +232,26 @@ fn capture(fx: &mut Fx, harness: &str, runtime: &str, adapters: &[Adapter]) -> V
                 }
             }
         }
-        _ => {}
+        "dotnet" => {
+            // The kinds the dotnet agent writes: a type histogram, a heap graph and the
+            // allocation stacks.
+            let kinds = "histogram,heap,alloc";
+            fx.row.captures.push(format!("{harness}:capture-{kinds}"));
+            let out = fx.call_quiet(&["harness", "run", harness, "--capture", kinds]);
+            if out.ok {
+                let n = printed_commands(fx, &out);
+                fx.step(format!(
+                    "{harness} --capture {kinds}: {} summarize command(s)",
+                    n.len()
+                ));
+                cmds.extend(n);
+            } else {
+                let msg = format!("harness run {harness} --capture {kinds}: {}", out.message());
+                fx.step(msg.clone());
+                fx.row.errors.push(msg);
+            }
+        }
+        other => fx.step(format!("{harness}: no capture runs for runtime {other:?}")),
     }
     cmds
 }

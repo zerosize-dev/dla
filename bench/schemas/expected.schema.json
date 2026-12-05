@@ -403,6 +403,11 @@
           "description": "C and other native code.",
           "type": "string",
           "const": "native"
+        },
+        {
+          "description": "C# on .NET 8 and later.",
+          "type": "string",
+          "const": "dotnet"
         }
       ]
     },
@@ -424,6 +429,13 @@
       "description": "`[toolchain]`: exact versions, such as `go = \"1.22.12\"` or `python = \"3.14.4\"`.",
       "type": "object",
       "properties": {
+        "dotnet": {
+          "description": ".NET release, `8.0` or `8.0.11`; a runtime of that major version must be installed on\nthe host (`dotnet --list-runtimes`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "go": {
           "description": "Go release, `major.minor.patch` (`1.22.12`). The child runs `GOTOOLCHAIN=go<version>`.",
           "type": [

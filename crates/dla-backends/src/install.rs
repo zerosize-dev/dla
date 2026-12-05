@@ -64,12 +64,63 @@ pub mod pins {
     /// The Go toolchain `dla install go-toolchain-1.27` puts into the Go module cache
     /// (`GOTOOLCHAIN` name). Go 1.27 has the goroutineleak profile on by default.
     pub const GO_TOOLCHAIN: &str = "go1.27.0";
+    /// The .NET diagnostic tools (`dotnet-counters`, `dotnet-dump`, `dotnet-gcdump`,
+    /// `dotnet-trace`), installed with `dotnet tool install`. The ClrMD (4.2.751201) and
+    /// TraceEvent (4.0.2) versions the helper uses are pinned in its project file: ClrMD 3.1
+    /// reads every static as null on runtime 10 dumps, so it must not be lowered.
+    pub const DOTNET_TOOLS: &str = "10.0.750501";
 }
 
 /// The name of the Go toolchain entry of `dla install`: not a static analyzer, so it is not
 /// in `KNOWN_BACKENDS`. It fetches a newer toolchain into the Go module cache, for the
 /// separate goroutineleak pass of a project that builds with an older Go.
 pub const GO_TOOLCHAIN_BACKEND: &str = "go-toolchain-1.27";
+
+/// The name of the .NET diagnostics entry of `dla install`: the four `dotnet-*` tools and the
+/// DLA helper that reads their dumps and traces. Not a static analyzer, so it is not in
+/// `KNOWN_BACKENDS`.
+pub const DOTNET_DIAGNOSTICS_BACKEND: &str = "dotnet-diagnostics";
+
+/// The four tools `dotnet-diagnostics` installs.
+pub const DOTNET_DIAGNOSTIC_TOOLS: [&str; 4] = [
+    "dotnet-counters",
+    "dotnet-dump",
+    "dotnet-gcdump",
+    "dotnet-trace",
+];
+
+/// The helper's source files, embedded, and written into `<tools>/dotnet/helper-src` for the
+/// build at install time.
+const HELPER_SOURCES: [(&str, &str); 7] = [
+    (
+        "DlaDotnetTools.csproj",
+        include_str!("../../../harness/dotnet/tools/DlaDotnetTools.csproj"),
+    ),
+    (
+        "Program.cs",
+        include_str!("../../../harness/dotnet/tools/Program.cs"),
+    ),
+    (
+        "Json.cs",
+        include_str!("../../../harness/dotnet/tools/Json.cs"),
+    ),
+    (
+        "TypeNames.cs",
+        include_str!("../../../harness/dotnet/tools/TypeNames.cs"),
+    ),
+    (
+        "Dominators.cs",
+        include_str!("../../../harness/dotnet/tools/Dominators.cs"),
+    ),
+    (
+        "HeapCommand.cs",
+        include_str!("../../../harness/dotnet/tools/HeapCommand.cs"),
+    ),
+    (
+        "AllocCommand.cs",
+        include_str!("../../../harness/dotnet/tools/AllocCommand.cs"),
+    ),
+];
 
 /// One command of a recipe.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +214,8 @@ pub enum Probe {
     Fixed(String),
     /// `version` when the file exists (a tool that cannot be run on its own).
     File(PathBuf, String),
+    /// Every probe must find its tool; the version is the first one's.
+    All(Vec<Probe>),
 }
 
 /// A backend's install recipe.
@@ -343,6 +396,60 @@ pub fn recipe(backend: &str, tools: &Path, p: Platform) -> Result<Recipe, String
             Probe::Fixed(pins::GO_TOOLCHAIN.trim_start_matches("go").to_owned()),
             "the Go toolchain is fetched through GOPROXY into the module cache; set GOPROXY if the default is not reachable, and GOTOOLCHAIN must not be `local`.",
         ),
+        DOTNET_DIAGNOSTICS_BACKEND => {
+            let dotnet = tools.join("dotnet");
+            let tool_dir = dotnet.join("tools");
+            let src = dotnet.join("helper-src");
+            let helper = dotnet.join("helper");
+            let quiet = |run: Run| {
+                run.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                    .env("DOTNET_NOLOGO", "1")
+            };
+            let mut steps = vec![Step::MkDir(tool_dir.clone()), Step::MkDir(src.clone())];
+            for tool in DOTNET_DIAGNOSTIC_TOOLS {
+                // `install` is the verified form; a tool that is already there is updated to
+                // the pinned version instead (`install` refuses it).
+                let verb = if tool_dir.join(p.exe(tool)).exists() {
+                    "update"
+                } else {
+                    "install"
+                };
+                steps.push(Step::Run(quiet(
+                    Run::new("dotnet", &["tool", verb, "--tool-path"])
+                        .arg(tool_dir.to_string_lossy())
+                        .arg(tool)
+                        .arg("--version")
+                        .arg(pins::DOTNET_TOOLS),
+                )));
+            }
+            for (name, text) in HELPER_SOURCES {
+                steps.push(Step::Write {
+                    path: src.join(name),
+                    content: text.to_owned(),
+                });
+            }
+            steps.push(Step::Run(quiet(
+                Run::new("dotnet", &["build", "-c", "Release", "-o"])
+                    .arg(helper.to_string_lossy())
+                    .arg(src.join("DlaDotnetTools.csproj").to_string_lossy())
+                    .env("MSBUILDDISABLENODEREUSE", "1"),
+            )));
+            r(
+                &["dotnet"],
+                steps,
+                Probe::All(vec![
+                    Probe::File(
+                        helper.join("DlaDotnetTools.dll"),
+                        pins::DOTNET_TOOLS.to_owned(),
+                    ),
+                    Probe::Program(
+                        tool_dir.join(p.exe("dotnet-gcdump")),
+                        vec!["--version".into()],
+                    ),
+                ]),
+                "dotnet-diagnostics: NuGet restore failed (offline?). Allow nuget.org or pre-populate NUGET_PACKAGES, then run dla install dotnet-diagnostics again. The .NET SDK (8 or newer) must be on PATH.",
+            )
+        }
         "govet" => r(
             &["go"],
             vec![],
@@ -569,6 +676,11 @@ fn read_version(probe: &Probe, env: &ToolEnv) -> Option<String> {
     match probe {
         Probe::Fixed(v) => Some(v.clone()),
         Probe::File(path, v) => path.exists().then(|| v.clone()),
+        Probe::All(probes) => {
+            let versions: Option<Vec<String>> =
+                probes.iter().map(|p| read_version(p, env)).collect();
+            versions?.into_iter().next()
+        }
         Probe::Program(path, args) => {
             let program = if path.is_absolute() {
                 if !path.exists() {
@@ -795,6 +907,32 @@ pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
                     "tools_dir": dla_core::paths::to_slash(&tools),
                     "toolchain": pins::GO_TOOLCHAIN,
                     "note": "stored in the Go module cache (GOMODCACHE), outside the project; dla harness run uses it for the goroutineleak pass",
+                }),
+            })
+        }
+        Ok(version) if backend == DOTNET_DIAGNOSTICS_BACKEND => {
+            CoverageManifest::update(&ctx.run_dir, |m| {
+                m.set_backend(
+                    "dotnet",
+                    DOTNET_DIAGNOSTICS_BACKEND,
+                    BackendCoverage::ran(Some(version.clone()), 0),
+                );
+            })
+            .map_err(|e| e.to_refusal())?;
+            Ok(StageOutcome {
+                evidence: Vec::new(),
+                candidates: 0,
+                skipped_duplicates: 0,
+                artifacts: Vec::new(),
+                summary: json!({
+                    "backend": backend,
+                    "version": version,
+                    "tools_dir": dla_core::paths::to_slash(&tools),
+                    "tools": dla_core::paths::to_slash(&tools.join("dotnet").join("tools")),
+                    "helper": dla_core::paths::to_slash(
+                        &tools.join("dotnet").join("helper").join("DlaDotnetTools.dll")
+                    ),
+                    "note": "dla attach dotnet and dla harness run --capture heap use these tools; the helper reads the dumps and traces",
                 }),
             })
         }
@@ -1039,6 +1177,115 @@ mod tests {
         assert_eq!(r.probe, Probe::Fixed("1.27.0".to_owned()));
         // Nothing is written into the tools directory: the module cache holds it.
         assert!(r.steps.iter().all(|s| matches!(s, Step::Run(_))));
+    }
+
+    #[test]
+    fn dotnet_diagnostics_installs_four_tools_and_builds_the_helper() {
+        let r = recipe(DOTNET_DIAGNOSTICS_BACKEND, &tools(), LINUX).unwrap();
+        assert_eq!(r.requires, ["dotnet"]);
+        let rs = runs(&r);
+        assert_eq!(rs.len(), 5, "four tool installs and one build");
+        let tool_dir = under_tools("dotnet/tools");
+        for (run, tool) in rs.iter().zip(DOTNET_DIAGNOSTIC_TOOLS) {
+            assert_eq!(run.program, "dotnet");
+            assert_eq!(
+                run.args,
+                [
+                    "tool",
+                    "install",
+                    "--tool-path",
+                    tool_dir.as_str(),
+                    tool,
+                    "--version",
+                    "10.0.750501"
+                ]
+            );
+            assert!(
+                run.env
+                    .contains(&("DOTNET_CLI_TELEMETRY_OPTOUT".to_owned(), "1".to_owned()))
+            );
+            assert!(
+                run.env
+                    .contains(&("DOTNET_NOLOGO".to_owned(), "1".to_owned()))
+            );
+        }
+        let build = rs[4];
+        assert_eq!(&build.args[..4], ["build", "-c", "Release", "-o"]);
+        assert_eq!(build.args[4], under_tools("dotnet/helper"));
+        assert!(build.args[5].ends_with("DlaDotnetTools.csproj"));
+        // Every embedded helper source is written before the build, and none is empty.
+        let writes: Vec<_> = r
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Write { path, content } => Some((path, content)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes.len(), HELPER_SOURCES.len());
+        assert!(writes.iter().all(|(_, c)| !c.is_empty()));
+        assert!(
+            writes
+                .iter()
+                .any(|(p, c)| p.ends_with("HeapCommand.cs") && c.contains("class"))
+        );
+        let last_write = r
+            .steps
+            .iter()
+            .rposition(|s| matches!(s, Step::Write { .. }))
+            .unwrap();
+        let build_at = r
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::Run(x) if x.args.first().map(String::as_str) == Some("build")))
+            .unwrap();
+        assert!(last_write < build_at);
+        // Everything stays under the tools directory.
+        for s in &r.steps {
+            if let Step::MkDir(p) | Step::Write { path: p, .. } = s {
+                assert!(p.starts_with("/data/tools"), "{p:?}");
+            }
+        }
+        assert!(
+            r.advice.contains("NuGet restore failed (offline?)")
+                && r.advice.contains("dla install dotnet-diagnostics"),
+            "{}",
+            r.advice
+        );
+        assert!(matches!(&r.probe, Probe::All(p) if p.len() == 2));
+    }
+
+    #[test]
+    fn a_tool_that_is_already_installed_is_updated_not_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let tools = d.path().join("tools");
+        let dir = tools.join("dotnet/tools");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dotnet-dump"), "").unwrap();
+        let r = recipe(DOTNET_DIAGNOSTICS_BACKEND, &tools, LINUX).unwrap();
+        let verbs: Vec<(&str, &str)> = runs(&r)
+            .iter()
+            .filter(|x| x.args.first().map(String::as_str) == Some("tool"))
+            .map(|x| (x.args[4].as_str(), x.args[1].as_str()))
+            .collect();
+        assert!(verbs.contains(&("dotnet-dump", "update")), "{verbs:?}");
+        assert!(verbs.contains(&("dotnet-gcdump", "install")), "{verbs:?}");
+    }
+
+    #[test]
+    fn the_all_probe_needs_every_part() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.dll");
+        let b = d.path().join("b.dll");
+        fs::write(&a, "").unwrap();
+        let probe = Probe::All(vec![
+            Probe::File(a.clone(), "1".into()),
+            Probe::File(b.clone(), "2".into()),
+        ]);
+        let env = ToolEnv::default();
+        assert_eq!(read_version(&probe, &env), None);
+        fs::write(&b, "").unwrap();
+        assert_eq!(read_version(&probe, &env).as_deref(), Some("1"));
     }
 
     #[test]

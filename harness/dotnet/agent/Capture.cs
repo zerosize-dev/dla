@@ -264,7 +264,14 @@ namespace DlaAgent
             }
         }
 
-        /// <summary>The reason to skip a heap dump, or null: 4 x heap x 1.2 against free disk and the limits.</summary>
+        /// <summary>The size a heap dump may take for a heap of this size.</summary>
+        internal static long DumpEstimate(long heap)
+        {
+            // A dump has a fixed base of about 100 to 200 MB, whatever the heap size.
+            return (long)(4.0 * heap * 1.2) + 200L * 1024 * 1024;
+        }
+
+        /// <summary>The reason to skip a heap dump, or null: 4 x heap x 1.2 + 200 MB against free disk and the limits.</summary>
         private static string? DiskSkip(string d)
         {
             long heap;
@@ -276,7 +283,7 @@ namespace DlaAgent
             {
                 return null;
             }
-            long estimate = (long)(4.0 * heap * 1.2);
+            long estimate = DumpEstimate(heap);
             long maxMb = Env.Long("DLA_CAPTURE_DUMP_MAX_MB", 0);
             if (maxMb > 0 && estimate > maxMb * 1024 * 1024)
             {
@@ -319,6 +326,32 @@ namespace DlaAgent
             return "exited " + r.Code + (e.Length > 0 ? ": " + e.Replace('\n', ' ').Replace('\r', ' ') : "");
         }
 
+        /// <summary>The environment of a helper process: no agent, no tracing of its own.</summary>
+        internal static void ToolEnvironment(ProcessStartInfo psi)
+        {
+            if (Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD") == null)
+            {
+                psi.Environment["DOTNET_ROLL_FORWARD"] = "LatestMajor";
+            }
+            // The tools must not load this agent, and must not measure themselves.
+            psi.Environment.Remove("DOTNET_STARTUP_HOOKS");
+            var tracing = new List<string>();
+            foreach (string key in psi.Environment.Keys)
+            {
+                if (key.StartsWith("DOTNET_EventPipe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "DOTNET_EnableEventPipe", StringComparison.OrdinalIgnoreCase))
+                {
+                    tracing.Add(key);
+                }
+            }
+            foreach (string key in tracing)
+            {
+                psi.Environment.Remove(key);
+            }
+            psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            psi.Environment["DOTNET_NOLOGO"] = "1";
+        }
+
         /// <summary>Runs a program, stdout to <paramref name="stdoutFile"/> (or discarded), within the capture time limit.</summary>
         private static Exec Run(string file, string[] args, string? stdoutFile)
         {
@@ -333,14 +366,7 @@ namespace DlaAgent
             {
                 psi.ArgumentList.Add(a);
             }
-            if (Environment.GetEnvironmentVariable("DOTNET_ROLL_FORWARD") == null)
-            {
-                psi.Environment["DOTNET_ROLL_FORWARD"] = "LatestMajor";
-            }
-            // The tools must not load this agent, and must not measure themselves.
-            psi.Environment.Remove("DOTNET_STARTUP_HOOKS");
-            psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-            psi.Environment["DOTNET_NOLOGO"] = "1";
+            ToolEnvironment(psi);
             var result = new Exec();
             var err = new StringBuilder();
             using (var p = new Process { StartInfo = psi })

@@ -117,7 +117,7 @@ namespace DlaAgent
             return results;
         }
 
-        private static void ReadOne(Spec s, List<ProbeResult> results)
+        internal static void ReadOne(Spec s, List<ProbeResult> results)
         {
             if (s.Kind == "dotnetinstance")
             {
@@ -144,13 +144,27 @@ namespace DlaAgent
                     {
                         continue;
                     }
-                    object? value = f.GetValue(null);
-                    long? size = value == null ? null : SizeOf(value);
-                    if (size == null)
+                    try
                     {
-                        continue; // not a holder: a number, a string, an unset field
+                        object? value = f.GetValue(null);
+                        long? size = value == null || value is string ? null : SizeOf(value);
+                        if (size == null)
+                        {
+                            continue; // not a holder: a number, a string, an unset field
+                        }
+                        results.Add(new ProbeResult { Id = s.Id, Name = f.Name, Path = s.TypeName + "." + f.Name, Size = size });
                     }
-                    results.Add(new ProbeResult { Id = s.Id, Name = f.Name, Path = s.TypeName + "." + f.Name, Size = size });
+                    catch (Exception e)
+                    {
+                        Exception inner = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+                        results.Add(new ProbeResult
+                        {
+                            Id = s.Id,
+                            Name = f.Name,
+                            Path = s.TypeName + "." + f.Name,
+                            Error = inner.GetType().Name + ": " + inner.Message,
+                        });
+                    }
                 }
                 return;
             }

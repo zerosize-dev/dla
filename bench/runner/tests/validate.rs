@@ -887,3 +887,27 @@ fn a_version_pair_may_not_swap_one_tool_for_another() {
         "{p:?}"
     );
 }
+
+#[test]
+fn bin_and_obj_are_build_output_only_next_to_a_csproj() {
+    let t = tempfile::tempdir().unwrap();
+    make(t.path(), "plain", &trap("plain", ""));
+    // A `bin` directory of scripts (Node fixtures have one) is source.
+    write(&t.path().join("plain/project/bin/serve.py"), "x = 1\n");
+    assert!(!has(&problems(t.path()), "build output"));
+    let u = tempfile::tempdir().unwrap();
+    make(u.path(), "net", &trap("net", ""));
+    write(&u.path().join("net/project/App.csproj"), "<Project />\n");
+    write(
+        &u.path().join("net/project/obj/project.assets.json"),
+        "{}\n",
+    );
+    write(&u.path().join("net/project/test/bin/Debug/x.txt"), "x\n");
+    let p = problems(u.path());
+    assert!(
+        has(&p, "project/obj/project.assets.json: build output"),
+        "{p:?}"
+    );
+    // `test/bin` has no `.csproj` beside it.
+    assert!(!has(&p, "test/bin/Debug/x.txt: build output"), "{p:?}");
+}

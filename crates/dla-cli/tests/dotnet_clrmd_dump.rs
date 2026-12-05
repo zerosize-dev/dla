@@ -96,6 +96,15 @@ fn copy_sources(from: &Path, to: &Path) {
     }
 }
 
+/// A directory with a short path for the runtime's diagnostic socket (Unix only), or None.
+fn short_tmpdir() -> Option<tempfile::TempDir> {
+    if cfg!(unix) {
+        tempfile::Builder::new().prefix("d").tempdir_in("/tmp").ok()
+    } else {
+        None
+    }
+}
+
 /// Deletes the dump on every path, including a panic.
 struct DumpFile(PathBuf);
 
@@ -108,6 +117,21 @@ impl Drop for DumpFile {
 /// The child process this test started. It is killed on every path, including a panic.
 struct Holder {
     child: Child,
+}
+
+impl Holder {
+    /// Asks the app to stop by creating its stop file, and waits for a normal exit so the
+    /// runtime removes its diagnostic files. Only a timeout ends it by force (in `Drop`).
+    fn stop(&mut self, stop_file: &Path) {
+        let _ = fs::write(stop_file, b"stop");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Holder {
@@ -183,9 +207,15 @@ fn clrmd_helper_names_the_static_holder_of_a_real_dump() {
     run_checked(build, "build app", t, long);
 
     // 3. Run the app and wait for its PID line. It stops by itself after 120 seconds.
+    let stop_file = t.join("stop-holder");
+    let short_tmp = short_tmpdir();
     let mut app = dotnet();
+    // A short TMPDIR keeps the runtime's diagnostic socket path under the OS limit.
+    if let Some(s) = &short_tmp {
+        app.env("TMPDIR", s.path());
+    }
     app.arg(app_out.join("holder.dll"))
-        .arg(t.join("never-created"))
+        .arg(&stop_file)
         .arg("120")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -214,6 +244,9 @@ fn clrmd_helper_names_the_static_holder_of_a_real_dump() {
     let dump = t.join("holder.dmp");
     let dump_guard = DumpFile(dump.clone());
     let mut collect = Command::new(&dump_tool);
+    if let Some(s) = &short_tmp {
+        collect.env("TMPDIR", s.path());
+    }
     collect
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
         .env("DOTNET_ROLL_FORWARD", "LatestMajor")
@@ -230,6 +263,7 @@ fn clrmd_helper_names_the_static_holder_of_a_real_dump() {
     let took = started.elapsed();
     drop(dump_guard);
     assert!(!dump.exists());
+    holder.stop(&stop_file);
     drop(holder);
     println!("dump {dump_bytes} bytes, helper heap took {took:?}");
 

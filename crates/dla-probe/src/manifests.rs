@@ -1,8 +1,9 @@
 //! Library versions from the project's manifests and lock files.
 //!
 //! Readers for pom.xml, build.gradle(.kts), go.mod, Cargo.lock, package-lock.json,
-//! requirements*.txt, pyproject.toml and the `[[package]]` lock files of uv and
-//! poetry. Each yields `(name, version)` pairs; a version that a manifest does not
+//! requirements*.txt, pyproject.toml, the `[[package]]` lock files of uv and
+//! poetry, and the .NET project files (`*.csproj`, `Directory.Packages.props`,
+//! `packages.lock.json`). Each yields `(name, version)` pairs; a version that a manifest does not
 //! pin (a range, a property that cannot be resolved, a managed version) is `None`.
 //! Everything read is bounded; a malformed file yields nothing.
 
@@ -87,6 +88,9 @@ pub fn read(tree: &Tree, runtimes: &[Runtime]) -> Manifests {
             "package-lock.json" => (Runtime::Node, true),
             "uv.lock" | "poetry.lock" => (Runtime::Python, true),
             "pyproject.toml" => (Runtime::Python, false),
+            "Directory.Packages.props" => (Runtime::Dotnet, false),
+            "packages.lock.json" => (Runtime::Dotnet, true),
+            _ if lower.ends_with(".csproj") => (Runtime::Dotnet, false),
             _ if lower.starts_with("requirements") && lower.ends_with(".txt") => {
                 (Runtime::Python, false)
             }
@@ -106,6 +110,9 @@ pub fn read(tree: &Tree, runtimes: &[Runtime]) -> Manifests {
             "uv.lock" | "poetry.lock" => package_blocks(&text, true),
             "package-lock.json" => package_lock(&text),
             "pyproject.toml" => pyproject(&text),
+            "Directory.Packages.props" => nuget_references(&text, "PackageVersion"),
+            "packages.lock.json" => packages_lock(&text),
+            _ if lower.ends_with(".csproj") => nuget_references(&text, "PackageReference"),
             _ => requirements(&text),
         };
         m.read.insert(rt);
@@ -120,6 +127,20 @@ pub fn read(tree: &Tree, runtimes: &[Runtime]) -> Manifests {
                 version,
                 file: rel.clone(),
             });
+        }
+    }
+    // Central package management: a project's reference without a version takes the one
+    // `Directory.Packages.props` pins.
+    if let Some(libs) = m.libs.get_mut(&Runtime::Dotnet) {
+        let central: BTreeMap<String, String> = libs
+            .iter()
+            .filter(|l| basename(&l.file) == "Directory.Packages.props")
+            .filter_map(|l| Some((l.name.clone(), l.version.clone()?)))
+            .collect();
+        for l in libs.iter_mut().filter(|l| l.version.is_none()) {
+            if let Some(v) = central.get(&l.name) {
+                l.version = Some(v.clone());
+            }
         }
     }
     m
@@ -336,6 +357,62 @@ pub fn package_lock(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// NuGet references: `<PackageReference Include="X" Version="1.2.3" />` (also the
+/// `<Version>` child form), and `<PackageVersion ...>` in `Directory.Packages.props`. Names
+/// are lowercase (NuGet ids are case-insensitive); a version given by a property or a range
+/// pins nothing.
+pub fn nuget_references(text: &str, tag: &str) -> Vec<(String, Option<String>)> {
+    let block = re(&format!(r"(?s)<{tag}\b([^>]*?)(?:/>|>(.*?)</{tag}>)"));
+    let include = re(r#"\bInclude\s*=\s*"([^"]+)""#);
+    let version = re(r#"\bVersion\s*=\s*"([^"]+)""#);
+    let version_override = re(r#"\bVersionOverride\s*=\s*"([^"]+)""#);
+    let child = re(r"(?s)<Version(?:Override)?>\s*([^<]*?)\s*</Version(?:Override)?>");
+    block
+        .captures_iter(text)
+        .filter_map(|c| {
+            let attrs = c.get(1)?.as_str();
+            let name = include.captures(attrs)?[1].to_ascii_lowercase();
+            let v = version_override
+                .captures(attrs)
+                .or_else(|| version.captures(attrs))
+                .map(|m| m[1].to_owned())
+                .or_else(|| {
+                    c.get(2)
+                        .and_then(|b| child.captures(b.as_str()))
+                        .map(|m| m[1].to_owned())
+                })
+                .and_then(|v| clean_version(&v));
+            Some((name, v))
+        })
+        .collect()
+}
+
+/// packages.lock.json: every package of every framework, with the resolved version.
+pub fn packages_lock(text: &str) -> Vec<(String, Option<String>)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let Some(frameworks) = v.get("dependencies").and_then(|d| d.as_object()) else {
+        return out;
+    };
+    for pkgs in frameworks.values().filter_map(|f| f.as_object()) {
+        for (name, e) in pkgs {
+            let item = (
+                name.to_ascii_lowercase(),
+                e.get("resolved")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_owned),
+            );
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 fn pep508(spec: &str) -> Option<(String, Option<String>)> {
     let r = re(r"^\s*([A-Za-z0-9][\w.\-]*)\s*(?:\[[^\]]*\])?\s*(?:(===|==)\s*([\w.\-*+!]+))?");
     let c = r.captures(spec)?;
@@ -394,6 +471,64 @@ mod tests {
 
     fn find<'a>(v: &'a [(String, Option<String>)], n: &str) -> Option<&'a Option<String>> {
         v.iter().find(|(x, _)| x == n).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn nuget_references_in_projects_props_and_lock_files() {
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Serilog"><Version>3.1.1</Version></PackageReference>
+    <PackageReference Include="Central.Pkg" />
+    <PackageReference Include="Ranged" Version="[1.0,2.0)" />
+    <PackageReference Include="Prop" Version="$(PropVersion)" />
+  </ItemGroup>
+</Project>"#;
+        let v = nuget_references(csproj, "PackageReference");
+        assert_eq!(
+            find(&v, "newtonsoft.json"),
+            Some(&Some("13.0.3".to_owned()))
+        );
+        assert_eq!(find(&v, "serilog"), Some(&Some("3.1.1".to_owned())));
+        for n in ["central.pkg", "ranged", "prop"] {
+            assert_eq!(find(&v, n), Some(&None), "{n}");
+        }
+        let ovr = r#"<Project><ItemGroup><PackageReference Include="Baz" VersionOverride="5.0.0" /></ItemGroup></Project>"#;
+        let v = nuget_references(ovr, "PackageReference");
+        assert_eq!(find(&v, "baz"), Some(&Some("5.0.0".to_owned())));
+        let props = r#"<Project><ItemGroup><PackageVersion Include="Central.Pkg" Version="2.5.0" /></ItemGroup></Project>"#;
+        let v = nuget_references(props, "PackageVersion");
+        assert_eq!(find(&v, "central.pkg"), Some(&Some("2.5.0".to_owned())));
+        let lock = r#"{"version":1,"dependencies":{"net8.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[13.0.3, )","resolved":"13.0.3"},"System.Memory":{"type":"Transitive","resolved":"4.5.5"}},"net10.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"13.0.3"}}}}"#;
+        let v = packages_lock(lock);
+        assert_eq!(v.len(), 2);
+        assert_eq!(find(&v, "system.memory"), Some(&Some("4.5.5".to_owned())));
+        assert!(packages_lock("not json").is_empty());
+    }
+
+    #[test]
+    fn read_fills_versions_from_central_package_management() {
+        let d = tempfile::tempdir().unwrap();
+        for (rel, body) in [
+            (
+                "App/App.csproj",
+                r#"<Project><ItemGroup><PackageReference Include="Central.Pkg" /></ItemGroup></Project>"#,
+            ),
+            (
+                "Directory.Packages.props",
+                r#"<Project><ItemGroup><PackageVersion Include="Central.Pkg" Version="2.5.0" /></ItemGroup></Project>"#,
+            ),
+            ("App/Program.cs", "class P {}"),
+        ] {
+            let p = d.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let m = read(&Tree::walk(d.path()), &[Runtime::Dotnet]);
+        assert!(m.read.contains(&Runtime::Dotnet));
+        let libs = &m.libs[&Runtime::Dotnet];
+        let from_proj = libs.iter().find(|l| l.file == "App/App.csproj").unwrap();
+        assert_eq!(from_proj.version.as_deref(), Some("2.5.0"));
     }
 
     #[test]
