@@ -12,18 +12,24 @@ namespace DlaAgent
     /// In-run captures of command mode. A process that ends is captured after Main returned, and
     /// then the objects that locals of Main held are garbage (the runtime also closes its diagnostics
     /// port before the exit handlers run). So a background thread takes the heap dump and the gcdump
-    /// while Main runs, with dotnet-dump and dotnet-gcdump as a driver run does, and the exit
-    /// record turns the newest files into the usual outputs.
+    /// while Main runs, and the exit record turns the newest files into the usual outputs.
     ///
-    /// Schedule (the Go sampler's rule for slow work): the first capture at 100 ms; after a round
-    /// that ended at t with total capture time spent, the next one at max(2 * t, spent / 0.25). A
-    /// capture takes about one to two seconds for a small heap (dotnet-dump collect, measured on
-    /// runtime 10: 0.9 s for a 20 MB heap), so a run of a few seconds gets one or two, and the number
-    /// grows with the logarithm of the run while the captures stay under a quarter of the time.
+    /// With DLA_CAPTURE_AT_MS (dla sets it to half of the run time that a calibration run measured)
+    /// the thread takes ONE heap dump at that time of the agent clock, so every point of a series is
+    /// frozen at the same share of its own run. The dump is requested from the runtime itself over
+    /// its diagnostics endpoint (DiagIpc), which needs no tool process and starts no start-up of a
+    /// .NET tool (0.2 to 0.5 s with dotnet-dump); only when that fails, dotnet-dump collect is used.
+    /// A histogram, if asked for, is taken right after the dump.
+    ///
+    /// Without DLA_CAPTURE_AT_MS (the schedule of the Go sampler for slow work): the first capture at
+    /// 100 ms; after a round that ended at t with total capture time spent, the next one at
+    /// max(2 * t, spent / 0.25), with dotnet-dump and dotnet-gcdump as a driver run does. A capture
+    /// takes about one to two seconds for a small heap (dotnet-dump collect, measured on runtime 10:
+    /// 0.9 s for a 20 MB heap), so a run of a few seconds gets one or two.
     ///
     /// Kept: the newest two heap dumps (the stack walk of the newest may be incomplete, then the one
-    /// before it is read) and the newest gcdump. A capture that ends after the exit path started is
-    /// dropped and its tool process ended.
+    /// before it is read) and the newest gcdump. The exit path waits for a capture in progress for a
+    /// bounded time (ExitGraceMs in all, kill included), then drops it and ends its tool.
     /// </summary>
     internal static partial class Capture
     {
@@ -31,8 +37,11 @@ namespace DlaAgent
         internal const double CaptureGrowth = 2.0;
         internal const double CaptureBudget = 0.25;
 
-        /// <summary>How long the exit path waits for a capture already running.</summary>
+        /// <summary>The whole time the exit path spends on a capture already running: waiting, then ending it.</summary>
         internal const long ExitGraceMs = 5000;
+
+        /// <summary>The share of the exit time that is spent ending a capture that did not finish (the rest is waiting).</summary>
+        internal const long ExitKillMs = 1000;
 
         private static bool inDraining;
         private const int KeepDumps = 2;
@@ -42,6 +51,8 @@ namespace DlaAgent
             internal string Path = "";
             internal double Ms;
             internal long Bytes;
+            internal string Via = "";
+            internal double WrittenMs;
         }
 
         private static readonly object InMu = new object();
@@ -57,6 +68,8 @@ namespace DlaAgent
         private static int heapFailures;
         private static int histogramFailures;
         private static double captureSpent;
+        private static bool heapTried;
+        private static bool histogramTried;
 
         /// <summary>The tool process of the capture in progress, so the exit path can end it.</summary>
         internal static volatile Process? Inflight;
@@ -77,7 +90,17 @@ namespace DlaAgent
             t.Start();
         }
 
-        /// <summary>Ends the capture thread: the capture in progress is dropped and its tool ended.</summary>
+        /// <summary>True from the moment the exit path began: no new capture round or step starts.</summary>
+        internal static bool Draining
+        {
+            get { return InDone.IsSet; }
+        }
+
+        /// <summary>
+        /// Ends the capture thread. A capture in progress may finish; the exit path spends at most
+        /// DLA_CAPTURE_EXIT_GRACE_MS (default 5000) in all on it, waiting and then ending its tool
+        /// or its request, and then goes on whether the thread has ended or not (it is a background thread).
+        /// </summary>
         internal static void StopInRun()
         {
             lock (InMu)
@@ -88,24 +111,27 @@ namespace DlaAgent
                 }
                 inDraining = true;
             }
-            // No new round starts; the capture in progress may finish (bounded), since
-            // a run can end before a heap dump of it is done.
+            // No new round starts.
             InDone.Set();
             Thread? t = inThread;
-            if (t != null)
-            {
-                t.Join((int)Math.Min(int.MaxValue, Env.Long("DLA_CAPTURE_EXIT_GRACE_MS", ExitGraceMs)));
-            }
-            lock (InMu)
-            {
-                inStopped = true;
-            }
             if (t == null)
             {
+                lock (InMu)
+                {
+                    inStopped = true;
+                }
                 return;
             }
-            for (int i = 0; i < 40 && t.IsAlive; i++)
+            long total = Math.Max(0, Env.Long("DLA_CAPTURE_EXIT_GRACE_MS", ExitGraceMs));
+            long kill = Math.Min(ExitKillMs, total / 2);
+            bool cancelled = false;
+            bool ended = JoinBounded(t, total, kill, () =>
             {
+                cancelled = true;
+                lock (InMu)
+                {
+                    inStopped = true;
+                }
                 try
                 {
                     Process? p = Inflight;
@@ -118,8 +144,53 @@ namespace DlaAgent
                 {
                     // The tool ended by itself.
                 }
-                t.Join(250);
+                DiagIpc.Abort();
+            });
+            lock (InMu)
+            {
+                inStopped = true;
+                if (cancelled)
+                {
+                    InRunNotes.Add("dotnet in-run capture: still running " + (total - kill) + " ms after the exit began, " + (ended ? "its tool or request was ended" : "dropped without waiting longer"));
+                }
             }
+        }
+
+        /// <summary>
+        /// Waits for <paramref name="t"/> for <paramref name="totalMs"/> in all. The first
+        /// <c>totalMs - killMs</c> is plain waiting; then <paramref name="cancel"/> is called every 100 ms
+        /// until the time is used up. Returns whether the thread ended. Never takes longer than
+        /// the total (plus the time of one call of <paramref name="cancel"/>).
+        /// </summary>
+        internal static bool JoinBounded(Thread t, long totalMs, long killMs, Action cancel)
+        {
+            var clock = Stopwatch.StartNew();
+            long grace = Math.Max(0, totalMs - killMs);
+            if (t.Join((int)Math.Min(int.MaxValue, grace)))
+            {
+                return true;
+            }
+            while (clock.ElapsedMilliseconds < totalMs)
+            {
+                try
+                {
+                    cancel();
+                }
+                catch (Exception)
+                {
+                    // A cancel that fails is tried again.
+                }
+                long left = totalMs - clock.ElapsedMilliseconds;
+                if (left <= 0)
+                {
+                    break;
+                }
+                if (t.Join((int)Math.Min(100, left)))
+                {
+                    return true;
+                }
+            }
+            return !t.IsAlive;
         }
 
         private static bool InStopped()
@@ -135,6 +206,12 @@ namespace DlaAgent
             try
             {
                 string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
+                long at = Env.Long("DLA_CAPTURE_AT_MS", 0);
+                if (at > 0)
+                {
+                    InRunAt(d, at);
+                    return;
+                }
                 double next = FirstCaptureMs;
                 while (true)
                 {
@@ -150,9 +227,10 @@ namespace DlaAgent
                     double began = Dump.ElapsedMs;
                     if (Kinds.Contains("heap") && heapFailures < 2)
                     {
-                        InRunHeap(d);
+                        InRunHeap(d, false);
                     }
-                    if (Kinds.Contains("histogram") && histogramFailures < 2 && !InStopped())
+                    // A round that ended after the exit path began starts nothing new.
+                    if (Kinds.Contains("histogram") && histogramFailures < 2 && !Draining && !InStopped())
                     {
                         InRunHistogram(d);
                     }
@@ -160,7 +238,7 @@ namespace DlaAgent
                     captureSpent += end - began;
                     bool heapLive = Kinds.Contains("heap") && heapFailures < 2;
                     bool histogramLive = Kinds.Contains("histogram") && histogramFailures < 2;
-                    if (InStopped() || (!heapLive && !histogramLive))
+                    if (Draining || InStopped() || (!heapLive && !histogramLive))
                     {
                         return;
                     }
@@ -176,18 +254,42 @@ namespace DlaAgent
             }
         }
 
-        private static bool InRunHeap(string d)
+        /// <summary>The one round at DLA_CAPTURE_AT_MS: the heap dump, then the histogram.</summary>
+        private static void InRunAt(string d, long at)
+        {
+            if (Kinds.Contains("heap"))
+            {
+                // What the request does for the first time costs 15 to 40 ms (compiling, finding the
+                // socket, the disk check): do it before the time asked for, not after it.
+                DiagIpc.Warm();
+                DiskSkip(d, 0);
+                DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
+            }
+            double wait = at - Dump.ElapsedMs;
+            if (wait > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+            {
+                return;
+            }
+            if (Draining)
+            {
+                return;
+            }
+            if (Kinds.Contains("heap"))
+            {
+                InRunHeap(d, true);
+            }
+            if (Kinds.Contains("histogram") && !Draining && !InStopped())
+            {
+                InRunHistogram(d);
+            }
+        }
+
+        private static bool InRunHeap(string d, bool viaRuntime)
         {
             string dump = Path.Combine(d, "dotnet-1.inrun" + heapRounds + ".dmp.tmp");
+            heapTried = true;
             try
             {
-                string tool = ToolPath("dotnet-dump");
-                if (ToolsDir() == null || !File.Exists(tool))
-                {
-                    heapFailures = 2;
-                    NoteInRun("heap", MissingHint + " (dotnet-dump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
-                    return false;
-                }
                 long held = 0;
                 lock (InMu)
                 {
@@ -203,22 +305,78 @@ namespace DlaAgent
                     NoteInRun("heap", skip);
                     return false;
                 }
-                Exec c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null, true);
-                if (InStopped())
+                // The time of the request is the time the heap is frozen at (the runtime freezes it a few
+                // milliseconds after it got the request; a tool needs 0.2 to 0.5 s of its own start-up first).
+                double requested = Dump.ElapsedMs;
+                string via = "";
+                bool written = false;
+                if (viaRuntime)
                 {
-                    TryDelete(dump);
-                    return false;
+                    string? why;
+                    // No collection of ours runs during the request, and the runtime is asked not to start
+                    // one: a dump frozen in the middle of a collection cannot be walked.
+                    lock (Sampler.GcGate)
+                    {
+                        bool region = QuietGc();
+                        try
+                        {
+                            why = DiagIpc.WriteHeapDump(dump, out requested);
+                        }
+                        finally
+                        {
+                            if (region)
+                            {
+                                EndQuietGc();
+                            }
+                        }
+                    }
+                    if (InStopped())
+                    {
+                        TryDelete(dump);
+                        return false;
+                    }
+                    if (why == null && File.Exists(dump))
+                    {
+                        written = true;
+                        via = "the runtime's own diagnostics endpoint";
+                    }
+                    else
+                    {
+                        lock (InMu)
+                        {
+                            InRunNotes.Add("dotnet in-run heap capture: the runtime's own diagnostics endpoint did not write the dump (" + (why ?? "no file was written") + "); dotnet-dump collect is used instead");
+                        }
+                        TryDelete(dump);
+                    }
                 }
-                if (c.Code != 0 || !File.Exists(dump))
+                if (!written)
                 {
-                    heapFailures++;
-                    NoteInRun("heap", "dotnet-dump collect " + Describe(c));
-                    TryDelete(dump);
-                    return false;
+                    string tool = ToolPath("dotnet-dump");
+                    if (ToolsDir() == null || !File.Exists(tool))
+                    {
+                        heapFailures = 2;
+                        NoteInRun("heap", MissingHint + " (dotnet-dump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
+                        return false;
+                    }
+                    requested = Dump.ElapsedMs;
+                    Exec c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null, true);
+                    if (InStopped())
+                    {
+                        TryDelete(dump);
+                        return false;
+                    }
+                    if (c.Code != 0 || !File.Exists(dump))
+                    {
+                        heapFailures++;
+                        NoteInRun("heap", "dotnet-dump collect " + Describe(c));
+                        TryDelete(dump);
+                        return false;
+                    }
+                    via = "dotnet-dump collect (its start-up comes before the request: the heap is frozen later than the time stamped)";
                 }
                 heapFailures = 0;
                 heapRounds++;
-                var h2 = new HeldDump { Path = dump + ".keep", Ms = Dump.ElapsedMs, Bytes = new FileInfo(dump).Length };
+                var h2 = new HeldDump { Path = dump + ".keep", Ms = requested, WrittenMs = Dump.ElapsedMs, Bytes = new FileInfo(dump).Length, Via = via };
                 // The ".tmp" name marks a half file for dla; a finished dump is renamed.
                 File.Move(dump, h2.Path, true);
                 string? drop = null;
@@ -240,7 +398,7 @@ namespace DlaAgent
                 }
                 if (drop != null)
                 {
-                    TryDelete(drop);
+                    TryDelete(drop, true);
                 }
                 return true;
             }
@@ -253,9 +411,41 @@ namespace DlaAgent
             }
         }
 
+        /// <summary>Bytes the workload may allocate during a dump request without a collection starting.</summary>
+        private const long QuietBytes = 4L * 1024 * 1024;
+
+        /// <summary>Asks the runtime not to start a collection until <see cref="EndQuietGc"/>; false when it cannot.</summary>
+        private static bool QuietGc()
+        {
+            try
+            {
+                return GC.TryStartNoGCRegion(QuietBytes, true);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static void EndQuietGc()
+        {
+            try
+            {
+                if (System.Runtime.GCSettings.LatencyMode == System.Runtime.GCLatencyMode.NoGCRegion)
+                {
+                    GC.EndNoGCRegion();
+                }
+            }
+            catch (Exception)
+            {
+                // The region ended by itself (the workload allocated more than the budget).
+            }
+        }
+
         private static bool InRunHistogram(string d)
         {
             string gcdump = Path.Combine(d, "dotnet-1.inrun" + histogramRounds + ".tmp.gcdump");
+            histogramTried = true;
             try
             {
                 string tool = ToolPath("dotnet-gcdump");
@@ -352,6 +542,9 @@ namespace DlaAgent
                 return Heap(d, seq, false);
             }
             limitations.Add("dotnet command mode: " + heapRounds + " in-run heap capture(s) taken, the newest " + held.Count + " kept");
+            long atMs = Env.Long("DLA_CAPTURE_AT_MS", 0);
+            HeldDump newest = held[held.Count - 1];
+            limitations.Add("dotnet command mode: in-run heap dump requested at " + Ms0(newest.Ms) + " ms" + (atMs > 0 ? " (DLA_CAPTURE_AT_MS " + atMs + ")" : "") + " through " + newest.Via + ", written by " + Ms0(newest.WrittenMs) + " ms");
             string file = "dotnet-" + seq + ".heap.json";
             string helper = HelperDll();
             var sw = Stopwatch.StartNew();

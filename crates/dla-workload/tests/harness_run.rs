@@ -4884,3 +4884,128 @@ fn kill_time_and_time_limit_follow_the_final_timeout() {
     let line = line.lines().find(|l| l.contains("SEEN kill=")).unwrap();
     assert!(line.contains("kill= limit=300 rounds=3"), "{line}");
 }
+
+/// A .NET command-mode workload that is a shell script: it logs what it was told (the capture
+/// kinds and `DLA_CAPTURE_AT_MS`) and writes an exit record whose in-run end time is 400 + n ms
+/// in a calibration run and 900 ms in the others.
+fn dotnet_calibration_fixture(fail_calibration: bool) -> (Fx, HarnessManifest, PathBuf) {
+    let fx = fixture("", &[], &[1]);
+    let log = fx.hdir.join("seen.txt");
+    let script = format!(
+        r#"n=$1
+case "$2" in
+  *-cal)
+    echo "cal n=$n label=$2" >> "{log}"
+    if [ -n "$FAIL_CAL" ]; then exit 3; fi
+    end=$((400 + n)) ;;
+  *)
+    echo "run n=$n label=$2 capture=${{DLA_CAPTURE:-none}} at=${{DLA_CAPTURE_AT_MS:-none}}" >> "{log}"
+    end=900 ;;
+esac
+printf '{{"dla_harness":1,"phase":"exit","pid":%s,"runtime":"dotnet","x":%s,"t_ms":%s,"argv":["p.sh","%s"],"values":{{"dotnet.heap_used":1000}},"in_run":{{"end_ms":%s,"samples":3}}}}\n' $$ "$n" "$end" "$n" "$end" >> "$DLA_HARNESS_OUT"
+"#,
+        log = log.display()
+    );
+    fs::write(fx.work.join("p.sh"), script).unwrap();
+    let env = if fail_calibration {
+        vec![(s("FAIL_CAL"), s("1"))]
+    } else {
+        vec![]
+    };
+    let mut m = manifest(Runtime::Dotnet, &["sh", "p.sh", "{n}", "{label}"], env, 10);
+    m.iterations = 8;
+    write_manifest(&fx, &m);
+    (fx, m, log)
+}
+
+fn heap_only() -> dla_workload::harness::capture::CaptureSet {
+    dla_workload::harness::capture::CaptureSet {
+        heap: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_dotnet_heap_point_runs_a_calibration_and_takes_its_dump_at_half_of_that_run() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_calibration_fixture(false);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    // Nine points; the heavy ones (1, 4, 6, 9) have a calibration run before their capture run.
+    for k in [1u64, 4, 6, 9] {
+        let n = k * 10;
+        let cal = seen
+            .find(&format!("cal n={n} label=p{k}-native-cal"))
+            .unwrap_or_else(|| {
+                panic!("no calibration of point {k}: {seen}");
+            });
+        let at = (400 + n) / 2;
+        let run = seen
+            .find(&format!(
+                "run n={n} label=p{k}-native capture=heap at={at}\n"
+            ))
+            .unwrap_or_else(|| panic!("no capture run of point {k} at {at}: {seen}"));
+        assert!(cal < run, "the calibration comes first: {seen}");
+    }
+    // The other points run once, with no capture and no time.
+    assert_eq!(seen.matches("cal n=").count(), 4, "{seen}");
+    assert_eq!(seen.matches("run n=").count(), 9, "{seen}");
+    assert!(
+        seen.contains("run n=20 label=p2-native capture=none at=none\n"),
+        "{seen}"
+    );
+    // The calibration is never a point of the series.
+    let series = load(&fx, &out, 0);
+    let xs: Vec<f64> = series.points.iter().map(|p| p.x).collect();
+    assert_eq!(xs, (1..=9).map(|k| k as f64 * 10.0).collect::<Vec<_>>());
+    assert!(
+        said(&out).contains("the in-run heap dump was set for 205 ms, 50% of the 410 ms"),
+        "{}",
+        said(&out)
+    );
+}
+
+#[test]
+fn a_failed_calibration_leaves_the_schedule_to_the_agent_and_says_so() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_calibration_fixture(true);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    assert!(
+        seen.contains("run n=10 label=p1-native capture=heap at=none\n"),
+        "{seen}"
+    );
+    assert!(!seen.contains("at=1"), "no time was set: {seen}");
+    let series = load(&fx, &out, 0);
+    assert_eq!(series.points.len(), 9);
+    let said = said(&out);
+    assert!(
+        said.contains("p1-native: the calibration run failed (p1-native-cal exited with code 3"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_dotnet_series_without_a_heap_capture_runs_no_calibration() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_calibration_fixture(false);
+    let out = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    assert_eq!(seen.lines().count(), 9, "{seen}");
+    assert!(!seen.contains("cal n="), "{seen}");
+    assert!(!said(&out).contains("calibration"), "{}", said(&out));
+}

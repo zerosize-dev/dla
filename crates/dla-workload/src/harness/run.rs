@@ -1613,6 +1613,13 @@ struct PointEnv<'a> {
 }
 
 impl PointEnv<'_> {
+    /// Whether this point is a .NET point that takes the in-run heap dump: it first runs once
+    /// without captures to learn how long its run is (see [`calibrate`]).
+    fn calibrates(&self) -> bool {
+        self.manifest.runtime == dla_core::runtime::Runtime::Dotnet
+            && self.capture.is_some_and(|(kinds, full)| full && kinds.heap)
+    }
+
     fn dump_path(&self) -> PathBuf {
         self.paths.out.join(&self.label).join("dump.jsonl")
     }
@@ -2243,6 +2250,114 @@ fn exit_note(label: &str, res: &ExecResult) -> Option<String> {
     }
 }
 
+/// What the calibration run of a .NET heap point found.
+struct Calibration {
+    /// Seconds the calibration process took.
+    secs: f64,
+    /// The length of the run in milliseconds on the agent's clock, when the run gave it.
+    run_ms: Option<f64>,
+    /// Why there is no length.
+    failure: Option<String>,
+}
+
+/// Runs the point of `pe` once more with no capture: the same command and environment, its own
+/// dump file and log (label `<label>-cal`), never a point of the series. The length of that run
+/// (`in_run.end_ms` of its exit record) says when the capture run takes its in-run heap dump.
+fn calibrate(
+    ctx: &ToolCtx,
+    pe: &PointEnv<'_>,
+    paths: &Paths,
+    timeout: Duration,
+) -> Result<Calibration, Refusal> {
+    let label = format!("{}-cal", pe.label);
+    let cal = PointEnv {
+        manifest: pe.manifest,
+        paths,
+        label: label.clone(),
+        mode: pe.mode,
+        n: pe.n,
+        purge: None,
+        rounds: 0,
+        capture: None,
+        dumps: pe.dumps,
+    };
+    let dump = cal.dump_path();
+    if let Some(d) = dump.parent() {
+        fs::create_dir_all(d).map_err(|e| io_refusal(d, e))?;
+    }
+    let _ = fs::remove_file(&dump);
+    clear_phase(&dump);
+    let command = subst(
+        &pe.manifest.run.argv.join(" "),
+        &[("n", pe.n.to_string()), ("label", label.clone())],
+    );
+    let spec = cal.exec_spec(timeout, &command, &[]);
+    let res = exec(ctx, &spec)?;
+    let secs = res.wall_ms as f64 / 1000.0;
+    let log = paths.rel(ctx, &spec.log);
+    let failed = |why: String| Calibration {
+        secs,
+        run_ms: None,
+        failure: Some(format!("{why} (log {log})")),
+    };
+    if let Some(e) = &res.spawn_error {
+        return Ok(failed(e.clone()));
+    }
+    if res.timed_out {
+        return Ok(failed(format!(
+            "it did not finish in {} s and was killed",
+            timeout.as_secs()
+        )));
+    }
+    if res.code != Some(0) {
+        return Ok(failed(
+            exit_note(&label, &res).unwrap_or_else(|| format!("{label} did not exit cleanly")),
+        ));
+    }
+    let file = dumps::read_dumps(&dump);
+    let end = dumps::select_measured(&file, pe.manifest.runtime, Some(pe.n))
+        .and_then(|s| s.rec.dump.in_run.as_ref().and_then(|i| i.end_ms))
+        .filter(|ms| ms.is_finite() && *ms > 0.0);
+    Ok(match end {
+        Some(ms) => Calibration {
+            secs,
+            run_ms: Some(ms),
+            failure: None,
+        },
+        None => failed("its exit record has no in-run end time".to_owned()),
+    })
+}
+
+/// Whether point `k` of a command-mode series runs a calibration run first.
+fn calibrating_point(
+    manifest: &HarnessManifest,
+    opts: &RunOptions,
+    heavy: &std::collections::BTreeSet<u32>,
+    k: u32,
+) -> bool {
+    manifest.runtime == dla_core::runtime::Runtime::Dotnet
+        && opts.capture.heap
+        && heavy.contains(&k)
+}
+
+/// The `DLA_CAPTURE_AT_MS` of a point whose calibration run lasted `run_ms`.
+fn capture_at_ms(run_ms: f64) -> u64 {
+    ((dla_core::harness::CAPTURE_AT_FRACTION * run_ms).round() as u64).max(1)
+}
+
+/// Seconds the calibration runs of the heavy points `ks` add, estimated as one more run of each.
+fn calibration_extra(
+    manifest: &HarnessManifest,
+    opts: &RunOptions,
+    heavy: &std::collections::BTreeSet<u32>,
+    pace: &Pace,
+    ks: impl Iterator<Item = u32>,
+) -> f64 {
+    ks.filter(|k| calibrating_point(manifest, opts, heavy, *k))
+        .map(|k| pace.predict(manifest.step.saturating_mul(u64::from(k)) as f64))
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_command_mode(
     ctx: &ToolCtx,
@@ -2262,18 +2377,20 @@ fn run_command_mode(
     let size = |k: u32| manifest.step.saturating_mul(u64::from(k)) as f64;
     // Known pace (an earlier series of this harness): refuse before the first point.
     let mut decided = !pace.is_empty();
+    let dumps = opts.capture_dumps.unwrap_or(capture::DEFAULT_DUMPS);
+    let heavy = capture::select_points(total, manifest.warmup, dumps);
     if let Some(a) = allow
         && !pace.is_empty()
     {
-        let estimate = pace.total((first..=total).map(size));
+        let estimate = pace.total((first..=total).map(size))
+            + calibration_extra(manifest, opts, &heavy, pace, first..=total);
         if estimate > a.usable() {
             return Err(too_long(ctx, manifest, opts, a, pace, 0.0, estimate, first));
         }
     }
     let mut kept_warm = 0;
     let capturing = capture_active(manifest, opts);
-    let dumps = opts.capture_dumps.unwrap_or(capture::DEFAULT_DUMPS);
-    let heavy = capture::select_points(total, manifest.warmup, dumps);
+    let base_timeout = timeout;
     for k in first..=total {
         let n = manifest.step.saturating_mul(u64::from(k));
         let label = format!("p{k}-{}", mode.as_str());
@@ -2281,7 +2398,13 @@ fn run_command_mode(
         let (timeout, capped) = match allow {
             Some(a) => {
                 let usable = a.usable();
-                let predicted = pace.predict(n as f64);
+                // A heavy .NET point runs twice: the calibration run, then the capture run.
+                let predicted = pace.predict(n as f64)
+                    * if calibrating_point(manifest, opts, &heavy, k) {
+                        2.0
+                    } else {
+                        1.0
+                    };
                 if usable < 1.0 || (!pace.is_empty() && predicted > usable) {
                     if run.processes == 0 {
                         return Err(a_nothing_left(ctx, manifest, a, predicted));
@@ -2320,7 +2443,34 @@ fn run_command_mode(
             &manifest.run.argv.join(" "),
             &[("n", n.to_string()), ("label", label.clone())],
         );
-        let spec = pe.exec_spec(timeout, &command, &[]);
+        // A .NET heap point learns the length of its run first and takes its in-run heap dump
+        // at a fixed part of it (the harness's `DLA_CAPTURE_AT_MS`).
+        let mut env_extra: Vec<(&str, String)> = Vec::new();
+        let mut timeout = timeout;
+        let mut capped = capped;
+        if pe.calibrates() {
+            let cal = calibrate(ctx, &pe, paths, timeout)?;
+            let (run_ms, failure, cal_secs) = (cal.run_ms, cal.failure, cal.secs);
+            match (run_ms, failure) {
+                (Some(ms), _) => {
+                    let at = capture_at_ms(ms);
+                    env_extra.push((dla_core::harness::ENV_CAPTURE_AT_MS, at.to_string()));
+                    run.limitations.push(format!(
+                        "{label}: the in-run heap dump was set for {at} ms, {:.0}% of the {ms:.0} ms the calibration run of this point lasted",
+                        dla_core::harness::CAPTURE_AT_FRACTION * 100.0,
+                    ));
+                }
+                (None, why) => run.limitations.push(format!(
+                    "{label}: the calibration run failed ({}); the in-run heap dump follows the agent's own schedule, which may fall after the run",
+                    why.unwrap_or_default()
+                )),
+            }
+            if let Some(a) = allow {
+                spent += cal_secs;
+                (timeout, capped) = a.cap(base_timeout);
+            }
+        }
+        let spec = pe.exec_spec(timeout, &command, &env_extra);
         let res = exec(ctx, &spec)?;
         run.processes += 1;
         let log_rel = paths.rel(ctx, &spec.log);
@@ -2369,11 +2519,13 @@ fn run_command_mode(
         {
             let secs = res.wall_ms as f64 / 1000.0;
             spent += secs;
+            // The pace is of one run; the calibration runs are added to the estimates apart.
             pace.push(n as f64, secs);
             // No earlier series: decide once two points (or the last) are measured.
             if !decided && (pace.has_slope() || k == total) {
                 decided = true;
-                let estimate = pace.total(((k + 1)..=total).map(size));
+                let estimate = pace.total(((k + 1)..=total).map(size))
+                    + calibration_extra(manifest, opts, &heavy, pace, (k + 1)..=total);
                 if estimate > a.usable() {
                     return Err(too_long(
                         ctx,

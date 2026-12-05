@@ -57,6 +57,9 @@ namespace DlaAgent
             internal double Loh;
         }
 
+        /// <summary>Held by a sample while it collects, and by an in-run heap dump request while the heap is frozen.</summary>
+        internal static readonly object GcGate = new object();
+
         private static readonly object Mu = new object();
         private static readonly List<Sample> Samples = new List<Sample>();
         private static readonly List<string> Notes = new List<string>();
@@ -102,7 +105,11 @@ namespace DlaAgent
             t.Start();
         }
 
-        /// <summary>Ends the sampler: a sample that ends later is dropped. Waits for the thread.</summary>
+        /// <summary>
+        /// Ends the sampler: a sample that ends later is dropped. Does not wait for the thread: the exit
+        /// handlers run on the finalizer thread, and a sample that waits for the finalizers would wait
+        /// for the handler that waits for it (a stall of the whole wait, seen as 15 s).
+        /// </summary>
         internal static void Stop()
         {
             lock (Mu)
@@ -115,14 +122,6 @@ namespace DlaAgent
                 endMs = Dump.ElapsedMs;
             }
             Done.Set();
-            try
-            {
-                thread?.Join(15000);
-            }
-            catch (Exception)
-            {
-                // A thread that cannot be joined is left to the process exit.
-            }
         }
 
         private static void Loop()
@@ -141,11 +140,23 @@ namespace DlaAgent
                     {
                         return;
                     }
-                    double began = Dump.ElapsedMs;
+                    double began;
                     var notes = new List<string>();
-                    Values.ForcedGc();
-                    Sample s = Read(notes);
-                    double end = Dump.ElapsedMs;
+                    Sample s;
+                    double end;
+                    // A heap dump request holds the gate: no collection of ours runs while the runtime
+                    // freezes the heap for the dump (a dump taken during a collection cannot be read).
+                    lock (GcGate)
+                    {
+                        if (Done.IsSet)
+                        {
+                            return;
+                        }
+                        began = Dump.ElapsedMs;
+                        Values.ForcedGc(() => Done.IsSet);
+                        s = Read(notes);
+                        end = Dump.ElapsedMs;
+                    }
                     s.EndMs = end;
                     double total;
                     lock (Mu)

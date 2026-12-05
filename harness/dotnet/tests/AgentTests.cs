@@ -448,5 +448,46 @@ namespace DlaDotnet.Tests
             double[] flat = { 400, 400, 400, 400 };
             Assert.Equal(400, DlaAgent.Sampler.EnvelopeAt(ts, flat, 50, out _));
         }
+
+        [Fact]
+        public void The_capture_thread_is_waited_for_at_most_the_total_time_and_then_cancelled()
+        {
+            var block = new System.Threading.ManualResetEventSlim(false);
+            var t = new System.Threading.Thread(() => block.Wait()) { IsBackground = true };
+            t.Start();
+            int cancels = 0;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            bool ended = DlaAgent.Capture.JoinBounded(t, 700, 300, () => cancels++);
+            long ms = clock.ElapsedMilliseconds;
+            Assert.False(ended);
+            Assert.True(cancels >= 1, "cancel was not called");
+            // 400 ms of waiting, 300 ms of cancelling: never the 5 s of the grace plus the kill loop that came before.
+            Assert.InRange(ms, 650, 1200);
+            block.Set();
+            Assert.True(t.Join(5000));
+            // A thread that ends by itself ends the wait early.
+            var quick = new System.Threading.Thread(() => System.Threading.Thread.Sleep(100)) { IsBackground = true };
+            quick.Start();
+            Assert.True(DlaAgent.Capture.JoinBounded(quick, 5000, 1000, () => { }));
+        }
+
+        [Fact]
+        public void The_dump_request_to_the_runtime_has_the_bytes_of_the_diagnostics_protocol()
+        {
+            byte[] m = DlaAgent.DiagIpc.Message(3, "/tmp/d.dmp");
+            // header: magic, size, command set 1 (dump), command id 3, reserved
+            Assert.Equal("DOTNET_IPC_V1\0", System.Text.Encoding.ASCII.GetString(m, 0, 14));
+            Assert.Equal(m.Length, BitConverter.ToUInt16(m, 14));
+            Assert.Equal(1, m[16]);
+            Assert.Equal(3, m[17]);
+            Assert.Equal(0, BitConverter.ToUInt16(m, 18));
+            // payload: string (count with the final zero, UTF-16), dump type 2 (with heap), flags 0
+            Assert.Equal(11, BitConverter.ToInt32(m, 20));
+            Assert.Equal("/tmp/d.dmp", System.Text.Encoding.Unicode.GetString(m, 24, 20));
+            Assert.Equal(0, BitConverter.ToUInt16(m, 44));
+            Assert.Equal(2u, BitConverter.ToUInt32(m, 46));
+            Assert.Equal(0u, BitConverter.ToUInt32(m, 50));
+            Assert.Equal(54, m.Length);
+        }
     }
 }

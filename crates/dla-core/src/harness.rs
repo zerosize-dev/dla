@@ -74,6 +74,31 @@ pub const ENV_CAPTURE: &str = "DLA_CAPTURE";
 pub const ENV_CAPTURE_DIR: &str = "DLA_CAPTURE_DIR";
 /// Environment variable with the number of heap dumps a driver takes (default 4).
 pub const ENV_CAPTURE_DUMPS: &str = "DLA_CAPTURE_DUMPS";
+/// Environment variable with the time, in milliseconds on the agent's own clock, at which a
+/// .NET command-mode process takes its in-run heap dump.
+pub const ENV_CAPTURE_AT_MS: &str = "DLA_CAPTURE_AT_MS";
+/// The part of a point's own run at which its in-run heap dump is taken. `dla harness run`
+/// first runs the point once without captures and reads the length of that run (`end_ms`
+/// of its exit record); the dump is requested at this fraction of it.
+///
+/// One half is the margin against the run-to-run variation of a point's length. That
+/// variation was measured on the development machine (a 4-core container), with the
+/// calibration run repeated for the same x; `W` is the length in ms, `end_ms` of the exit
+/// record, and the range is over 3 to 9 repeats of each heavy point (points 1, 4, 6, 9):
+///
+/// - dotnet-poller: p1 101-125, p4 213-232, p6 300-314, p9 434-464 (spread 5 to 22 % of the mean)
+/// - dotnet-price-feed: p1 57-73, p4 119-151, p6 207-258, p9 354-406 (spread 10 to 25 %)
+/// - dotnet-order-cache: p1 48-69, p4 69-72, p6 78-89, p9 88-96 (spread 4 to 36 %)
+///
+/// The largest spreads are the shortest runs (point 1, 50 to 125 ms). A run that is 25 %
+/// shorter than its calibration still gets a dump requested at two thirds of its length,
+/// and one that is 25 % longer gets it at 40 %; with the 3 to 20 ms between the request
+/// and the moment the runtime freezes the heap, the dump falls inside `Main` for every
+/// point of 100 ms and more. A later fraction would meet the end of a short run; an
+/// earlier one would leave too little of the run's growth in the dump. Runs under about
+/// 80 ms (order-cache points 1, 4 and 6) end before the diagnostics endpoint is ready and take
+/// the exit capture instead, with a limitation that says so.
+pub const CAPTURE_AT_FRACTION: f64 = 0.5;
 /// Environment variable that lets a Python agent write raw values (`1`) into its captures.
 pub const ENV_RAW_VALUES: &str = "DLA_RAW_VALUES";
 

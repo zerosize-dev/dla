@@ -134,7 +134,10 @@ namespace DlaAgent
             {
                 foreach (CaptureNote n in notes)
                 {
-                    if (n.Error != null && n.Error.Contains(" collect "))
+                    // Only a capture that was first tried here, at exit, can have failed for the closed port;
+                    // one that failed while Main ran failed for another reason, named in its own note.
+                    bool triedInRun = (n.Kind == "heap" && heapTried) || (n.Kind == "histogram" && histogramTried);
+                    if (!triedInRun && n.Error != null && n.Error.Contains(" collect "))
                     {
                         n.Error += " (the runtime closes its diagnostics port before the exit handlers run, so a command-mode process cannot be captured at its end; use a driver, the test loop or an attach window)";
                     }
@@ -245,9 +248,28 @@ namespace DlaAgent
                 {
                     return Failed("heap", file, sw, skip);
                 }
-                Exec c = direct != null
-                    ? Run(direct, new[] { "--withheap", "-f", dump, Environment.ProcessId.ToString() }, null)
-                    : Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null);
+                Exec c;
+                if (direct != null)
+                {
+                    // The dump writer is this process's child and reads this process: where the kernel
+                    // restricts ptrace to descendants' ancestors (Yama), the child needs the permission.
+                    bool allowed = AllowPtrace(true);
+                    try
+                    {
+                        c = Run(direct, new[] { "--withheap", "-f", dump, Environment.ProcessId.ToString() }, null);
+                    }
+                    finally
+                    {
+                        if (allowed)
+                        {
+                            AllowPtrace(false);
+                        }
+                    }
+                }
+                else
+                {
+                    c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null);
+                }
                 if (File.Exists(dump))
                 {
                     dumpBytes = new FileInfo(dump).Length;
@@ -281,6 +303,32 @@ namespace DlaAgent
             {
                 TryDelete(dump);
                 TryDelete(outTmp);
+            }
+        }
+
+        private const int PrSetPtracer = 0x59616d61;
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "prctl")]
+        private static extern int PrCtl(int option, ulong arg2, ulong arg3, ulong arg4, ulong arg5);
+
+        /// <summary>
+        /// Linux: lets any process trace this one (PR_SET_PTRACER_ANY) or takes that back (0), for the
+        /// time the exit capture runs createdump. Failures are ignored (no Yama, no libc). Returns whether
+        /// the call worked. Nothing on other systems.
+        /// </summary>
+        private static bool AllowPtrace(bool allow)
+        {
+            if (!OperatingSystem.IsLinux())
+            {
+                return false;
+            }
+            try
+            {
+                return PrCtl(PrSetPtracer, allow ? ulong.MaxValue : 0UL, 0, 0, 0) == 0;
+            }
+            catch (Exception)
+            {
+                return false;
             }
         }
 
@@ -451,18 +499,27 @@ namespace DlaAgent
             return result;
         }
 
-        private static void TryDelete(string path)
+        /// <summary>Deletes a file; with <paramref name="retry"/> a failed delete is tried once more after a short wait.</summary>
+        private static void TryDelete(string path, bool retry = false)
         {
-            try
+            for (int attempt = 0; attempt < (retry ? 2 : 1); attempt++)
             {
-                if (File.Exists(path))
+                try
                 {
-                    File.Delete(path);
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+                    return;
                 }
-            }
-            catch (Exception)
-            {
-                // A leftover half file is cleaned by dla.
+                catch (Exception)
+                {
+                    // A leftover half file is cleaned by dla.
+                }
+                if (retry && attempt == 0)
+                {
+                    System.Threading.Thread.Sleep(200);
+                }
             }
         }
     }

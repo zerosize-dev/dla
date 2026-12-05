@@ -92,9 +92,11 @@ namespace DlaDotnet.Tests
             return (p.ExitCode, so.ToString(), se.ToString());
         }
 
-        internal static void Build(string project, string outDir)
+        internal static void Build(string project, string outDir, params string[] more)
         {
-            var r = Run("dotnet", new[] { "build", project, "-c", "Release", "-o", outDir, "-nologo", "-v", "q" });
+            var args = new List<string> { "build", project, "-c", "Release", "-o", outDir, "-nologo", "-v", "q" };
+            args.AddRange(more);
+            var r = Run("dotnet", args);
             Assert.True(r.Code == 0, "dotnet build " + project + " failed:\n" + r.Out + r.Err);
         }
 
@@ -166,6 +168,10 @@ namespace DlaDotnet.Tests
         internal string Loop2Tests => Path.Combine(Root, "out", "loop2", "Xunit2App.dll");
         internal string V3 => Path.Combine(Root, "out", "v3", "Xunit3App.dll");
         internal string InRun => Path.Combine(Root, "out", "inrun", "inrun.dll");
+        internal string Ticker => Path.Combine(Root, "out", "ticker", "ticker.dll");
+        internal string Stall => Path.Combine(Root, "out", "stall", "stall.dll");
+        /// <summary>A tools directory whose dotnet-dump and dotnet-gcdump only record that they started, sleep and fail; the helper is the real one.</summary>
+        internal string FakeTools => Path.Combine(Root, "fake", "dotnet", "tools");
         private readonly Lazy<string> tools;
 
         /// <summary>The tools directory of a dla install: dotnet/tools with dotnet-dump and dotnet-gcdump, dotnet/helper with the helper.</summary>
@@ -222,7 +228,42 @@ namespace DlaDotnet.Tests
             Proc.CopyTree(Path.Combine(harness, "tests", "apps", "inrun"), inrun);
             Proc.Build(Path.Combine(inrun, "InRun.csproj"), Path.Combine(Root, "out", "inrun"));
 
+            // A command-mode app that adds an array per millisecond, and one whose finalizers are slow.
+            foreach (var (name, proj) in new[] { ("ticker", "Ticker.csproj"), ("stall", "Stall.csproj") })
+            {
+                string src = Path.Combine(Root, "src", name);
+                Proc.CopyTree(Path.Combine(harness, "tests", "apps", name), src);
+                Proc.Build(Path.Combine(src, proj), Path.Combine(Root, "out", name));
+            }
+
+            // Stand-ins for the diagnostic tools: they record that they started and fail after SLEEPER_MS.
+            Directory.CreateDirectory(FakeTools);
+            foreach (string tool in new[] { "dotnet-dump", "dotnet-gcdump" })
+            {
+                // One source copy and one output per tool: a second build into the same folders would clean the first.
+                string sleeper = Path.Combine(Root, "src", "sleeper-" + tool);
+                Proc.CopyTree(Path.Combine(harness, "tests", "apps", "sleeper"), sleeper);
+                string built = Path.Combine(Root, "out", "sleeper-" + tool);
+                Proc.Build(Path.Combine(sleeper, "Sleeper.csproj"), built, "-p:AssemblyName=" + tool);
+                foreach (string f in Directory.GetFiles(built))
+                {
+                    File.Copy(f, Path.Combine(FakeTools, Path.GetFileName(f)), true);
+                }
+            }
+            string fakeHelper = Path.Combine(Root, "fake", "dotnet", "helper");
+            Directory.CreateDirectory(fakeHelper);
+            CopyHelper(fakeHelper);
+
             tools = new Lazy<string>(InstallTools);
+        }
+
+        private static void CopyHelper(string to)
+        {
+            string helperDir = Path.GetDirectoryName(typeof(DlaDotnetTools.Program).Assembly.Location)!;
+            foreach (string f in Directory.GetFiles(helperDir))
+            {
+                File.Copy(f, Path.Combine(to, Path.GetFileName(f)), true);
+            }
         }
 
         private string InstallTools()
@@ -464,6 +505,168 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
             Assert.DoesNotContain("in the run", heap.GetProperty("role").GetString()!);
             Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("exit capture and cannot see objects held by locals of Main"));
+        }
+
+        private static double T0(string stdout)
+        {
+            Match m = Regex.Match(stdout, @"T0=(-?[0-9.]+)");
+            Assert.True(m.Success, "the ticker printed no T0: " + stdout);
+            return double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static List<string> Lines(string file)
+        {
+            return File.Exists(file) ? File.ReadAllLines(file).Where(l => l.Trim().Length > 0).ToList() : new List<string>();
+        }
+
+        [Fact]
+        public void With_DLA_CAPTURE_AT_MS_the_runtime_writes_the_heap_dump_at_that_time_and_no_tool_runs()
+        {
+            string outFile = Temp("at-runtime.jsonl");
+            string capDir = Temp("captures-at-runtime");
+            string mark = Temp("at-runtime.mark");
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "3000" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "1500"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "100")));
+            Assert.True(r.Code == 0, r.Err);
+            double t0 = T0(r.Out);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"^heap graph .* taken in the run at (\d+) ms$");
+            Assert.True(role.Success, heap.GetProperty("role").GetString());
+            // The role says when the request was sent: at the time asked for, not when the capture finished.
+            double requested = double.Parse(role.Groups[1].Value);
+            Assert.InRange(requested, 1500, 1500 + 250);
+            // The dump is the runtime's own: the stand-in dotnet-dump never started.
+            Assert.Empty(Lines(mark));
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("through the runtime's own diagnostics endpoint"));
+            // The list held by a local of Main has one array per ms up to the freeze: its size says when the heap was frozen.
+            string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
+            JsonElement via = doc.RootElement.GetProperty("via_holders").EnumerateArray().Single(v => v.GetProperty("key").GetString() == "field:Bag.Items");
+            double items = via.GetProperty("retained").GetInt64() / 1024.0;
+            double frozen = t0 + items;
+            Assert.True(frozen >= requested - 30 && frozen <= requested + 400, "request at " + requested + " ms, heap frozen at " + frozen + " ms (T0 " + t0 + ", " + items + " items)");
+            Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json"), "left behind: " + f));
+        }
+
+        [Fact]
+        public void When_the_runtime_endpoint_is_missing_dotnet_dump_is_the_fallback_and_the_notes_say_so()
+        {
+            string outFile = Temp("at-fallback.jsonl");
+            string capDir = Temp("captures-at-fallback");
+            string mark = Temp("at-fallback.mark");
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "1200" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap,histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "400"), ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "100")));
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            string[] limits = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+            Assert.Contains(limits, l => l.Contains("the runtime's own diagnostics endpoint did not write the dump") && l.Contains("dotnet-dump collect is used instead"));
+            // The tool was asked once, in the run; its failure is a note, not a lie in a role.
+            Assert.Contains(Lines(mark), l => l.StartsWith("dotnet-dump "));
+            Assert.Contains(limits, l => l.Contains("dotnet-dump collect exited 1"));
+            // The heap capture is the exit capture (createdump needs no port) and says what it cannot see.
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement herr), herr.ToString());
+            Assert.DoesNotContain("in the run", heap.GetProperty("role").GetString()!);
+            Assert.Contains(limits, l => l.Contains("exit capture and cannot see objects held by locals of Main"));
+            // A histogram that failed while Main ran does not get the hint about the closed port.
+            JsonElement hist = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "histogram");
+            Assert.True(hist.TryGetProperty("error", out JsonElement hist_err));
+            Assert.DoesNotContain("closes its diagnostics port", hist_err.GetString()!);
+        }
+
+        [Fact]
+        public void No_histogram_round_starts_after_the_exit_path_began()
+        {
+            string outFile = Temp("at-late-round.jsonl");
+            string capDir = Temp("captures-at-late-round");
+            string mark = Temp("at-late-round.mark");
+            // The dump tool fails after 1.5 s; Main ends at 0.5 s. The exit path is waiting by then.
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "500" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap,histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "200"), ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "1500")));
+            Assert.True(r.Code == 0, r.Err);
+            Proc.Records(outFile);
+            // The only gcdump is the one of the exit capture, after the thread ended.
+            Assert.Single(Lines(mark), l => l.StartsWith("dotnet-gcdump "));
+        }
+
+        [Fact]
+        public void The_exit_waits_a_bounded_time_for_a_capture_that_does_not_finish_and_ends_its_tool()
+        {
+            string outFile = Temp("at-stuck.jsonl");
+            string capDir = Temp("captures-at-stuck");
+            string mark = Temp("at-stuck.mark");
+            var clock = Stopwatch.StartNew();
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "500" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "200"), ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "120000"),
+                    ("DLA_CAPTURE_EXIT_GRACE_MS", "2000")));
+            double seconds = clock.Elapsed.TotalSeconds;
+            Assert.True(r.Code == 0, r.Err);
+            // Start-up and Main take about a second; the wait for the tool is the 2 s asked for, not more.
+            Assert.True(seconds < 6.5, "the run took " + seconds + " s");
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("still running 1000 ms after the exit began"));
+            // The tool was ended: its process is gone.
+            int pid = int.Parse(Lines(mark).Single(l => l.StartsWith("dotnet-dump ")).Split(' ')[1]);
+            bool alive;
+            try
+            {
+                using Process p = Process.GetProcessById(pid);
+                alive = !p.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                alive = false;
+            }
+            Assert.False(alive, "the stand-in tool " + pid + " is still running");
+        }
+
+        [Fact]
+        public void Main_ending_while_the_runtime_writes_the_dump_leaves_a_whole_capture_and_no_half_file()
+        {
+            string outFile = Temp("at-ends.jsonl");
+            string capDir = Temp("captures-at-ends");
+            var clock = Stopwatch.StartNew();
+            // 150 MB held by Main: the dump takes a while, and Main ends 30 ms after the request.
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "1500", "150" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "1450")));
+            double seconds = clock.Elapsed.TotalSeconds;
+            Assert.True(r.Code == 0, r.Err);
+            Assert.True(seconds < 20, "the run took " + seconds + " s");
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Contains("heap graph", heap.GetProperty("role").GetString()!);
+            Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json"), "left behind: " + f));
+        }
+
+        [Fact]
+        public void The_exit_does_not_wait_for_the_sampler_when_the_finalizer_queue_is_long()
+        {
+            // Without the fix the exit handler waited 15 s for a sampler that waited for the finalizers.
+            // The stall depends on where the sampler is when Main returns, so the run is repeated.
+            for (int i = 0; i < 5; i++)
+            {
+                string outFile = Temp("stall-" + i + ".jsonl");
+                var clock = Stopwatch.StartNew();
+                var r = Proc.Run("dotnet", new[] { apps.Stall, "800" },
+                    env: Proc.HookEnv("command", "stall", outFile, ("DLA_ITER", "1")), seconds: 60);
+                double seconds = clock.Elapsed.TotalSeconds;
+                Assert.True(r.Code == 0, r.Err);
+                Assert.True(seconds < 5, "run " + i + " took " + seconds + " s for 0.8 s of Main");
+                Assert.Single(Proc.Records(outFile));
+            }
         }
 
         [Fact]
