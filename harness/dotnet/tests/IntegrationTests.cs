@@ -300,6 +300,37 @@ namespace DlaDotnet.Tests
         }
 
         [Fact]
+        public void Command_mode_takes_its_heap_capture_at_exit_without_the_diagnostics_port()
+        {
+            string outFile = Temp("command-heap.jsonl");
+            string capDir = Temp("captures-exit");
+            // A tools directory with no dotnet-dump: the exit capture must not need it. The
+            // helper is the one this test project references, copied with its files.
+            string tools = Temp("tools-exit");
+            string helper = Path.Combine(tools, "dotnet", "helper");
+            Directory.CreateDirectory(Path.Combine(tools, "dotnet", "tools"));
+            Directory.CreateDirectory(helper);
+            string helperDir = Path.GetDirectoryName(typeof(DlaDotnetTools.Program).Assembly.Location)!;
+            foreach (string f in Directory.GetFiles(helperDir))
+            {
+                File.Copy(f, Path.Combine(helper, Path.GetFileName(f)), true);
+            }
+            var r = Proc.Run("dotnet", new[] { apps.Driver },
+                env: Proc.HookEnv("command", "DlaDriver", outFile, ("DLA_ITER", "9"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir),
+                    ("DLA_DOTNET_TOOLS", Path.Combine(tools, "dotnet", "tools"))));
+            Assert.True(r.Code == 0, r.Err);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Single(recs);
+            var notes = recs[0].GetProperty("captures").EnumerateArray().ToList();
+            JsonElement heap = Assert.Single(notes, n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
+            Assert.Contains("\"holders\"", File.ReadAllText(file));
+            Assert.Empty(Directory.GetFiles(capDir, "*.tmp", SearchOption.AllDirectories));
+        }
+
+        [Fact]
         public void Missing_diagnostic_tools_are_named_in_the_capture_note_with_the_install_hint()
         {
             string outFile = Temp("capture.jsonl");

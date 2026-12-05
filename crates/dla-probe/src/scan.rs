@@ -556,6 +556,30 @@ const RULES: &[Rule] = &[
         library: false,
     },
     Rule {
+        rt: Runtime::Dotnet,
+        name: "xunit",
+        re: r#"(?i)Include\s*=\s*"xunit(\.v3)?[".]"#,
+        sel: Sel::Suffix(".csproj"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
+        rt: Runtime::Dotnet,
+        name: "nunit",
+        re: r#"(?i)Include\s*=\s*"nunit""#,
+        sel: Sel::Suffix(".csproj"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
+        rt: Runtime::Dotnet,
+        name: "mstest",
+        re: r#"(?i)Include\s*=\s*"mstest[".]"#,
+        sel: Sel::Suffix(".csproj"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
         rt: Runtime::Node,
         name: "node --test",
         re: r#"from\s+['"]node:test['"]|require\(\s*['"]node:test['"]\s*\)|node\s+--test"#,
@@ -1143,6 +1167,36 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_test_runners_come_from_the_package_references() {
+        let pkg = |n: &str| {
+            format!(
+                "<Project><ItemGroup><PackageReference Include=\"{n}\" Version=\"1\" /></ItemGroup></Project>"
+            )
+        };
+        let (_d, t) = tree(&[
+            ("a/A.Tests.csproj", &pkg("xunit.v3")),
+            ("b/B.Tests.csproj", &pkg("NUnit")),
+            ("c/C.Tests.csproj", &pkg("MSTest.TestFramework")),
+            ("d/D.csproj", &pkg("Newtonsoft.Json")),
+        ]);
+        let rts: Vec<_> = runtimes_of(&detect(&t)).into_iter().collect();
+        let f = find_runners_and_libraries(&t, &rts);
+        let got: Vec<(&str, &str)> = f
+            .test_runners
+            .iter()
+            .map(|t| (t.name.as_str(), t.evidence.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("mstest", "c/C.Tests.csproj"),
+                ("nunit", "b/B.Tests.csproj"),
+                ("xunit", "a/A.Tests.csproj")
+            ]
+        );
+    }
+
+    #[test]
     fn test_runners_from_build_files_and_imports() {
         let (_d, t) = tree(&[
             (
@@ -1159,6 +1213,10 @@ mod tests {
                 "{\"scripts\":{\"test\":\"node --test test/\"}}",
             ),
             ("x/test/a.test.js", "const t = require('node:test');"),
+            (
+                "t/T.Tests.csproj",
+                "<Project><ItemGroup><PackageReference Include=\"xunit\" Version=\"2.9.3\" /></ItemGroup></Project>",
+            ),
             ("Cargo.toml", "[package]\nname=\"a\"\n"),
             ("src/lib.rs", "#[cfg(test)]\nmod tests {}\n"),
             ("Makefile", "all:\n\tcc a.c\ntest: all\n\t./a\n"),
@@ -1174,6 +1232,7 @@ mod tests {
             "node --test",
             "cargo test",
             "make test",
+            "xunit",
         ] {
             assert!(names.contains(n), "{n} missing from {names:?}");
         }

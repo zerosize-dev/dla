@@ -21,8 +21,9 @@ use crate::fail::{Failure, Res};
 pub const OPENED_BY: &str = dla_core::record::RESIDUAL_OPENED_BY;
 
 /// Heap columns in order of preference.
-const HEAP: [&str; 5] = [
+const HEAP: [&str; 6] = [
     "jvm.heap_used",
+    "dotnet.heap_used",
     "go.heap_live",
     "node.heap_used",
     "py.traced",

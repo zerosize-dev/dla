@@ -150,7 +150,7 @@ fn loop_opts() -> GenOptions {
         auto_probes: true,
         package: None,
         junit: false,
-        pytest: true,
+        test_loop: true,
         tests: Vec::new(),
         features: Vec::new(),
         no_default_features: false,
@@ -159,7 +159,7 @@ fn loop_opts() -> GenOptions {
 
 fn driver_opts(package: &str) -> GenOptions {
     GenOptions {
-        pytest: false,
+        test_loop: false,
         driver: true,
         package: Some(package.to_owned()),
         step: Some(200),

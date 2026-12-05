@@ -523,7 +523,8 @@ fn prune(base: &Path, keep: Option<u32>) -> Vec<PathBuf> {
 /// `Microsoft-Windows-DotNETRuntime:<keywords>:5`. The keywords are the GC keyword `0x1`
 /// (allocation ticks), plus `0x80000000000` (allocation sampling) only when the runtime that
 /// will run the process is 10 or newer (`runtime_major`); an unknown runtime gets `0x1` only.
-/// The runtime finishes the file when the process ends; [`gather`] converts it then.
+/// The runtime finishes the file when the process ends; [`gather`] converts it then. The
+/// capture directory is made here: the runtime writes no trace into a missing one.
 pub fn dotnet_eventpipe_env(
     capture_dir: &Path,
     runtime_major: Option<u32>,
@@ -533,6 +534,8 @@ pub fn dotnet_eventpipe_env(
     } else {
         "0x1"
     };
+    // The runtime does not create the directory and writes no trace without it.
+    let _ = std::fs::create_dir_all(capture_dir);
     let path = capture_dir.join("dotnet-{pid}.nettrace");
     vec![
         ("DOTNET_EnableEventPipe".to_owned(), "1".to_owned()),
@@ -1282,6 +1285,18 @@ pub fn fit(commands: &[String], budget: usize) -> (Vec<String>, usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_dotnet_trace_directory_exists_before_the_process_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("out/p1/capture");
+        assert!(!dir.exists());
+        let env = dotnet_eventpipe_env(&dir, Some(8));
+        assert!(dir.is_dir());
+        assert!(env.iter().any(
+            |(k, v)| k == "DOTNET_EventPipeOutputPath" && v.ends_with("dotnet-{pid}.nettrace")
+        ));
+    }
+
     use super::*;
 
     fn file(kind: CaptureKind, label: &str, seq: u32, x: f64, path: &str) -> CaptureFile {

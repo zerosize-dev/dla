@@ -2468,6 +2468,45 @@ pub fn apply_expected_failures(row: &mut FixtureRow, list: &[ExpectedFailure]) {
     row.expected_failures = std::mem::take(&mut row.failures);
 }
 
+/// The install command the probe names for the .NET diagnostic tools.
+const DOTNET_INSTALL: &str = "dla install dotnet-diagnostics";
+
+/// True when the run's coverage has a `missing` row whose install hint is `hint`.
+fn coverage_asks_for(run_dir: &Path, hint: &str) -> bool {
+    let Ok(text) = fs::read_to_string(run_dir.join("coverage.json")) else {
+        return false;
+    };
+    let Ok(cov) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    cov["workers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|w| w.values())
+        .filter_map(|w| w["backends"].as_object())
+        .flat_map(|rows| rows.values())
+        .any(|row| {
+            row["status"].as_str() == Some("missing") && row["install_hint"].as_str() == Some(hint)
+        })
+}
+
+/// Stage 2 of the skill for the .NET diagnostic tools: each fixture has a fresh data
+/// directory, so when the probe's coverage names the install, run it once (a failure is
+/// an error of the row). Other backends are left as they are.
+fn install_dotnet_diagnostics(fx: &mut Fx) {
+    let Ok(run_dir) = fx.run_dir() else { return };
+    if !coverage_asks_for(&run_dir, DOTNET_INSTALL) {
+        return;
+    }
+    let started = Instant::now();
+    let out = fx.call(&["install", "dotnet-diagnostics"]);
+    fx.step(format!(
+        "dla install dotnet-diagnostics: {} in {} s",
+        if out.ok { "installed" } else { "failed" },
+        started.elapsed().as_secs()
+    ));
+}
+
 fn drive(fx: &mut Fx) {
     match fx.plan.entry {
         Entry::Artifact => return artifact::drive(fx),
@@ -2485,6 +2524,7 @@ fn drive(fx: &mut Fx) {
         builds = p.json["summary"]["builds"].clone();
     }
     fx.row.runtimes = runtimes.clone();
+    install_dotnet_diagnostics(fx);
     if fx.plan.runtimes >= 2 {
         // Two or more runtimes: one worker per runtime, then the merge.
         return workers::drive(fx, &runtimes, &builds);
@@ -2800,6 +2840,23 @@ fn run_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_dotnet_install_is_asked_for_only_by_its_own_missing_row() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |status: &str, hint: &str| {
+            let cov = serde_json::json!({"workers": {"dotnet": {"backends": {
+                "dotnet-diagnostics": {"status": status, "install_hint": hint}}}}});
+            std::fs::write(d.path().join("coverage.json"), cov.to_string()).unwrap();
+        };
+        assert!(!super::coverage_asks_for(d.path(), super::DOTNET_INSTALL));
+        write("missing", super::DOTNET_INSTALL);
+        assert!(super::coverage_asks_for(d.path(), super::DOTNET_INSTALL));
+        write("ran", super::DOTNET_INSTALL);
+        assert!(!super::coverage_asks_for(d.path(), super::DOTNET_INSTALL));
+        write("missing", "dla install spotbugs");
+        assert!(!super::coverage_asks_for(d.path(), super::DOTNET_INSTALL));
+    }
+
     #[test]
     fn every_dynamic_run_is_opened_with_the_queue_off() {
         assert_eq!(

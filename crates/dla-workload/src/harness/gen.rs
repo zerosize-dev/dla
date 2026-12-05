@@ -105,9 +105,9 @@ pub struct GenOptions {
     /// of the workload's test class. Python, pytest loop: the test files or directories, relative
     /// to the working directory.
     pub tests: Vec<String>,
-    /// Python: run the project's own tests with pytest in a loop (implies driver mode; no
-    /// hooks, no target).
-    pub pytest: bool,
+    /// Run the project's own tests in a loop: pytest for Python, the xUnit runner for .NET
+    /// (implies driver mode; no hooks, no target).
+    pub test_loop: bool,
     /// Rust driver: crate features the driver build enables (`--features a,b`).
     pub features: Vec<String>,
     /// Rust driver: the driver build leaves the crate's default features out.
@@ -930,7 +930,7 @@ fn junit_pick(
     // Only `--junit` makes a JUnit repeat: an explicit `--driver` is always the plain driver
     // with hooks, also when its workload is a JUnit 5 test file.
     if !opts.junit {
-        if let Some(t) = opts.tests.first().filter(|_| !opts.pytest) {
+        if let Some(t) = opts.tests.first().filter(|_| !opts.test_loop) {
             return Err(refuse(
                 codes::INVALID_VALUE,
                 format!("--tests {t} applies to the JUnit repeat driver and the pytest loop only"),
@@ -2843,7 +2843,7 @@ fn insert_unit_skeleton(file: &Path, rt: Runtime, threads: bool) -> std::io::Res
 fn entry_targets(ctx: &ToolCtx, opts: &GenOptions) -> Result<Vec<FindingId>, Refusal> {
     use dla_core::harness::MAX_TARGETS;
     let lang = opts.lang.as_str();
-    if !opts.driver || opts.junit || opts.pytest {
+    if !opts.driver || opts.junit || opts.test_loop {
         return Err(refuse(
             codes::INVALID_VALUE,
             "--entry writes a hook driver whose units call the project's entry points",
@@ -2990,7 +2990,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         opts
     };
     // `--dotnet-test` (the `pytest` option on a C# run): the xUnit loop, a driver with no hooks.
-    let dotnet_loop = opts.pytest && opts.lang == Runtime::Dotnet;
+    let dotnet_loop = opts.test_loop && opts.lang == Runtime::Dotnet;
     let dotnet_opts;
     let opts = if dotnet_loop {
         if opts.junit || opts.next.is_some() || !opts.entry.is_empty() {
@@ -3003,7 +3003,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         }
         dotnet_opts = GenOptions {
             driver: true,
-            pytest: false,
+            test_loop: false,
             ..opts.clone()
         };
         &dotnet_opts
@@ -3013,7 +3013,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
     // `--pytest`: a driver with no hooks (the project's own tests); it declares no target of its
     // own, and `--probe` may still add some.
     let pytest_opts;
-    let opts = if opts.pytest {
+    let opts = if opts.test_loop {
         pytest_lang_check(opts)?;
         if opts.junit || opts.next.is_some() || !opts.entry.is_empty() {
             return Err(refuse(
@@ -3102,7 +3102,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
             format!("dla harness gen --lang {lang} --iter-arg \"--iterations {{n}}\""),
         ));
     }
-    let pytest = if opts.pytest {
+    let pytest = if opts.test_loop {
         Some(pytest_pick(ctx, opts)?)
     } else {
         None
@@ -3129,7 +3129,7 @@ fn generate_inner(ctx: &ToolCtx, opts: &GenOptions) -> Result<StageOutcome, Refu
         }))
     .then(|| junit_hint_text(ctx));
     // A Python hook driver written while the queue's first step, the test loop, has not run.
-    let pytest_hint = (opts.driver && !opts.pytest && rt == Runtime::Python)
+    let pytest_hint = (opts.driver && !opts.test_loop && rt == Runtime::Python)
         .then(|| pytest_hint_text(ctx))
         .flatten();
     // A narrowed pytest loop written while the loop over all test files has not run.

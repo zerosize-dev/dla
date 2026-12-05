@@ -1097,8 +1097,19 @@ fn dotnet_run_env(
     if std::env::var_os("DOTNET_ROLL_FORWARD").is_none() {
         env.push(("DOTNET_ROLL_FORWARD".to_owned(), "LatestMajor".to_owned()));
     }
+    // The default gen0 budget follows the size of the CPU cache. On a host with a large
+    // cache a short run never collects, so the allocation total shows up as growing
+    // heap and resident memory at exit. A fixed small budget makes every host collect as
+    // often as a JVM young generation or a V8 scavenger does. A live leak still grows
+    // the heap after collection. The caller's own setting wins.
+    if std::env::var_os("DOTNET_GCgen0size").is_none() {
+        env.push(("DOTNET_GCgen0size".to_owned(), DOTNET_GEN0_SIZE.to_owned()));
+    }
     env
 }
+
+/// Gen0 budget for the target process, in hex bytes (4 MB).
+const DOTNET_GEN0_SIZE: &str = "400000";
 
 /// Command mode for C#: the workload's `dotnet run -c Release --project <csproj> -- <args>`
 /// is built once with `dotnet build` and run as `dotnet <out>/<assembly>.dll <args>`, so no
@@ -2109,6 +2120,7 @@ mod tests {
             p.run.env
         );
         assert!(env(&p.run, "DOTNET_ROLL_FORWARD").is_some());
+        assert_eq!(env(&p.run, "DOTNET_GCgen0size"), Some("400000"));
     }
 
     #[test]

@@ -377,7 +377,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: HarnessCmd) -> 
                 auto_probes: g.probes == ProbesChoice::Auto,
                 package: g.package,
                 junit: g.junit,
-                pytest: g.pytest || g.dotnet_test,
+                test_loop: g.pytest || g.dotnet_test,
                 tests: g.tests.iter().flat_map(|t| split_selectors(t)).collect(),
                 features: g.features,
                 no_default_features: g.no_default_features,

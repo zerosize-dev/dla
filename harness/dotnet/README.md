@@ -41,6 +41,7 @@ not `dotnet run`, so that no parent process loads the hook.
 | `DLA_DOTNET_TOOLS` | the directory of `dotnet-gcdump` and `dotnet-dump`; the helper is `<DLA_DOTNET_TOOLS>/../helper/DlaDotnetTools.dll` |
 | `DLA_DISK_FLOOR_MB`, `DLA_CAPTURE_DUMP_MAX_MB`, `DLA_CAPTURE_TIMEOUT_SECS` | heap dump guards (defaults 1024, none) and the time limit of one tool call (default 600) |
 | `DOTNET_ROLL_FORWARD` | set `LatestMajor` on the target (a `net8.0` app then runs on runtime 10 when both are installed); the agent sets it for the tools it starts unless it is set |
+| `DOTNET_GCgen0size` | set to `400000` (hex, 4 MB) on the target unless it is set. The default gen0 budget follows the size of the CPU cache; on a host with a large cache a short run never collects, so the pre-collection heap, the committed heap and the resident memory just add up the allocation total and look like retained growth. A small fixed budget makes every host collect as often as a JVM young generation or a V8 scavenger does. The live heap after collection (`dotnet.heap_used`) and the holder probes are unchanged by it, so a real leak still grows |
 
 Every record carries the limitation `dotnet runtime that ran: <FrameworkDescription>` once.
 
@@ -81,10 +82,13 @@ Files go to `<DLA_CAPTURE_DIR>/<pid>/` and are listed in `captures` of the recor
 `<n>` is the checkpoint number. Missing tools give an `error` that names `dla install dotnet-diagnostics`.
 Half files end in `.tmp`.
 
-Command mode cannot take a dump or histogram at its end: the runtime closes its diagnostics port before
-the exit handlers run (observed on runtimes 8 and 10, Linux: `Unable to connect to Process`), so the
-capture notes of an exit record carry an error saying so. Captures work in driver mode, in the xUnit loops,
-and from outside (attach).
+Command mode cannot use the diagnostics port at its end: the runtime closes it before the exit handlers
+run (observed on runtimes 8 and 10, Linux: `Unable to connect to Process`), so `dotnet-gcdump` and
+`dotnet-dump` fail there and the capture notes of an exit record say so. The heap capture does not need the
+port: at exit the agent starts the runtime's own dump writer (`createdump`, next to the runtime) on its own
+process, as a child, and runs the helper on the dump. At that point the objects only the returned `Main`
+held are no longer referenced, so only what statics, threads and handles hold is seen in an exit capture.
+The type histogram needs the port: it works in driver mode, in the xUnit loops and from outside (attach).
 
 Allocation stacks come from the runtime itself: `DOTNET_EnableEventPipe=1`,
 `DOTNET_EventPipeOutputPath=<dir>/dotnet-{pid}.nettrace`,

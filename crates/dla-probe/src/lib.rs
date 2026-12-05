@@ -208,7 +208,7 @@ pub fn run_with(
     }
     let evidence = ctx.add_evidence(&mut ledger, spec)?;
 
-    record_coverage(ctx, &report)?;
+    record_coverage(ctx, &report, tools_dir)?;
 
     Ok(StageOutcome {
         evidence: vec![evidence.to_string()],
@@ -405,7 +405,11 @@ fn bounded(full: serde_json::Value, counts: &serde_json::Value) -> serde_json::V
 /// The `sonar` row's reason before a sweep adds the backends that ran.
 const SONAR_REASON: &str = "server-only: S5164 and S2095 are evaluated on a SonarQube or SonarCloud server, which DLA does not query";
 
-fn record_coverage(ctx: &ToolCtx, r: &ProbeReport) -> Result<(), Refusal> {
+fn record_coverage(
+    ctx: &ToolCtx,
+    r: &ProbeReport,
+    tools_dir: Option<&Path>,
+) -> Result<(), Refusal> {
     CoverageManifest::update(&ctx.run_dir, |m| {
         m.left_out = r.left_out.clone();
         for t in &r.tools {
@@ -463,9 +467,46 @@ fn record_coverage(ctx: &ToolCtx, r: &ProbeReport) -> Result<(), Refusal> {
                 m.set_backend("go", "goroutineleak", go_leak_coverage(g));
             }
         }
+        // The .NET heap and allocation captures need the diagnostic tools and the helper
+        // that `dla install dotnet-diagnostics` puts in the tools directory.
+        if let Some(d) = &r.dotnet {
+            m.set_backend("dotnet", DOTNET_BACKEND, dotnet_coverage(d, tools_dir));
+        }
     })
     .map_err(|e: Error| e.to_refusal())?;
     Ok(())
+}
+
+/// The install target and coverage row name of the .NET diagnostic tools.
+pub const DOTNET_BACKEND: &str = "dotnet-diagnostics";
+
+/// The diagnostic tools the .NET heap and allocation captures run.
+const DOTNET_CAPTURE_TOOLS: [&str; 2] = ["dotnet-gcdump", "dotnet-dump"];
+
+/// The coverage row of the .NET diagnostic tools: `ran` when the capture tools and the
+/// helper assembly are installed, else `missing` with the install command.
+pub fn dotnet_coverage(
+    d: &dla_core::probe::DotnetProbe,
+    tools_dir: Option<&Path>,
+) -> BackendCoverage {
+    let mut absent: Vec<String> = d
+        .tools
+        .iter()
+        .filter(|t| !t.available && DOTNET_CAPTURE_TOOLS.contains(&t.name.as_str()))
+        .map(|t| t.name.clone())
+        .collect();
+    let helper = tools_dir.is_some_and(|t| t.join("dotnet/helper/DlaDotnetTools.dll").is_file());
+    if !helper {
+        absent.push("the DLA .NET helper".to_owned());
+    }
+    if absent.is_empty() {
+        BackendCoverage::ran(None, 0)
+    } else {
+        BackendCoverage::missing(
+            format!("not installed: {}", absent.join(", ")),
+            DOTNET_TOOLS_HINT,
+        )
+    }
 }
 
 /// The coverage row of the goroutineleak profile for a probed toolchain.

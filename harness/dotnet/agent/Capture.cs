@@ -110,7 +110,7 @@ namespace DlaAgent
                 int rounds = (int)Math.Max(0, Env.Long("DLA_ROUNDS", 0));
                 if (!checkpoint || DumpHere(seq, warmup, rounds, dumps))
                 {
-                    notes.Add(Heap(d, seq));
+                    notes.Add(Heap(d, seq, checkpoint));
                 }
             }
             if (Kinds.Contains("alloc") && (last || !checkpoint) && !allocNoted)
@@ -213,7 +213,7 @@ namespace DlaAgent
             }
         }
 
-        private static CaptureNote Heap(string d, int seq)
+        private static CaptureNote Heap(string d, int seq, bool checkpoint)
         {
             string file = "dotnet-" + seq + ".heap.json";
             var sw = Stopwatch.StartNew();
@@ -224,7 +224,11 @@ namespace DlaAgent
             {
                 string tool = ToolPath("dotnet-dump");
                 string helper = HelperDll();
-                if (ToolsDir() == null || !File.Exists(tool))
+                // At the end of a command-mode process the runtime has closed its diagnostics
+                // port, so dotnet-dump cannot connect. The runtime's own dump writer does not
+                // need the port: this process starts it as a child and it reads this process.
+                string? direct = checkpoint ? null : DumpWriter();
+                if (direct == null && (ToolsDir() == null || !File.Exists(tool)))
                 {
                     return Failed("heap", file, sw, MissingHint + " (dotnet-dump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
                 }
@@ -237,14 +241,16 @@ namespace DlaAgent
                 {
                     return Failed("heap", file, sw, skip);
                 }
-                Exec c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null);
+                Exec c = direct != null
+                    ? Run(direct, new[] { "--withheap", "-f", dump, Environment.ProcessId.ToString() }, null)
+                    : Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null);
                 if (File.Exists(dump))
                 {
                     dumpBytes = new FileInfo(dump).Length;
                 }
                 if (c.Code != 0 || dumpBytes == null)
                 {
-                    return Failed("heap", file, sw, "dotnet-dump collect " + Describe(c), dumpBytes);
+                    return Failed("heap", file, sw, (direct != null ? "createdump " : "dotnet-dump collect ") + Describe(c), dumpBytes);
                 }
                 Exec h = Run("dotnet", new[] { helper, "heap", dump }, outTmp);
                 if (h.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
@@ -271,6 +277,22 @@ namespace DlaAgent
             {
                 TryDelete(dump);
                 TryDelete(outTmp);
+            }
+        }
+
+        /// <summary>The runtime's dump writer next to the runtime, or null when the runtime has none.</summary>
+        private static string? DumpWriter()
+        {
+            try
+            {
+                string p = Path.Combine(
+                    System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(),
+                    OperatingSystem.IsWindows() ? "createdump.exe" : "createdump");
+                return File.Exists(p) ? p : null;
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
 
