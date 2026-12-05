@@ -774,15 +774,14 @@ fn rapx_needs_build_consent_because_cargo_runs_build_scripts() {
 fn shipped_detector_tables_are_valid_and_complete() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/detectors");
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for lang in ["go", "jvm", "rust", "node", "python", "native", "dotnet"] {
+    for lang in ["go", "jvm", "rust", "node", "python", "native"] {
         let text = fs::read_to_string(root.join(format!("{lang}.toml"))).unwrap();
         let t =
             dla_core::detectors::DetectorFile::parse(&text, &format!("data/detectors/{lang}.toml"))
                 .unwrap_or_else(|e| panic!("{lang}: {}", e.message));
         for d in &t.detector {
             ids.insert(d.id.clone());
-            // The C# rules ship unverified until their fixture pairs pass (VERIFY.md).
-            if d.backend == "dla" && lang != "dotnet" {
+            if d.backend == "dla" {
                 assert!(
                     d.verified,
                     "{} is a DLA-owned rule and must be verified",

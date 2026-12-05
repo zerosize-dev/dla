@@ -1,0 +1,393 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using DlaAgent;
+using Xunit;
+
+namespace DlaDotnet.Tests
+{
+    /// <summary>Runs programs and finds the harness sources; used by the tests that start real processes.</summary>
+    internal static class Proc
+    {
+        /// <summary>harness/dotnet: the nearest parent of the test binaries that holds the agent project.</summary>
+        internal static string HarnessRoot()
+        {
+            string? dir = AppContext.BaseDirectory;
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir, "agent", "DlaAgent.csproj")) && File.Exists(Path.Combine(dir, "driver", "DlaHarness.cs.tmpl")))
+                {
+                    return dir;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+            throw new InvalidOperationException("harness/dotnet not found above " + AppContext.BaseDirectory);
+        }
+
+        internal static string AgentDll()
+        {
+            return typeof(Values).Assembly.Location;
+        }
+
+        internal static (int Code, string Out, string Err) Run(string file, IEnumerable<string> args, string? workDir = null, IDictionary<string, string?>? env = null, int seconds = 600)
+        {
+            var psi = new ProcessStartInfo(file)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            if (workDir != null)
+            {
+                psi.WorkingDirectory = workDir;
+            }
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+            // The test process may carry DLA variables of its own: the child gets only what the test names.
+            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal) || k == "DOTNET_STARTUP_HOOKS" || k == "DOTNET_ROLL_FORWARD").ToList())
+            {
+                psi.Environment.Remove(key);
+            }
+            psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            psi.Environment["DOTNET_NOLOGO"] = "1";
+            psi.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
+            psi.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            psi.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
+            if (env != null)
+            {
+                foreach (KeyValuePair<string, string?> kv in env)
+                {
+                    if (kv.Value == null)
+                    {
+                        psi.Environment.Remove(kv.Key);
+                    }
+                    else
+                    {
+                        psi.Environment[kv.Key] = kv.Value;
+                    }
+                }
+            }
+            var so = new StringBuilder();
+            var se = new StringBuilder();
+            using var p = new Process { StartInfo = psi };
+            p.OutputDataReceived += (s, e) => { if (e.Data != null) { lock (so) { so.AppendLine(e.Data); } } };
+            p.ErrorDataReceived += (s, e) => { if (e.Data != null) { lock (se) { se.AppendLine(e.Data); } } };
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(seconds * 1000))
+            {
+                p.Kill(true);
+                throw new TimeoutException(file + " " + string.Join(" ", args) + " ran over " + seconds + " s");
+            }
+            p.WaitForExit();
+            return (p.ExitCode, so.ToString(), se.ToString());
+        }
+
+        internal static void Build(string project, string outDir)
+        {
+            var r = Run("dotnet", new[] { "build", project, "-c", "Release", "-o", outDir, "-nologo", "-v", "q" });
+            Assert.True(r.Code == 0, "dotnet build " + project + " failed:\n" + r.Out + r.Err);
+        }
+
+        /// <summary>Copies a directory without bin and obj.</summary>
+        internal static void CopyTree(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (string f in Directory.GetFiles(from))
+            {
+                File.Copy(f, Path.Combine(to, Path.GetFileName(f)), true);
+            }
+            foreach (string d in Directory.GetDirectories(from))
+            {
+                string name = Path.GetFileName(d);
+                if (name == "bin" || name == "obj")
+                {
+                    continue;
+                }
+                CopyTree(d, Path.Combine(to, name));
+            }
+        }
+
+        /// <summary>Fills the @@DLA_NAME@@ placeholders of a template.</summary>
+        internal static string Render(string templatePath, params (string Name, string Value)[] vars)
+        {
+            string text = File.ReadAllText(templatePath);
+            foreach (var (name, value) in vars)
+            {
+                text = text.Replace("@@DLA_" + name + "@@", value);
+            }
+            Assert.DoesNotContain("@@DLA_", text);
+            return text;
+        }
+
+        internal static List<JsonElement> Records(string file)
+        {
+            var list = new List<JsonElement>();
+            foreach (string line in File.ReadAllLines(file).Where(l => l.Trim().Length > 0))
+            {
+                list.Add(JsonDocument.Parse(line).RootElement.Clone());
+            }
+            return list;
+        }
+
+        internal static Dictionary<string, string?> HookEnv(string mode, string entry, string outFile, params (string Key, string Value)[] more)
+        {
+            var env = new Dictionary<string, string?>
+            {
+                ["DOTNET_STARTUP_HOOKS"] = AgentDll(),
+                ["DLA_MODE"] = mode,
+                ["DLA_ENTRY_ASSEMBLY"] = entry,
+                ["DLA_HARNESS_OUT"] = outFile,
+                ["DOTNET_ROLL_FORWARD"] = "LatestMajor",
+            };
+            foreach (var (k, v) in more)
+            {
+                env[k] = v;
+            }
+            return env;
+        }
+    }
+
+    /// <summary>Builds the small apps once for all the process tests.</summary>
+    public sealed class BuiltApps : IDisposable
+    {
+        internal string Root { get; }
+        internal string Driver => Path.Combine(Root, "out", "driver", "DlaDriver.dll");
+        internal string Loop2 => Path.Combine(Root, "out", "loop2", "DlaDriver.dll");
+        internal string Loop2Tests => Path.Combine(Root, "out", "loop2", "Xunit2App.dll");
+        internal string V3 => Path.Combine(Root, "out", "v3", "Xunit3App.dll");
+
+        public BuiltApps()
+        {
+            Root = Path.Combine(Path.GetTempPath(), "dla-dotnet-it-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Root);
+            string harness = Proc.HarnessRoot();
+
+            // A library with a leaking static, and the driver template filled with a trivial body.
+            string lib = Path.Combine(Root, "src", "leaklib");
+            Directory.CreateDirectory(lib);
+            File.WriteAllText(Path.Combine(lib, "LeakLib.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><Nullable>disable</Nullable></PropertyGroup></Project>");
+            File.WriteAllText(Path.Combine(lib, "Cache.cs"),
+                "using System.Collections.Generic;\nnamespace Leak { public static class Cache { public static readonly List<byte[]> Items = new List<byte[]>(); public static int Add(int key) { Items.Add(new byte[4096]); return Items.Count; } } }\n");
+            string driverDir = Path.Combine(Root, "src", "driver");
+            Directory.CreateDirectory(driverDir);
+            File.WriteAllText(Path.Combine(driverDir, "DlaDriver.csproj"),
+                Proc.Render(Path.Combine(harness, "driver", "DlaDriver.csproj.tmpl"),
+                    ("TFM", "net8.0"), ("NAME", "DlaHarness"), ("PROJECT_REF", "../leaklib/LeakLib.csproj")));
+            string source = Proc.Render(Path.Combine(harness, "driver", "DlaHarness.cs.tmpl"),
+                ("NAME", "DlaHarness"), ("STEP", "50"), ("WARMUP", "1"), ("ROUNDS", "6"), ("REPEAT", "8"));
+            source = source
+                .Replace("throw new NotImplementedException(\"DLA-HOOK setup not filled\");", "System.Console.Error.WriteLine(\"setup\");")
+                .Replace("throw new NotImplementedException(\"DLA-HOOK unit not filled\");", "Leak.Cache.Add(key);");
+            Assert.DoesNotContain("not filled", source);
+            File.WriteAllText(Path.Combine(driverDir, "DlaHarness.cs"), source);
+            Proc.Build(Path.Combine(driverDir, "DlaDriver.csproj"), Path.Combine(Root, "out", "driver"));
+
+            // The xUnit v2 loop over a copy of the xUnit v2 test project.
+            string x2 = Path.Combine(Root, "src", "xunit2");
+            Proc.CopyTree(Path.Combine(harness, "tests", "apps", "xunit2"), x2);
+            string loopDir = Path.Combine(Root, "src", "loop2");
+            Directory.CreateDirectory(loopDir);
+            string xp = Path.Combine(harness, "loop", "xunit2");
+            File.WriteAllText(Path.Combine(loopDir, "DlaDriver.csproj"),
+                Proc.Render(Path.Combine(xp, "DlaXUnit2Loop.csproj.tmpl"),
+                    ("TFM", "net8.0"), ("NAME", "DlaDriver"), ("PROJECT_REF", Path.Combine(x2, "Xunit2App.csproj"))));
+            File.WriteAllText(Path.Combine(loopDir, "DlaDriver.cs"),
+                Proc.Render(Path.Combine(xp, "DlaXUnit2Loop.cs.tmpl"),
+                    ("NAME", "DlaDriver"), ("STEP", "1"), ("WARMUP", "1"), ("ROUNDS", "3")));
+            Proc.Build(Path.Combine(loopDir, "DlaDriver.csproj"), Path.Combine(Root, "out", "loop2"));
+
+            // The xUnit v3 test project, which is its own executable.
+            string x3 = Path.Combine(Root, "src", "xunit3");
+            Proc.CopyTree(Path.Combine(harness, "tests", "apps", "xunit3"), x3);
+            Proc.Build(Path.Combine(x3, "Xunit3App.csproj"), Path.Combine(Root, "out", "v3"));
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Root, true);
+            }
+            catch (IOException)
+            {
+                // A temporary directory left behind is harmless.
+            }
+        }
+    }
+
+    public class ProcessTests : IClassFixture<BuiltApps>
+    {
+        private readonly BuiltApps apps;
+
+        public ProcessTests(BuiltApps apps)
+        {
+            this.apps = apps;
+        }
+
+        private string Temp(string name)
+        {
+            return Path.Combine(apps.Root, name);
+        }
+
+        [Fact]
+        public void The_driver_writes_forced_checkpoints_with_a_rising_heap_probes_and_coverage()
+        {
+            string outFile = Temp("driver.jsonl");
+            string probes = Temp("probes.json");
+            File.WriteAllText(probes, "[{\"id\":\"P1\",\"target\":{\"kind\":\"dotnet-static\",\"type_name\":\"Leak.Cache\",\"field\":\"Items\"}}]");
+            var r = Proc.Run("dotnet", new[] { apps.Driver },
+                env: Proc.HookEnv("driver", "DlaDriver", outFile, ("DLA_HARNESS_PROBES", probes), ("DLA_PROJECT_ASSEMBLIES", "LeakLib"), ("DLA_PURGE", "gc")));
+            Assert.True(r.Code == 0, r.Err);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Equal(7, recs.Count);
+            Assert.All(recs, x =>
+            {
+                Assert.Equal("checkpoint", x.GetProperty("phase").GetString());
+                Assert.True(x.GetProperty("gc_forced").GetBoolean());
+            });
+            Assert.Equal(Enumerable.Range(1, 7).Select(i => (long)i * 50), recs.Select(x => x.GetProperty("x").GetInt64()));
+            long[] heap = recs.Select(x => x.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64()).ToArray();
+            for (int i = 2; i < heap.Length; i++)
+            {
+                Assert.True(heap[i] > heap[i - 1], "heap_used " + string.Join(",", heap));
+            }
+            Assert.True(heap[^1] - heap[0] > 5 * 50 * 4096 / 2);
+            JsonElement last = recs[^1];
+            Assert.Equal(350, last.GetProperty("probes")[0].GetProperty("size").GetInt64());
+            Assert.Contains("Leak.Cache::Add", last.GetProperty("coverage").GetProperty("items").EnumerateArray().Select(e => e.GetString()));
+            Assert.Equal("gc", last.GetProperty("purge").GetProperty("kind").GetString());
+            Assert.True(recs[0].GetProperty("values_pre_gc").TryGetProperty("dotnet.heap_used", out _));
+        }
+
+        [Fact]
+        public void An_entry_assembly_mismatch_writes_exactly_one_refusal_record()
+        {
+            string outFile = Temp("mismatch.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.Driver }, env: Proc.HookEnv("driver", "Shop", outFile));
+            Assert.True(r.Code == 0, r.Err);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Single(recs);
+            Assert.Equal("exit", recs[0].GetProperty("phase").GetString());
+            Assert.Equal(
+                "DLA_ENTRY_ASSEMBLY Shop does not match entry assembly DlaDriver: nothing measured",
+                recs[0].GetProperty("limitations")[0].GetString());
+            Assert.False(recs[0].TryGetProperty("values", out _));
+        }
+
+        [Fact]
+        public void Command_mode_writes_one_exit_record_with_x_from_DLA_ITER()
+        {
+            string outFile = Temp("command.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.Driver }, env: Proc.HookEnv("command", "DlaDriver", outFile, ("DLA_ITER", "9")));
+            Assert.True(r.Code == 0, r.Err);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Single(recs);
+            Assert.Equal("exit", recs[0].GetProperty("phase").GetString());
+            Assert.Equal(9, recs[0].GetProperty("x").GetInt64());
+            Assert.True(recs[0].GetProperty("gc_forced").GetBoolean());
+            Assert.True(recs[0].GetProperty("values").GetProperty("dotnet.heap_used").GetInt64() > 0);
+        }
+
+        [Fact]
+        public void Missing_diagnostic_tools_are_named_in_the_capture_note_with_the_install_hint()
+        {
+            string outFile = Temp("capture.jsonl");
+            string capDir = Temp("captures");
+            string tools = Temp("no-tools");
+            Directory.CreateDirectory(tools);
+            var r = Proc.Run("dotnet", new[] { apps.Driver },
+                env: Proc.HookEnv("driver", "DlaDriver", outFile,
+                    ("DLA_ROUNDS", "2"), ("DLA_WARMUP", "0"), ("DLA_STEP", "5"),
+                    ("DLA_CAPTURE", "histogram,heap,alloc"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", tools)));
+            Assert.True(r.Code == 0, r.Err);
+            List<JsonElement> recs = Proc.Records(outFile);
+            var notes = recs.SelectMany(x => x.TryGetProperty("captures", out JsonElement c) ? c.EnumerateArray() : Enumerable.Empty<JsonElement>()).ToList();
+            Assert.Contains(notes, n => n.GetProperty("kind").GetString() == "histogram" && n.GetProperty("error").GetString()!.Contains("dla install dotnet-diagnostics"));
+            Assert.Contains(notes, n => n.GetProperty("kind").GetString() == "heap" && n.GetProperty("error").GetString()!.Contains("dla install dotnet-diagnostics"));
+            // The allocation note comes once, at the last checkpoint, with no error and no size.
+            var alloc = notes.Where(n => n.GetProperty("kind").GetString() == "alloc").ToList();
+            Assert.Single(alloc);
+            Assert.False(alloc[0].TryGetProperty("error", out _));
+        }
+
+        [Fact]
+        public void A_v3_test_executable_gives_exit_code_1_with_a_failing_test_and_0_without()
+        {
+            var pass = Proc.Run("dotnet", new[] { apps.V3 });
+            Assert.Equal(0, pass.Code);
+            var fail = Proc.Run("dotnet", new[] { apps.V3 }, env: new Dictionary<string, string?> { ["DLA_APP_FAIL"] = "1" });
+            Assert.Equal(1, fail.Code);
+        }
+
+        [Fact]
+        public void The_v3_hook_runs_the_test_executable_again_every_round_and_counts_failed_units()
+        {
+            string outFile = Temp("v3.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.V3 },
+                env: Proc.HookEnv("testloop", "Xunit3App", outFile, ("DLA_ROUNDS", "3"), ("DLA_WARMUP", "1")));
+            Assert.Equal(0, r.Code);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Equal(4, recs.Count);
+            long[] heap = recs.Select(x => x.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64()).ToArray();
+            for (int i = 1; i < heap.Length; i++)
+            {
+                Assert.True(heap[i] > heap[i - 1] + 4 * 1024 * 1024, "heap_used " + string.Join(",", heap));
+            }
+            Assert.Equal(new long[] { 1, 2, 3, 4 }, recs.Select(x => x.GetProperty("x").GetInt64()).ToArray());
+            Assert.Contains("DLA-DOTNET summary: units=4 tests_run=20 aborted=0 skipped=0 failed_units=0 first_failure=none", r.Err);
+
+            string failFile = Temp("v3-fail.jsonl");
+            var f = Proc.Run("dotnet", new[] { apps.V3 },
+                env: Proc.HookEnv("testloop", "Xunit3App", failFile, ("DLA_ROUNDS", "2"), ("DLA_APP_FAIL", "1")));
+            Assert.Equal(0, f.Code);
+            Assert.Equal(2, Proc.Records(failFile).Count);
+            Assert.Matches(new Regex(@"DLA-DOTNET summary: units=2 tests_run=10 aborted=0 skipped=0 failed_units=2 first_failure=LeakTests\.Fifth"), f.Err);
+
+            var none = Proc.Run("dotnet", new[] { apps.V3 }, env: Proc.HookEnv("testloop", "Xunit3App", Temp("v3-none.jsonl")));
+            Assert.Equal(3, none.Code);
+            Assert.StartsWith("DLA-DOTNET cannot run", none.Err.TrimStart());
+        }
+
+        [Fact]
+        public void The_v2_loop_runs_the_suite_every_round_and_prints_the_summary_line()
+        {
+            string outFile = Temp("v2.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.Loop2 },
+                env: Proc.HookEnv("driver", "DlaDriver", outFile, ("DLA_TEST_ASSEMBLY", apps.Loop2Tests), ("DLA_ROUNDS", "3"), ("DLA_WARMUP", "1")));
+            Assert.Equal(0, r.Code);
+            List<JsonElement> recs = Proc.Records(outFile);
+            Assert.Equal(4, recs.Count);
+            Assert.All(recs, x => Assert.True(x.GetProperty("gc_forced").GetBoolean()));
+            long[] heap = recs.Select(x => x.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64()).ToArray();
+            for (int i = 1; i < heap.Length; i++)
+            {
+                Assert.True(heap[i] > heap[i - 1] + 4 * 1024 * 1024, "heap_used " + string.Join(",", heap));
+            }
+            Assert.Contains("DLA-DOTNET summary: units=4 tests_run=20 aborted=0 skipped=0 failed_units=0 first_failure=none", r.Err);
+
+            // A failing test makes the unit failed and the series is still written.
+            string failFile = Temp("v2-fail.jsonl");
+            var f = Proc.Run("dotnet", new[] { apps.Loop2, apps.Loop2Tests },
+                env: Proc.HookEnv("driver", "DlaDriver", failFile, ("DLA_ROUNDS", "2"), ("DLA_WARMUP", "0"), ("DLA_APP_FAIL", "1")));
+            Assert.Equal(0, f.Code);
+            Assert.Equal(2, Proc.Records(failFile).Count);
+            Assert.Contains("failed_units=2", f.Err);
+
+            // No test assembly: the loop cannot run.
+            var none = Proc.Run("dotnet", new[] { apps.Loop2 }, env: Proc.HookEnv("driver", "DlaDriver", Temp("v2-none.jsonl")));
+            Assert.Equal(3, none.Code);
+            Assert.Contains("DLA-DOTNET cannot run: no test assembly", none.Err);
+        }
+    }
+}

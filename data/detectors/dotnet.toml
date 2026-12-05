@@ -5,32 +5,4 @@
 
 # DLA-owned rules (backend "dla"), implemented in crates/dla-backends/src/dla_rules.
 
-[[detector]]
-id = "dla/dotnet-unbounded-collection"
-backend = "dla"
-rule = "dotnet-unbounded-collection"
-suggested_archetype = "L-COLLECT"
-verified = false
-precision_prior = 0.5
-default_enabled = true
-note = "A static Dictionary, List, Queue or similar that code adds to at run time and nothing removes from, clears or size-checks. Needs its fixture pair to pass before it is marked verified."
-
-[[detector]]
-id = "dla/dotnet-event-no-unsubscribe"
-backend = "dla"
-rule = "dotnet-event-no-unsubscribe"
-suggested_archetype = "L-REGISTER"
-verified = false
-precision_prior = 0.4
-default_enabled = true
-note = "A handler added with += to an event of a publisher that is not a local object, with no -= on the same event anywhere in the project. Needs its fixture pair to pass before it is marked verified."
-
-[[detector]]
-id = "dla/dotnet-timer-no-dispose"
-backend = "dla"
-rule = "dotnet-timer-no-dispose"
-suggested_archetype = "L-WORKER"
-verified = false
-precision_prior = 0.45
-default_enabled = true
-note = "A Timer or PeriodicTimer created into a field (or a field collection) with no Dispose or Close on it in the project. Needs its fixture pair to pass before it is marked verified."
+detector = []

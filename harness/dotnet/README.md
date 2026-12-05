@@ -1,12 +1,153 @@
 # .NET harness
 
-Placeholder. The agent, the helper, the driver and the xUnit loop are written step by step; this
-file is filled with the environment contract of the .NET harness when they are done.
+Targets .NET 8 and newer. The agent is one assembly, `DlaAgent`, that the runtime loads into the
+measured process; the driver and the xUnit v2 loop are small programs `dla harness gen` renders from
+templates; the helper reads dumps and traces. The record format and the variables common to every
+runtime are in `../README.md` ("Environment contract").
 
-Layout:
+| Path | Role |
+|---|---|
+| `agent/` | `DlaAgent.csproj` and the sources below. BCL only. |
+| `agent/StartupHook.cs` | The global `StartupHook` class (the runtime looks it up by that name) and `DlaAgent.Agent`: entry filter, modes, ticks, exit. |
+| `agent/Values.cs` | The figures of a checkpoint, the forced collection and the purge. The only copy of this code. |
+| `agent/Dump.cs` | Env helpers and the record writer (one JSON line per record). |
+| `agent/Probe.cs` | `DotnetStatic` and `DotnetClass` probes by reflection. |
+| `agent/Cover.cs` | Function coverage from the JIT events. |
+| `agent/Capture.cs` | Histogram and heap captures (runs the diagnostic tools against the own process). |
+| `agent/LoopHook.cs` | The xUnit v3 loop (`DLA_MODE=testloop`). |
+| `tools/` | `DlaDotnetTools` helper (`heap`, `alloc`): see the files in `tools/`. |
+| `driver/` | `DlaDriver.csproj.tmpl`, `DlaHarness.cs.tmpl`: the loop driver. |
+| `loop/xunit2/` | `DlaXUnit2Loop.csproj.tmpl`, `DlaXUnit2Loop.cs.tmpl`: the xUnit v2 loop. |
+| `tests/` | `dotnet test harness/dotnet/tests`: unit tests, the helper tests and process tests that build the driver, the v2 loop and a v3 test project from the templates and run them. `tests/apps/` holds the small apps (`holder`, `xunit2`, `xunit3`). |
 
-- `agent/`: the `DlaAgent` assembly (start-up hook and measurement code).
-- `tools/`: the `DlaDotnetTools` helper that reads dumps and traces.
-- `tests/`: xUnit tests of the two projects above (`dotnet test harness/dotnet/tests`).
-- `driver/`: the driver project and source templates (`*.tmpl`, not built on their own).
-- `loop/xunit2/`: the xUnit v2 loop templates (`*.tmpl`, not built on their own).
+## Environment of the agent
+
+The hook is loaded with `DOTNET_STARTUP_HOOKS=<abs path of DlaAgent.dll>` on the target process
+only (a global hook also loads into the SDK, MSBuild nodes and the compiler server). With an
+existing value, join with `:` on Unix and `;` on Windows. Run the target as `dotnet <app>.dll`,
+not `dotnet run`, so that no parent process loads the hook.
+
+| Variable | Meaning |
+|---|---|
+| `DLA_HARNESS_OUT` | the JSONL file; without it the agent does nothing |
+| `DLA_MODE` | `driver`, `command` (default) or `testloop` |
+| `DLA_ENTRY_ASSEMBLY` | the simple name of the assembly the process starts (compared ignoring case); a mismatch writes one `exit` record whose only content is the limitation `DLA_ENTRY_ASSEMBLY <a> does not match entry assembly <b>: nothing measured`; a missing value writes `DLA_ENTRY_ASSEMBLY is not set: nothing measured`. Tool processes (`dotnet`, `MSBuild`, `VBCSCompiler`, `testhost`, `vstest.console`, `dotnet-*`) are skipped without a record. |
+| `DLA_ITER` | command mode: copied into `x` of the exit record |
+| `DLA_TICK_MS` | period of `tick` records (no forced collection, no probes, no captures) |
+| `DLA_PURGE` | `gc`, `trim-native-heap` (Linux only; elsewhere the limitation `purge trim-native-heap not supported for dotnet on windows` or `... on macos`), anything else: `purge <name> not supported for dotnet` |
+| `DLA_HARNESS_PROBES` | `probes.json`; kinds `dotnet-static`, `dotnet-class` are read, `dotnet-instance` gets the error `not supported for dotnet: instance probes need a heap walk; use the heap capture`; other runtimes' kinds are ignored |
+| `DLA_PROJECT_ASSEMBLIES` | comma list of assembly names; turns on function coverage (`Ns.Type::Method`) |
+| `DLA_CAPTURE`, `DLA_CAPTURE_DIR`, `DLA_CAPTURE_DUMPS`, `DLA_WARMUP`, `DLA_ROUNDS` | captures, see below |
+| `DLA_DOTNET_TOOLS` | the directory of `dotnet-gcdump` and `dotnet-dump`; the helper is `<DLA_DOTNET_TOOLS>/../helper/DlaDotnetTools.dll` |
+| `DLA_DISK_FLOOR_MB`, `DLA_CAPTURE_DUMP_MAX_MB`, `DLA_CAPTURE_TIMEOUT_SECS` | heap dump guards (defaults 1024, none) and the time limit of one tool call (default 600) |
+| `DOTNET_ROLL_FORWARD` | set `LatestMajor` on the target (a `net8.0` app then runs on runtime 10 when both are installed); the agent sets it for the tools it starts unless it is set |
+
+Every record carries the limitation `dotnet runtime that ran: <FrameworkDescription>` once.
+
+### Modes
+
+- `driver`: the hook publishes two delegates in the AppDomain data and does not link to the driver:
+  `DlaAgent.Checkpoint` (`Action<long,bool>`: units done, last) and `DlaAgent.Limit` (`Action<string>`).
+  The driver (`DlaHarness`, the xUnit v2 loop) fetches them with `AppDomain.CurrentDomain.GetData`,
+  so it needs no reference to the agent. A checkpoint record is written on each call: forced
+  collection (compact the large object heap once, collect gen 2, wait for the finalizers, collect
+  again), `values_pre_gc` read before it, all series listed below, probes, coverage at
+  the first, second, fourth, eighth ... and last checkpoint, captures. A driver that wrote
+  checkpoints gets no exit record.
+- `command`: ticks and one `exit` record (forced collection, `x` = `DLA_ITER`) at `ProcessExit`.
+- `testloop`: `LoopHook` runs instead of `Main`, see "xUnit v3".
+
+### Series
+
+`dotnet.heap_used` (`GC.GetTotalMemory(false)` after the forced collection), `heap_size`,
+`heap_committed`, `heap_fragmented`, `gen0_size`, `gen1_size`, `gen2_size`, `loh_size`, `poh_size`
+(from `GC.GetGCMemoryInfo(GCKind.Any)`), `gc_count`, `gc_gen2_count`, `threads`,
+`threadpool_threads`, `timers`, `assemblies`, `alc_count`, `finalizer_pending`, `allocated_bytes`,
+`jit_methods`; on Linux also `os.rss`, `os.rss_anon`, `os.rss_file`, `os.rss_shmem`, `os.swap`,
+`os.vm_data`, `os.vm_hwm`, `os.threads` from `/proc/self/status`. `values_pre_gc`: `dotnet.heap_used`
+and (Linux) `os.rss`. `dotnet.type:<T>.count` is not written by the agent (dla derives it from the
+histogram capture).
+
+### Captures
+
+Files go to `<DLA_CAPTURE_DIR>/<pid>/` and are listed in `captures` of the record that took them:
+
+| File | Made by |
+|---|---|
+| `dotnet-<n>.types.txt` | `dotnet-gcdump collect -p <pid>` then `dotnet-gcdump report`, at every checkpoint |
+| `dotnet-<n>.heap.json` | `dotnet-dump collect -p <pid> --type Heap`, then the helper `heap`; the dump is deleted on every path and its size is `dump_bytes` of the entry. Taken at the checkpoints the JVM agent uses (end of warm-up, last, evenly spaced; `DLA_CAPTURE_DUMPS`, default 4). Skipped with `error` when `4 x heap x 1.2` exceeds the free disk minus `DLA_DISK_FLOOR_MB` or `DLA_CAPTURE_DUMP_MAX_MB`. |
+| `dotnet-<n>.alloc.json` | not written by the agent. The agent lists a note (kind `alloc`, no size) at the last checkpoint; dla runs the helper `alloc` on the trace after the process ends. |
+
+`<n>` is the checkpoint number. Missing tools give an `error` that names `dla install dotnet-diagnostics`.
+Half files end in `.tmp`.
+
+Command mode cannot take a dump or histogram at its end: the runtime closes its diagnostics port before
+the exit handlers run (observed on runtimes 8 and 10, Linux: `Unable to connect to Process`), so the
+capture notes of an exit record carry an error saying so. Captures work in driver mode, in the xUnit loops,
+and from outside (attach).
+
+Allocation stacks come from the runtime itself: `DOTNET_EnableEventPipe=1`,
+`DOTNET_EventPipeOutputPath=<dir>/dotnet-{pid}.nettrace`,
+`DOTNET_EventPipeConfig=Microsoft-Windows-DotNETRuntime:0x1:5` (add keyword `0x80000000000` on runtime 10).
+
+## Driver (`driver/`)
+
+`DlaHarness.cs.tmpl` (class `@@DLA_NAME@@`, placeholders `NAME`, `STEP`, `WARMUP`, `ROUNDS`,
+`REPEAT`) has two hooks, `setup` and `unit`, each followed by a stub that throws
+`NotImplementedException("DLA-HOOK <name> not filled")`. The rest is fixed: the loop over
+`DLA_WARMUP + DLA_ROUNDS` rounds of `DLA_STEP` units, `DLA_KEY_MODE` (`fresh` or `repeated` with
+`DLA_REPEAT`), the fit to `DLA_TIME_LIMIT_SECS`, and the helpers `Choice(key, slot, n)` and
+`On("caller"|"pool"|"shared"|"fresh", task)` (same as the Java driver). `DlaDriver.csproj.tmpl`
+(placeholders `TFM`, `NAME`, `PROJECT_REF`) has the assembly name `DlaDriver`, so the driver is run
+with `DLA_ENTRY_ASSEMBLY=DlaDriver`. The unit can use only the public API of the project (or reflection).
+
+## xUnit v2 loop (`loop/xunit2/`)
+
+`DlaXUnit2Loop.csproj.tmpl` and `.cs.tmpl` (placeholders `NAME`, `TFM`, `PROJECT_REF`, `STEP`,
+`WARMUP`, `ROUNDS`; no hooks). The project references `xunit.runner.utility` 2.9.3 and the test
+project. Render with `NAME=DlaDriver`: the class name and the assembly name are both `@@DLA_NAME@@`
+and the entry filter wants `DlaDriver`. The test dll is `DLA_TEST_ASSEMBLY` or the first argument.
+One unit is one run of the whole suite (`AssemblyRunner.WithoutAppDomain`); a round is `DLA_STEP`
+units; a checkpoint follows each round (`DLA_MODE=driver`). Last stderr line:
+`DLA-DOTNET summary: units=<n> tests_run=<n> aborted=<n> skipped=<n> failed_units=<n> first_failure=<text>`.
+Exit codes: 0 series written (a run with failing tests still counts), 2 no test passed, 3 cannot run
+(the reason is the first stderr line that starts with `DLA-DOTNET`: no test assembly, file missing,
+no test found).
+
+## xUnit v3 (`agent/LoopHook.cs`)
+
+A v3 test project is its own executable and the framework tests the entry assembly, so a separate
+driver finds no tests. Run the test exe with the hook:
+
+```
+DOTNET_STARTUP_HOOKS=<DlaAgent.dll> DLA_MODE=testloop DLA_ENTRY_ASSEMBLY=<test AssemblyName> \
+  DLA_HARNESS_OUT=... DLA_ROUNDS=<n> [DLA_WARMUP=<w>] [DLA_STEP=<s>] dotnet <test>.dll
+```
+
+`DLA_ROUNDS` is required (`DLA-DOTNET cannot run: DLA_ROUNDS is not set`, exit 3). The hook calls
+the exe's entry point (return types `void`, `int`, `Task`, `Task<int>`) `DLA_STEP` times per round
+for `DLA_WARMUP + DLA_ROUNDS` rounds, takes a checkpoint after each, prints the same summary line
+and ends with `Environment.Exit`. Counts come from the framework's own summary line
+(`Total: .., Errors: .., Failed: .., Skipped: .., Not Run: ..`); if it is missing, a zero exit code
+counts as a passing run.
+
+## Recorded answers
+
+- **S5, `{pid}` in `DOTNET_EventPipeOutputPath`.** The runtime substitutes it. Linux, runtime 8.0.34 and
+  10.0.15: `r8-{pid}.nettrace` became `r8-3108.nettrace`, `r10-{pid}.nettrace` became `r10-3118.nettrace`,
+  with the hook loaded too. No rename at exit is needed on Linux. macOS and Windows were not run.
+- **S7, exit code of an xUnit v3 test exe (4.0.4) with a failing test.** 1 (0 with all tests passing),
+  on runtime 8.0.34. The entry point does not call `Environment.Exit`: it returns the code, so
+  re-invocation works. `LoopHook` counts a non-zero return, a reported failure or an exception as a
+  failed unit (`failed_units`), keeps the series and exits 0 while some test passed in some unit; exit 2
+  when no test passed; exit 3 when it cannot run. An exception thrown by the entry point is counted in
+  `aborted` too.
+- **C8, `Timer.ActiveCount`.** It compiles for `net8.0` and works (0, 2 after two timers, 1 after one
+  dispose) on runtime 8 and 10. The column `dotnet.timers` stays.
+- **Runtime that ran.** `DOTNET_ROLL_FORWARD=LatestMajor` moved a `net8.0` app to runtime 10.0.15 here;
+  without it, 8.0.34. The record says which in its limitations.
+
+## Not checked
+
+macOS and Windows: the code paths (`.exe` suffix on the tools, `purge` limitation, no `os.*`) are
+written but not run. Runtime 9 was not run.

@@ -31,15 +31,6 @@ const UNVERIFIED: &[(&str, &str)] = &[
     ("errorprone/ThreadLocalUsage", "ThreadLocalUsage"),
     ("errorprone/ClassCanBeStatic", "ClassCanBeStatic"),
     ("ruff/SIM115", "SIM115"),
-    (
-        "dla/dotnet-unbounded-collection",
-        "dotnet-unbounded-collection",
-    ),
-    (
-        "dla/dotnet-event-no-unsubscribe",
-        "dotnet-event-no-unsubscribe",
-    ),
-    ("dla/dotnet-timer-no-dispose", "dotnet-timer-no-dispose"),
 ];
 
 fn root() -> PathBuf {

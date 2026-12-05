@@ -143,22 +143,6 @@ fn split_callee(f: Node<'_>, src: &str) -> (String, String) {
                 .map(|o| txt(o, src).to_owned())
                 .unwrap_or_default(),
         ),
-        "member_access_expression" => (
-            f.child_by_field_name("expression")
-                .map(|o| txt(o, src).to_owned())
-                .unwrap_or_default(),
-            f.child_by_field_name("name")
-                .map(|o| last_token(&strip_groups(txt(o, src))))
-                .unwrap_or_default(),
-        ),
-        "conditional_access_expression" => {
-            // `a?.b.Dispose()`: the receiver is everything before the last segment.
-            let full = txt(f, src).replace('?', "");
-            match full.rsplit_once('.') {
-                Some((a, b)) => (a.trim().to_owned(), last_token(&strip_groups(b))),
-                None => (String::new(), full),
-            }
-        }
         "selector_expression" => (
             f.child_by_field_name("operand")
                 .map(|o| txt(o, src).to_owned())
@@ -232,20 +216,6 @@ fn kotlin_args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
     out
 }
 
-/// Arguments of a C# call: each `argument` node is unwrapped to its expression.
-fn csharp_args<'t>(list: Node<'t>) -> Vec<Node<'t>> {
-    named_children(list)
-        .into_iter()
-        .map(|a| {
-            if a.kind() == "argument" {
-                named_children(a).last().copied().unwrap_or(a)
-            } else {
-                a
-            }
-        })
-        .collect()
-}
-
 /// Every call expression of a file, normalised.
 pub fn calls<'t>(file: &'t SrcFile, root: Node<'t>) -> Vec<CallSite<'t>> {
     let src = file.text.as_str();
@@ -294,22 +264,6 @@ pub fn calls<'t>(file: &'t SrcFile, root: Node<'t>) -> Vec<CallSite<'t>> {
             let args = n
                 .child_by_field_name("arguments")
                 .map(named_children)
-                .unwrap_or_default();
-            out.push(CallSite {
-                node: n,
-                recv,
-                name,
-                args,
-            });
-        }
-        (Lang::CSharp, "invocation_expression") => {
-            let Some(f) = n.child_by_field_name("function") else {
-                return;
-            };
-            let (recv, name) = split_callee(f, src);
-            let args = n
-                .child_by_field_name("arguments")
-                .map(csharp_args)
                 .unwrap_or_default();
             out.push(CallSite {
                 node: n,
@@ -420,7 +374,6 @@ impl UseIndex {
                             | "callable_reference"
                             | "selector_expression"
                             | "field_expression"
-                            | "member_access_expression"
                     ) {
                         *counts.entry(last_token(txt(*a, &f.text))).or_default() += 1;
                     }
@@ -430,18 +383,13 @@ impl UseIndex {
         Self { counts }
     }
 
-    /// Records one more reference to `name` (a method used as an event handler, say).
-    pub fn note_use(&mut self, name: &str) {
-        *self.counts.entry(name.to_owned()).or_default() += 1;
-    }
-
     /// How many call sites or callback references name `name`.
     pub fn uses(&self, name: &str) -> usize {
         self.counts.get(name).copied().unwrap_or(0)
     }
 }
 
-const LIFECYCLE_NAMES: [&str; 16] = [
+const LIFECYCLE_NAMES: [&str; 14] = [
     "close",
     "destroy",
     "shutdown",
@@ -456,12 +404,9 @@ const LIFECYCLE_NAMES: [&str; 16] = [
     "__del__",
     "onDestroy",
     "Dispose",
-    "DisposeAsync",
-    "Finalize",
 ];
 
-const NAMED_FN_KINDS: [&str; 7] = [
-    "local_function_statement",
+const NAMED_FN_KINDS: [&str; 6] = [
     "method_declaration",
     "function_declaration",
     "function_definition",
@@ -501,7 +446,6 @@ pub fn removal_is_live(file: &SrcFile, n: Node<'_>, uses: &UseIndex) -> bool {
                 )
             });
         if kind == "constructor_declaration"
-            || kind == "destructor_declaration"
             || kind == "secondary_constructor"
             || INIT_LIKE.contains(&kind)
         {
@@ -522,20 +466,8 @@ pub fn removal_is_live(file: &SrcFile, n: Node<'_>, uses: &UseIndex) -> bool {
                 })
             };
             let Some(name) = name else { return true };
-            if LIFECYCLE_NAMES.contains(&name.as_str()) || name == "main" || name == "Main" {
+            if LIFECYCLE_NAMES.contains(&name.as_str()) || name == "main" {
                 return true;
-            }
-            // C#: attribute lists (routes, test hooks) and overrides are driven from outside.
-            if file.lang == Lang::CSharp {
-                let attr = named_children(p)
-                    .iter()
-                    .any(|c| c.kind() == "attribute_list");
-                let over = named_children(p)
-                    .iter()
-                    .any(|c| c.kind() == "modifier" && txt(*c, src) == "override");
-                if attr || over {
-                    return true;
-                }
             }
             // Annotated (Java, Kotlin) or decorated (Python) functions are driven by a framework.
             let head = txt(p, src).split(['{', '\n']).next().unwrap_or("");

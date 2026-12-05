@@ -72,51 +72,6 @@ fn exists(tree: &Tree, root: &str, name: &str) -> bool {
     tree.files.contains(&rel)
 }
 
-/// The .NET build: `dotnet build -c Release`, with the NuGet cache and the CLI home in
-/// scratch and no build servers left behind. `DOTNET_ROOT` is never set: it would hide the
-/// installed SDK. When the build directory holds more than one project or solution file the
-/// command needs a target: the one solution file, or a refusal that says why.
-fn dotnet_plan(tree: &Tree, root: &str, scratch: &Path) -> Result<Plan, String> {
-    let in_root = |rel: &str| rel.rsplit_once('/').map_or("", |(d, _)| d) == root;
-    let with_ext = |exts: &[&str]| -> Vec<&str> {
-        tree.files
-            .iter()
-            .filter(|f| in_root(f))
-            .map(|f| f.rsplit('/').next().unwrap_or(f))
-            .filter(|n| {
-                n.rsplit_once('.')
-                    .is_some_and(|(_, e)| exts.contains(&e.to_ascii_lowercase().as_str()))
-            })
-            .collect()
-    };
-    let solutions = with_ext(&["sln", "slnx"]);
-    let projects = with_ext(&["csproj"]);
-    let mut p = Plan::new("dotnet", &["build", "-c", "Release"]);
-    if solutions.len() + projects.len() > 1 {
-        match solutions.as_slice() {
-            [one] => p.args.push((*one).to_owned()),
-            _ => {
-                return Err(
-                    "the build directory holds more than one project or solution file; name the one to build"
-                        .into(),
-                );
-            }
-        }
-    }
-    p.env.push(("NUGET_PACKAGES".into(), sub(scratch, "nuget")));
-    p.env
-        .push(("DOTNET_CLI_HOME".into(), sub(scratch, "dotnet-home")));
-    for (k, v) in [
-        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
-        ("DOTNET_NOLOGO", "1"),
-        ("MSBUILDDISABLENODEREUSE", "1"),
-        ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"),
-    ] {
-        p.env.push((k.into(), v.into()));
-    }
-    Ok(p)
-}
-
 /// Picks the build command for a detected runtime, or the reason there is none.
 pub fn plan(tree: &Tree, d: &Detected, scratch: &Path) -> Result<Plan, String> {
     let root = d.root.as_str();
@@ -155,7 +110,10 @@ pub fn plan(tree: &Tree, d: &Detected, scratch: &Path) -> Result<Plan, String> {
                 .push(("CARGO_TARGET_DIR".into(), sub(scratch, "cargo-target")));
             Ok(p)
         }
-        Runtime::Dotnet => dotnet_plan(tree, root, scratch),
+        Runtime::Dotnet => Err(format!(
+            "{} the dotnet build plan is not written yet",
+            dla_core::runtime::DOTNET_PENDING_MARKER
+        )),
         Runtime::Node => {
             let pkg = if root.is_empty() {
                 "package.json".to_owned()
@@ -545,23 +503,6 @@ mod tests {
         );
         let (_d, t, det) = proj(&[("Makefile", "all:\n"), ("a.c", "")]);
         assert_eq!(plan(&t, &det[0], scratch).unwrap().line(), "make");
-        let (_d, t, det) = proj(&[("App.csproj", ""), ("Program.cs", "")]);
-        let p = plan(&t, &det[0], scratch).unwrap();
-        assert_eq!(p.line(), "dotnet build -c Release");
-        let mut want = vec![
-            ("NUGET_PACKAGES".to_owned(), under("nuget")),
-            ("DOTNET_CLI_HOME".to_owned(), under("dotnet-home")),
-        ];
-        for (k, v) in [
-            ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
-            ("DOTNET_NOLOGO", "1"),
-            ("MSBUILDDISABLENODEREUSE", "1"),
-            ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"),
-        ] {
-            want.push((k.to_owned(), v.to_owned()));
-        }
-        assert_eq!(p.env, want);
-        assert!(p.env.iter().all(|(k, _)| k != "DOTNET_ROOT"));
         let (_d, t, det) = proj(&[("package.json", r#"{"scripts":{"build":"tsc"}}"#)]);
         assert_eq!(plan(&t, &det[0], scratch).unwrap().line(), "npm run build");
         let (_d, t, det) = proj(&[("package.json", r#"{"scripts":{"test":"x"}}"#)]);
@@ -573,29 +514,6 @@ mod tests {
                 .starts_with(&format!("{} -m compileall", python_program()))
         );
         assert!(p.env[0].1.starts_with("/tmp/s"));
-    }
-
-    #[test]
-    fn the_dotnet_plan_names_the_solution_when_the_directory_holds_several_files() {
-        let scratch = Path::new("/tmp/s");
-        let (_d, t, det) = proj(&[("All.sln", ""), ("A.csproj", ""), ("a.cs", "")]);
-        assert_eq!(
-            plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release All.sln"
-        );
-        let (_d, t, det) = proj(&[("All.slnx", ""), ("a.cs", "")]);
-        assert_eq!(
-            plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release"
-        );
-        let (_d, t, det) = proj(&[("A.csproj", ""), ("B.csproj", ""), ("a.cs", "")]);
-        assert!(plan(&t, &det[0], scratch).unwrap_err().contains("more than one"));
-        let (_d, t, det) = proj(&[("src/App/App.csproj", ""), ("src/App/a.cs", "")]);
-        assert_eq!(det[0].root, "src/App");
-        assert_eq!(
-            plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release"
-        );
     }
 
     #[test]

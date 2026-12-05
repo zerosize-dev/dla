@@ -1,17 +1,230 @@
-// TEMPLATE: not a standalone source. `dla harness gen --dotnet-test` fills the
-// placeholders.
+// TEMPLATE: not a standalone source. `dla harness gen --dotnet-test` fills the placeholders.
 //
-// DLA loop over the project's own xUnit v2 tests: one process, the tests run again every round,
-// one checkpoint record per round. There is nothing to fill in.
-// Defaults baked in at generation: step @@DLA_STEP@@, warm-up @@DLA_WARMUP@@, rounds @@DLA_ROUNDS@@.
+// DLA loop over the project's own xUnit v2 tests: one process, the whole suite runs again every
+// round, one checkpoint record per round (x = runs of the suite completed). There is nothing to
+// fill in.
+//
+// The test assembly is the file named by DLA_TEST_ASSEMBLY, or else the first argument. Rounds:
+// DLA_WARMUP warm-up rounds, then DLA_ROUNDS measured rounds of DLA_STEP runs of the suite each
+// (the defaults are baked in at generation: step @@DLA_STEP@@, warm-up @@DLA_WARMUP@@, rounds
+// @@DLA_ROUNDS@@). The DLA agent (DOTNET_STARTUP_HOOKS, DLA_MODE=driver) takes the measurements.
+//
+// Exit codes: 0 the series was written (a run with failing tests is still counted), 2 no test
+// passed in any run, 3 the loop cannot run. The reason of a 3 is a line that starts with
+// DLA-DOTNET on stderr, and the counts are one last line: "DLA-DOTNET summary: units=..".
 
 using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using Xunit.Runners;
 
 public static class @@DLA_NAME@@
 {
+    private static readonly double LimitSecs = DoubleEnv("DLA_TIME_LIMIT_SECS");
+    private const int MinStep = 1;
+    private static int step;
+    private static int units;
+    private static readonly Stopwatch LoopClock = new Stopwatch();
+
+    private static void Say(string text)
+    {
+        Console.Error.WriteLine("DLA-DOTNET " + text);
+    }
+
+    private static void Limit(string text)
+    {
+        Action<string> limit = AppDomain.CurrentDomain.GetData("DlaAgent.Limit") as Action<string>;
+        if (limit != null)
+        {
+            limit(text);
+        }
+    }
+
+    private static void Checkpoint(long x, bool last)
+    {
+        Action<long, bool> checkpoint = AppDomain.CurrentDomain.GetData("DlaAgent.Checkpoint") as Action<long, bool>;
+        if (checkpoint != null)
+        {
+            checkpoint(x, last);
+        }
+    }
+
+    private static string OneLine(string text)
+    {
+        string t = string.Join(" ", (text ?? "").Split(new[] { '\r', '\n', '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries));
+        return t.Length <= 200 ? t : t.Substring(0, 197) + "...";
+    }
+
+    /// <summary>The counts of one run of the suite.</summary>
+    private sealed class Tally
+    {
+        public int Passed;
+        public int Failed;
+        public int Skipped;
+        public int Errors;
+        public string FirstFailure;
+    }
+
+    private static Tally RunSuite(string assemblyPath)
+    {
+        Tally t = new Tally();
+        using (ManualResetEventSlim finished = new ManualResetEventSlim(false))
+        using (AssemblyRunner runner = AssemblyRunner.WithoutAppDomain(assemblyPath))
+        {
+            runner.OnTestPassed = info => Interlocked.Increment(ref t.Passed);
+            runner.OnTestSkipped = info => Interlocked.Increment(ref t.Skipped);
+            runner.OnTestFailed = info =>
+            {
+                Interlocked.Increment(ref t.Failed);
+                if (t.FirstFailure == null)
+                {
+                    t.FirstFailure = OneLine(info.TestDisplayName + ": " + info.ExceptionMessage);
+                }
+            };
+            runner.OnErrorMessage = info =>
+            {
+                Interlocked.Increment(ref t.Errors);
+                if (t.FirstFailure == null)
+                {
+                    t.FirstFailure = OneLine(info.MesssageType + ": " + info.ExceptionMessage);
+                }
+            };
+            runner.OnExecutionComplete = info => finished.Set();
+            runner.Start();
+            finished.Wait();
+        }
+        return t;
+    }
+
+    /// <summary>Lowers the step when the runs left would not fit the time limit (margin 15 percent and 5 seconds).</summary>
+    private static void Fit(int round, int total)
+    {
+        if (!(LimitSecs > 0) || units == 0)
+        {
+            return;
+        }
+        int left = total - round;
+        double perUnit = LoopClock.Elapsed.TotalSeconds / units;
+        double uptime = (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds;
+        double budget = LimitSecs * 0.85 - 5 - uptime;
+        double need = perUnit * (double)step * (left + 0);
+        if (need <= budget)
+        {
+            return;
+        }
+        int lowered = Math.Max(MinStep, Math.Min(step, (int)(budget / perUnit) / Math.Max(1, left)));
+        if (lowered < step)
+        {
+            Limit(string.Format(CultureInfo.InvariantCulture,
+                "the loop lowered its step from {0} to {1} runs of the suite per round after round {2}: one run takes {3:F1} ms and the {4} s time limit would cut the process (the x axis is still the cumulative run count)",
+                step, lowered, round, perUnit * 1000, LimitSecs));
+            step = lowered;
+        }
+    }
+
     public static int Main(string[] args)
     {
-        Console.Error.WriteLine("not supported for dotnet: the xUnit v2 loop is not written yet");
-        return 2;
+        int code;
+        try
+        {
+            code = Run(args);
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine(e);
+            Say("cannot run: " + OneLine(e.GetType().Name + ": " + e.Message));
+            code = 3;
+        }
+        Console.Out.Flush();
+        Console.Error.Flush();
+        Environment.Exit(code);
+        return code;
+    }
+
+    private static int Run(string[] args)
+    {
+        string path = Environment.GetEnvironmentVariable("DLA_TEST_ASSEMBLY");
+        if (string.IsNullOrWhiteSpace(path) && args.Length > 0)
+        {
+            path = args[0];
+        }
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            Say("cannot run: no test assembly (set DLA_TEST_ASSEMBLY to the test project's dll)");
+            return 3;
+        }
+        path = Path.GetFullPath(path);
+        if (!File.Exists(path))
+        {
+            Say("cannot run: the test assembly " + path + " does not exist");
+            return 3;
+        }
+        if (AppDomain.CurrentDomain.GetData("DlaAgent.Checkpoint") == null)
+        {
+            Console.Error.WriteLine("DLA loop: the DLA agent is not loaded (DOTNET_STARTUP_HOOKS, DLA_MODE=driver, DLA_ENTRY_ASSEMBLY=DlaDriver, DLA_HARNESS_OUT): no records are written");
+        }
+        int stepDefault = Math.Max(1, IntEnv("DLA_STEP", @@DLA_STEP@@));
+        int warmup = IntEnv("DLA_WARMUP", @@DLA_WARMUP@@);
+        int rounds = IntEnv("DLA_ROUNDS", @@DLA_ROUNDS@@);
+        int total = warmup + rounds;
+
+        step = stepDefault;
+        units = 0;
+        long testsRun = 0, passedTests = 0, skipped = 0, aborted = 0, failedUnits = 0;
+        string firstFailure = null;
+        LoopClock.Restart();
+        for (int round = 1; round <= total; round++)
+        {
+            for (int k = 0; k < step; k++)
+            {
+                Tally t = RunSuite(path);
+                units++;
+                testsRun += t.Passed + t.Failed;
+                passedTests += t.Passed;
+                skipped += t.Skipped;
+                if (t.Errors > 0)
+                {
+                    aborted++;
+                }
+                if (t.Failed > 0 || t.Errors > 0)
+                {
+                    failedUnits++;
+                    if (firstFailure == null)
+                    {
+                        firstFailure = t.FirstFailure ?? "a run failed";
+                    }
+                }
+                if (units == 1 && t.Passed + t.Failed + t.Skipped == 0 && t.Errors == 0)
+                {
+                    Say("cannot run: no test found in " + path);
+                    return 3;
+                }
+            }
+            Checkpoint(units, round == total);
+            if (round < total)
+            {
+                Fit(round, total);
+            }
+        }
+        Console.Error.WriteLine(
+            "DLA-DOTNET summary: units=" + units + " tests_run=" + testsRun + " aborted=" + aborted +
+            " skipped=" + skipped + " failed_units=" + failedUnits + " first_failure=" + (firstFailure ?? "none"));
+        return passedTests == 0 ? 2 : 0;
+    }
+
+    private static double DoubleEnv(string name)
+    {
+        string v = Environment.GetEnvironmentVariable(name);
+        double d;
+        return !string.IsNullOrEmpty(v) && double.TryParse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
+    }
+
+    private static int IntEnv(string name, int fallback)
+    {
+        string v = Environment.GetEnvironmentVariable(name);
+        int n;
+        return !string.IsNullOrEmpty(v) && int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) ? n : fallback;
     }
 }

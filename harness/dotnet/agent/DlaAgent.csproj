@@ -12,4 +12,8 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="DlaDotnet.Tests" />
+  </ItemGroup>
+
 </Project>
