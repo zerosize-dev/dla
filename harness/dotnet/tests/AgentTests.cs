@@ -415,3 +415,38 @@ namespace DlaDotnet.Tests
         }
     }
 }
+
+namespace DlaDotnet.Tests
+{
+    public class SamplerTests
+    {
+        [Fact]
+        public void The_floor_envelope_ignores_a_transient_high_and_interpolates_at_the_reading_time()
+        {
+            double[] ts = { 10, 20, 30, 40 };
+            double[] ys = { 100, 900, 120, 140 };
+            double v = DlaAgent.Sampler.EnvelopeAt(ts, ys, 25, out string how);
+            // The envelope is 100, 120, 120, 140: halfway between the second and third points.
+            Assert.Equal(120, v);
+            Assert.Equal("interpolated", how);
+            Assert.Equal(100, DlaAgent.Sampler.EnvelopeAt(ts, ys, 5, out _));
+        }
+
+        [Fact]
+        public void After_the_last_sample_the_envelope_continues_the_floor_or_stays_at_the_last_reading()
+        {
+            double[] ts = { 10, 20, 30, 40 };
+            double[] ys = { 100, 200, 300, 400 };
+            double v = DlaAgent.Sampler.EnvelopeAt(ts, ys, 50, out string how);
+            Assert.Equal("extrapolated", how);
+            Assert.Equal(500, v, 6);
+            // Past four times the last sample there is no continuation.
+            double last = DlaAgent.Sampler.EnvelopeAt(ts, ys, 500, out string how2);
+            Assert.Equal("last", how2);
+            Assert.Equal(400, last);
+            // A falling floor is never continued downward.
+            double[] flat = { 400, 400, 400, 400 };
+            Assert.Equal(400, DlaAgent.Sampler.EnvelopeAt(ts, flat, 50, out _));
+        }
+    }
+}

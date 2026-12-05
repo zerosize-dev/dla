@@ -5,7 +5,9 @@ use std::{fs, path::Path};
 use dla_core::{
     Finding, FindingId, Ledger,
     error::codes,
-    series::{SeriesFile, SeriesRegion, SeriesSourceKind, numbered},
+    series::{
+        IN_RUN_LIVE_HEAP_COLUMNS, SeriesFile, SeriesRegion, SeriesSourceKind, in_run_base, numbered,
+    },
     trend::{TREND_DIR, TrendReport},
 };
 use dla_stats::GateVerdict;
@@ -142,33 +144,30 @@ pub fn latest_trend(run_dir: &Path, harness: &str) -> Option<TrendReport> {
     any
 }
 
-/// The Go heap column read while the workload ran (command mode). The exit-time `go.heap_live`
-/// is read after `main` returned, so state owned by locals of the workload is gone from it.
-const GO_IN_RUN: &str = "go.heap_live.in_run";
-
 /// The least share of the in-run column's rise the exit column must show to lead beside it.
 const EXIT_SHARE: f64 = 0.1;
 
-/// Whether `go.heap_live.in_run` decides for a heap finding: `trend` passed it through the gate,
-/// and the exit column `go.heap_live` either did not pass or rose by less than [`EXIT_SHARE`] of
+/// Whether the in-run live heap column `in_run` (`go.heap_live.in_run`, `dotnet.heap_used.in_run`:
+/// the heap read while the workload ran, command mode) decides for a heap finding: `trend`
+/// passed it through the gate, and its exit column (the name without `.in_run`) either did not pass or rose by less than [`EXIT_SHARE`] of
 /// what the in-run column rose by. An exit column can pass the gate on a few hundred bytes of
 /// its own while the state the finding holds is gone at exit; a rise of that size says nothing
 /// about the finding.
-fn in_run_leads(trend: &TrendReport) -> bool {
+fn in_run_leads(trend: &TrendReport, in_run: &str) -> bool {
     let passed = |n: &str| {
         trend
             .columns
             .iter()
             .find(|c| c.name == n && c.gate == GateVerdict::Pass)
     };
-    let Some(in_run) = passed(GO_IN_RUN) else {
+    let (Some(base), Some(in_run)) = (in_run_base(in_run), passed(in_run)) else {
         return false;
     };
-    passed("go.heap_live").is_none_or(|exit| exit.rise < in_run.rise * EXIT_SHARE)
+    passed(base).is_none_or(|exit| exit.rise < in_run.rise * EXIT_SHARE)
 }
 
-/// The column a region is summarized by in `series`. Of the heap columns, `go.heap_live.in_run`
-/// leads when [`in_run_leads`] says so: where the exit column `go.heap_live` passed too and
+/// The column a region is summarized by in `series`. Of the heap columns, the in-run one
+/// ([`IN_RUN_LIVE_HEAP_COLUMNS`]) leads when [`in_run_leads`] says so: where the exit column passed too and
 /// carries a real share of the growth, the state survives the exit and the exact exit reading
 /// decides (the in-run one is a floor over a few samples, the noisier of the two); where only
 /// the in-run column grows, the exit column is flat for a reason that has nothing to do with
@@ -179,10 +178,12 @@ fn region_primary(
     trend: Option<&TrendReport>,
 ) -> &'static str {
     if region == Some(SeriesRegion::Heap)
-        && series.column_index(GO_IN_RUN).is_some()
-        && trend.is_some_and(in_run_leads)
+        && let Some(t) = trend
+        && let Some(c) = IN_RUN_LIVE_HEAP_COLUMNS
+            .into_iter()
+            .find(|c| series.column_index(c).is_some() && in_run_leads(t, c))
     {
-        return GO_IN_RUN;
+        return c;
     }
     let lists: &[&str] = match region {
         Some(SeriesRegion::Heap) => &dla_core::trend::LIVE_HEAP_COLUMNS,
@@ -428,7 +429,7 @@ pub fn pick_in(
             let name = region_primary(series, region, trend);
             p.primary = Some(name.to_owned());
             p.voting.push(name.to_owned());
-            p.basis = if name == GO_IN_RUN {
+            p.basis = if IN_RUN_LIVE_HEAP_COLUMNS.contains(&name) {
                 format!("the primary column of the region of {root}, the in-run reading")
             } else {
                 format!("the primary column of the region of {root}")
@@ -800,6 +801,43 @@ mod tests {
         let t = trend(&["go.heap_live.in_run"]);
         let p = pick(&s, &ledger, Some(&non_heap_finding()), &[], Some(&t), "H1").unwrap();
         assert_eq!(p.primary.as_deref(), Some("go.goroutines"));
+    }
+
+    #[test]
+    fn the_dotnet_in_run_heap_column_leads_like_the_go_one() {
+        let s = series_of(&["dotnet.heap_used", "dotnet.heap_used.in_run", "os.rss"]);
+        let ledger = Ledger::from_text("").unwrap();
+        let only = trend(&["dotnet.heap_used.in_run"]);
+        let p = pick(&s, &ledger, Some(&heap_finding()), &[], Some(&only), "H1").unwrap();
+        assert_eq!(p.primary.as_deref(), Some("dotnet.heap_used.in_run"));
+        assert!(p.basis.contains("in-run"), "{}", p.basis);
+        // Both passed with a real exit share: the exit column decides.
+        let both = trend(&["dotnet.heap_used", "dotnet.heap_used.in_run"]);
+        let p = pick(&s, &ledger, Some(&heap_finding()), &[], Some(&both), "H1").unwrap();
+        assert_eq!(
+            p.primary.as_deref(),
+            Some("dotnet.heap_used"),
+            "{}",
+            p.basis
+        );
+        // A token rise at exit beside a large in-run rise: the in-run column decides.
+        let mut token = trend(&["dotnet.heap_used", "dotnet.heap_used.in_run"]);
+        token.columns[0].rise = 1500.0;
+        token.columns[1].rise = 5.0e7;
+        let p = pick(&s, &ledger, Some(&heap_finding()), &[], Some(&token), "H1").unwrap();
+        assert_eq!(p.primary.as_deref(), Some("dotnet.heap_used.in_run"));
+        // No in-run column in the series: the exit column stays.
+        let plain = series_of(&["dotnet.heap_used", "os.rss"]);
+        let p = pick(
+            &plain,
+            &ledger,
+            Some(&heap_finding()),
+            &[],
+            Some(&only),
+            "H1",
+        )
+        .unwrap();
+        assert_eq!(p.primary.as_deref(), Some("dotnet.heap_used"));
     }
 
     #[test]

@@ -13,6 +13,8 @@ namespace DlaDotnetTools
     {
         public const int TopClasses = 25;
         public const int TopHolders = 20;
+        public const int MaxVia = 5;
+        public const long ViaMinBytes = 64 << 10;
         public const int MaxPath = 12;
         public const int FanOut = 16;
         public const int DefaultMaxObjects = 5_000_000;
@@ -28,6 +30,15 @@ namespace DlaDotnetTools
             public string? Field;
             public List<ulong> Targets = new();
         }
+
+        private static bool Within(string owner, string module) =>
+            owner.StartsWith(module, StringComparison.Ordinal) && (owner.Length == module.Length || owner[module.Length] == '.');
+
+        /// <summary>A type of the measurement itself (the agent, the driver, the xUnit loop).</summary>
+        private static bool IsOwnType(string owner) => Within(owner, "DlaAgent") || Within(owner, "DlaHarness") || Within(owner, "Xunit");
+
+        /// <summary>A type of the runtime's own libraries.</summary>
+        private static bool IsRuntimeType(string owner) => Within(owner, "System") || Within(owner, "Microsoft") || Within(owner, "Internal") || Within(owner, "Interop");
 
         public static byte[] Run(Options o)
         {
@@ -223,6 +234,7 @@ namespace DlaDotnetTools
             }
             int staticSynCount = syns.Count;
 
+            summary.StackWalk = CheckStackWalk(rt);
             var rootsByKind = new SortedDictionary<string, long>(StringComparer.Ordinal);
             var otherRoots = new List<(string Key, string Kind, string Owner, ulong Target, bool Thread)>();
             long gcRoots = 0;
@@ -315,11 +327,18 @@ namespace DlaDotnetTools
             }
             edgeAddr = new List<ulong>();
 
-            // Which objects the statics reach, so stack and handle roots that add nothing are dropped.
+            // Which objects the project's statics reach, so stack and handle roots that add nothing are dropped. The
+            // statics of the runtime and of the measurement do not count: a stack local that only the runtime's
+            // own table also reaches (a scheduler that every pending timer's callback names) is still a root.
             var seen = new bool[n];
             var queue = new Stack<int>();
-            foreach (List<int> row in rowsSyn)
+            for (int si = 0; si < rowsSyn.Count && si < syns.Count; si++)
             {
+                if (IsOwnType(syns[si].Owner) || IsRuntimeType(syns[si].Owner))
+                {
+                    continue;
+                }
+                List<int> row = rowsSyn[si];
                 foreach (int t in row)
                 {
                     if (!seen[t])
@@ -558,6 +577,393 @@ namespace DlaDotnetTools
                 summary.Holders.Add(h);
             }
 
+            // Via holders: sets that no project static dominates (they hang from a thread or stack root, a handle or
+            // finalizer root, a runtime static, a static of the measurement itself, or from several roots at once).
+            // Each member is attributed to the first field edge on its shortest path from a root, taken from project
+            // statics first, then runtime statics, then thread and handle roots. The edge is `static:<T>.<f>` or
+            // `field:<Declaring T>.<f>`; fields of the measurement's own types are skipped, so an object held by a
+            // driver static ties to the first field below it.
+            summary.ViaHolders = ViaHolders();
+            List<ViaHolder>? ViaHolders()
+            {
+                const int Unset = -3;
+                const int NoVia = -2;
+                bool IsOwn(string owner) => IsOwnType(owner);
+                bool IsRuntime(string owner) => IsRuntimeType(owner);
+                // The dominator-tree ancestor that is not an object: the super root or a synthetic node.
+                var anc = new int[n];
+                Array.Fill(anc, -1);
+                foreach (int v in order)
+                {
+                    if (v < n)
+                    {
+                        int d = idom[v];
+                        anc[v] = d < n ? anc[d] : d;
+                    }
+                }
+                bool NonProject(int a)
+                {
+                    if (a == superRoot)
+                    {
+                        return true;
+                    }
+                    Syn s = syns[a - n];
+                    if (s.Kind == "static" || s.Kind == "thread-local")
+                    {
+                        return IsOwn(s.Owner) || IsRuntime(s.Owner);
+                    }
+                    return true;
+                }
+                var memberOf = new Dictionary<int, bool>();
+                bool IsMember(int v)
+                {
+                    int a = anc[v];
+                    if (a < 0)
+                    {
+                        return false;
+                    }
+                    if (!memberOf.TryGetValue(a, out bool r))
+                    {
+                        r = NonProject(a);
+                        memberOf[a] = r;
+                    }
+                    return r;
+                }
+                bool any = false;
+                for (int v = 0; v < n && !any; v++)
+                {
+                    any = IsMember(v);
+                }
+                if (!any)
+                {
+                    return null;
+                }
+
+                // Shortest paths from the roots, project statics first, then thread and handle roots, then runtime
+                // statics, then the statics of the measurement. A node keeps the first parent that reaches it. The
+                // stack comes before the runtime's statics because a set both reach (timers a local's list holds
+                // and the runtime's timer queue holds while they wait) names the project's field, not the runtime's
+                // own table: the table is the runtime's, the list is the program's to answer for.
+                int Prio(Syn s) => s.Kind == "static" || s.Kind == "thread-local"
+                    ? (IsOwn(s.Owner) ? 3 : IsRuntime(s.Owner) ? 2 : 0)
+                    : 1;
+                var par = new int[n];
+                Array.Fill(par, -2);
+                var queue2 = new List<int>();
+                void Spread(int from)
+                {
+                    for (int q = from; q < queue2.Count; q++)
+                    {
+                        int v = queue2[q];
+                        for (int e = start[v]; e < start[v + 1]; e++)
+                        {
+                            int w = targets[e];
+                            if (w < n && par[w] == -2)
+                            {
+                                par[w] = v;
+                                queue2.Add(w);
+                            }
+                        }
+                    }
+                }
+                for (int phase = 0; phase < 4; phase++)
+                {
+                    var seeds = new List<(int Syn, int Target)>();
+                    for (int si = 0; si < rowsSyn.Count; si++)
+                    {
+                        if (Prio(syns[si]) == phase)
+                        {
+                            foreach (int t in rowsSyn[si])
+                            {
+                                seeds.Add((n + si, t));
+                            }
+                        }
+                    }
+                    if (phase == 0 || phase == 2)
+                    {
+                        queue2.Clear();
+                        foreach (var (sy, t) in seeds)
+                        {
+                            if (par[t] == -2)
+                            {
+                                par[t] = sy;
+                                queue2.Add(t);
+                            }
+                        }
+                        Spread(0);
+                        continue;
+                    }
+                    // Stack and handle roots often name an object and the objects below it side by side (a local and a
+                    // list in one of its fields). The seed that reaches the others goes first: reverse post-order.
+                    var done = new bool[n];
+                    var post = new List<int>();
+                    var dfs = new Stack<(int Node, int Next)>();
+                    foreach (var (_, t0) in seeds)
+                    {
+                        if (done[t0])
+                        {
+                            continue;
+                        }
+                        done[t0] = true;
+                        dfs.Push((t0, start[t0]));
+                        while (dfs.Count > 0)
+                        {
+                            var (v, e) = dfs.Pop();
+                            if (e < start[v + 1])
+                            {
+                                dfs.Push((v, e + 1));
+                                int w = targets[e];
+                                if (w < n && !done[w])
+                                {
+                                    done[w] = true;
+                                    dfs.Push((w, start[w]));
+                                }
+                            }
+                            else
+                            {
+                                post.Add(v);
+                            }
+                        }
+                    }
+                    var seedSyn = new Dictionary<int, int>();
+                    foreach (var (sy, t) in seeds)
+                    {
+                        seedSyn.TryAdd(t, sy);
+                    }
+                    // Seeds of the program's own types go before seeds of the runtime's types: what both reach is
+                    // then named by the program's field, not by a field of the runtime's own structure.
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        for (int i = post.Count - 1; i >= 0; i--)
+                        {
+                            int t = post[i];
+                            bool runtimeSeed = IsRuntimeType(TypeNames.Normalize(typeNames[typeOf[Orig(t)]]));
+                            if ((pass == 0) == runtimeSeed)
+                            {
+                                continue;
+                            }
+                            if (seedSyn.TryGetValue(t, out int sy) && par[t] == -2)
+                            {
+                                par[t] = sy;
+                                queue2.Clear();
+                                queue2.Add(t);
+                                Spread(0);
+                            }
+                        }
+                    }
+                }
+
+                string CleanField(string name)
+                {
+                    int close = name.IndexOf(">k__BackingField", StringComparison.Ordinal);
+                    return name.Length > 0 && name[0] == '<' && close > 1 ? name.Substring(1, close - 1) : name;
+                }
+                (string Decl, string Raw, string Name)? FieldOf(int parent, int child)
+                {
+                    if (typeKind[typeOf[Orig(parent)]] != 0)
+                    {
+                        return null;
+                    }
+                    ulong ca = addrArr[child];
+                    try
+                    {
+                        ClrObject po = heap.GetObject(addrArr[parent]);
+                        foreach (ClrReference r in po.EnumerateReferencesWithFields(false, true))
+                        {
+                            if (r.Object.Address == ca && !r.IsArrayElement && r.Field != null)
+                            {
+                                string raw = r.Field.ContainingType?.Name ?? "<unknown>";
+                                return (TypeNames.Normalize(raw), raw, CleanField(r.Field.Name ?? ""));
+                            }
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // a parent that cannot be read has no field to name
+                    }
+                    return null;
+                }
+
+                var viaKeys = new List<(string Key, string Kind, string Owner, string? Raw, string Field)>();
+                var viaIdx = new Dictionary<string, int>(StringComparer.Ordinal);
+                int Intern(string prefix, string kind, string owner, string? raw, string field)
+                {
+                    string key = prefix + owner + "." + field;
+                    if (!viaIdx.TryGetValue(key, out int id))
+                    {
+                        id = viaKeys.Count;
+                        viaIdx[key] = id;
+                        viaKeys.Add((key, kind, owner, raw, field));
+                    }
+                    return id;
+                }
+                var memo = new int[n];
+                Array.Fill(memo, Unset);
+                var stack = new List<int>();
+                int ViaOf(int x)
+                {
+                    stack.Clear();
+                    int cur = x;
+                    int state;
+                    while (true)
+                    {
+                        if (memo[cur] != Unset)
+                        {
+                            state = memo[cur];
+                            break;
+                        }
+                        int p = par[cur];
+                        if (p == -2)
+                        {
+                            memo[cur] = NoVia;
+                            state = NoVia;
+                            break;
+                        }
+                        if (p >= n)
+                        {
+                            Syn s = syns[p - n];
+                            state = s.Kind == "static" && !IsOwn(s.Owner) && s.Field != null
+                                ? Intern("static:", "static", s.Owner, s.Raw, s.Field)
+                                : NoVia;
+                            memo[cur] = state;
+                            break;
+                        }
+                        stack.Add(cur);
+                        cur = p;
+                    }
+                    for (int i = stack.Count - 1; i >= 0; i--)
+                    {
+                        int y = stack[i];
+                        if (state == NoVia)
+                        {
+                            var f = FieldOf(par[y], y);
+                            if (f != null && !IsOwn(f.Value.Decl))
+                            {
+                                state = Intern("field:", "instance", f.Value.Decl, f.Value.Decl != f.Value.Raw ? f.Value.Raw : null, f.Value.Name);
+                            }
+                        }
+                        memo[y] = state;
+                    }
+                    return memo[x];
+                }
+
+                // Sum the top member of each attributed subtree: a member whose dominator has the same via is inside it.
+                var sumRet = new Dictionary<int, long>();
+                var sumCnt = new Dictionary<int, long>();
+                var tops = new Dictionary<int, int>();
+                var rep = new Dictionary<int, int>();
+                var domOf = new Dictionary<int, int>();
+                for (int v = 0; v < n; v++)
+                {
+                    if (!IsMember(v) || par[v] == -2)
+                    {
+                        continue;
+                    }
+                    int via = ViaOf(v);
+                    if (via == NoVia)
+                    {
+                        continue;
+                    }
+                    int d = idom[v];
+                    if (d < n && IsMember(d) && par[d] != -2 && ViaOf(d) == via)
+                    {
+                        continue;
+                    }
+                    sumRet[via] = sumRet.GetValueOrDefault(via) + retained[v];
+                    sumCnt[via] = sumCnt.GetValueOrDefault(via) + count[v];
+                    tops[via] = tops.GetValueOrDefault(via) + 1;
+                    if (!rep.TryGetValue(via, out int r0) || retained[v] > retained[r0])
+                    {
+                        rep[via] = v;
+                        domOf[via] = anc[v];
+                    }
+                }
+                long min = Math.Max(retained[superRoot] / 100, ViaMinBytes);
+                var chosen = sumRet.Where(kv => kv.Value >= min)
+                    .OrderByDescending(kv => kv.Value).ThenBy(kv => viaKeys[kv.Key].Key, StringComparer.Ordinal)
+                    .Take(MaxVia).Select(kv => kv.Key).ToList();
+                if (chosen.Count == 0)
+                {
+                    return null;
+                }
+
+                string EdgeLabel(int parent, int child)
+                {
+                    if (parent >= n && syns[parent - n].Kind == "static")
+                    {
+                        Syn s = syns[parent - n];
+                        return "static " + s.Owner + "." + s.Field;
+                    }
+                    return Label(parent, child);
+                }
+                var result = new List<ViaHolder>();
+                foreach (int via in chosen)
+                {
+                    var k = viaKeys[via];
+                    int top = rep[via];
+                    var chain = new List<int> { top };
+                    for (int c = top; par[c] < n && chain.Count < 1000;)
+                    {
+                        c = par[c];
+                        chain.Add(c);
+                    }
+                    int seedSyn = par[chain[chain.Count - 1]];
+                    chain.Add(seedSyn);
+                    chain.Reverse();
+                    var path = new List<string> { chain[0] < n ? "root instance " + NodeClass(chain[0]) : "root " + syns[chain[0] - n].Key };
+                    int edges = chain.Count - 1;
+                    string Edge(int i) => EdgeLabel(chain[i], chain[i + 1]) + " -> " + NodeClass(chain[i + 1]);
+                    if (edges + 1 > MaxPath)
+                    {
+                        int keepHead = MaxPath / 2 - 1;
+                        int keepTail = MaxPath - 2 - keepHead;
+                        for (int i = 0; i < keepHead; i++)
+                        {
+                            path.Add(Edge(i));
+                        }
+                        path.Add("... " + (edges - keepHead - keepTail) + " more");
+                        for (int i = edges - keepTail; i < edges; i++)
+                        {
+                            path.Add(Edge(i));
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < edges; i++)
+                        {
+                            path.Add(Edge(i));
+                        }
+                    }
+                    // The accumulation point below the top member: where the heavy path fans out.
+                    int at = top;
+                    int steps = 0;
+                    while (kids[at] > 0 && kids[at] < FanOut && steps++ < MaxPath)
+                    {
+                        int hc = heavy[at];
+                        if (hc < 0 || retained[hc] * 2 < retained[at])
+                        {
+                            break;
+                        }
+                        at = hc;
+                    }
+                    int dom = domOf[via];
+                    result.Add(new ViaHolder
+                    {
+                        Key = k.Key,
+                        Kind = k.Kind,
+                        OwnerClass = k.Owner,
+                        RawOwnerClass = k.Raw,
+                        Field = k.Field,
+                        Dominator = dom == superRoot ? "root" : syns[dom - n].Key,
+                        Retained = sumRet[via],
+                        DominatedCount = sumCnt[via],
+                        Accumulation = new Accumulation { Class = NodeClass(at), Children = at == top && kids[at] == 0 ? tops[via] : kids[at] },
+                        Path = path,
+                    });
+                }
+                return result;
+            }
+
             summary.Counts = new Counts
             {
                 Objects = n,
@@ -590,6 +996,64 @@ namespace DlaDotnetTools
             }
             summary.Stats.PeakRssKib = Process.GetCurrentProcess().PeakWorkingSet64 / 1024;
             return Json.Write(summary);
+        }
+
+        /// <summary>
+        /// Walks the stack of every managed thread on its own and reports whether each walk reached the bottom of its
+        /// stack. A complete walk ends at the entry of the thread: a managed method (Main for the main thread) or the
+        /// runtime's catch-handler frame that sits under every other managed thread (measured on runtime 8 and 10). A
+        /// walk that fails, finds no frame or stops on any other frame leaves the locals of that thread out of the
+        /// roots, so a holder that only a local holds would be missing. A dump where no thread has a stack root
+        /// counts as incomplete too: that is what an unwalkable main thread looked like on runtime 10.
+        /// </summary>
+        internal static StackWalkInfo CheckStackWalk(ClrRuntime rt)
+        {
+            var info = new StackWalkInfo();
+            foreach (ClrThread th in rt.Threads)
+            {
+                if (!th.IsAlive)
+                {
+                    continue;
+                }
+                info.Threads++;
+                string name = "managed-" + th.ManagedThreadId;
+                try
+                {
+                    ClrStackFrame? last = null;
+                    var tail = new List<string>();
+                    foreach (ClrStackFrame f in th.EnumerateStackTrace())
+                    {
+                        last = f;
+                        tail.Add(f.Kind + ":" + f);
+                        if (tail.Count > 4)
+                        {
+                            tail.RemoveAt(0);
+                        }
+                    }
+                    foreach (ClrStackRoot r in th.EnumerateStackRoots())
+                    {
+                        info.StackRoots++;
+                    }
+                    if (last == null)
+                    {
+                        info.Incomplete.Add(name + ": no frames");
+                    }
+                    else if (last.Kind != ClrStackFrameKind.ManagedMethod && !(last.ToString() ?? "").Contains("DebuggerU2MCatchHandlerFrame", StringComparison.Ordinal))
+                    {
+                        info.Incomplete.Add(name + ": the walk stopped at " + last + " [" + string.Join(" < ", tail) + "]");
+                    }
+                }
+                catch (Exception e)
+                {
+                    info.Incomplete.Add(name + ": " + e.GetType().Name + ": " + e.Message);
+                }
+            }
+            if (info.Threads > 0 && info.StackRoots == 0)
+            {
+                info.Incomplete.Add("no thread reported a stack root");
+            }
+            info.Complete = info.Incomplete.Count == 0;
+            return info;
         }
 
         /// <summary>The DAC to use: the explicit path, else the one next to the dump's runtime module.</summary>

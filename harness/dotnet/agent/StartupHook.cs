@@ -109,6 +109,10 @@ namespace DlaAgent
                     break;
                 case "command":
                     exitX = Env.Long("DLA_ITER", 0);
+                    // The exit record is written after Main returned: the sampler and the in-run
+                    // captures see what the locals of Main hold while it runs.
+                    Sampler.Start();
+                    Capture.StartInRun();
                     break;
                 case "testloop":
                     LoopHook.Run(entryAsm!);
@@ -135,7 +139,9 @@ namespace DlaAgent
         {
             try
             {
-                
+                // Readings and captures that end after this point would read a dead heap: dropped.
+                Sampler.Stop();
+                Capture.StopInRun();
                 Dump.Exit(exitX, true);
             }
             catch (Exception e)

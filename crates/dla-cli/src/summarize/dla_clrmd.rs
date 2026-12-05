@@ -99,4 +99,20 @@ mod tests {
         s.tracked = s.holders.clone();
         assert!(!s.tracked.is_empty());
     }
+
+    #[test]
+    fn via_holders_of_the_helper_are_read_and_tracked() {
+        let text = include_str!("../../tests/fixtures/summarize/dla-clrmd/heap-via.json");
+        let mut s: HeapSummary = serde_json::from_str(text).unwrap();
+        assert_eq!(s.via_holders.len(), 1);
+        let key = "field:Reports.ReportScheduler._timers";
+        assert_eq!(s.via_holders[0].key, key);
+        s.tracked = s.holders.clone();
+        assert!(s.tracked.iter().all(|h| h.key != key));
+        super::super::hprof::add_via_holders(&mut s);
+        let h = s.tracked.iter().find(|h| h.key == key).expect("tracked");
+        assert_eq!(h.retained, 4_096_000);
+        assert_eq!(h.field.as_deref(), Some("_timers"));
+        assert!(h.path.iter().any(|p| p.contains("ReportScheduler._timers")));
+    }
 }

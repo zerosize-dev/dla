@@ -1,0 +1,522 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text.Json;
+using System.Threading;
+
+namespace DlaAgent
+{
+    /// <summary>
+    /// In-run captures of command mode. A process that ends is captured after Main returned, and
+    /// then the objects that locals of Main held are garbage (the runtime also closes its diagnostics
+    /// port before the exit handlers run). So a background thread takes the heap dump and the gcdump
+    /// while Main runs, with dotnet-dump and dotnet-gcdump as a driver run does, and the exit
+    /// record turns the newest files into the usual outputs.
+    ///
+    /// Schedule (the Go sampler's rule for slow work): the first capture at 100 ms; after a round
+    /// that ended at t with total capture time spent, the next one at max(2 * t, spent / 0.25). A
+    /// capture takes about one to two seconds for a small heap (dotnet-dump collect, measured on
+    /// runtime 10: 0.9 s for a 20 MB heap), so a run of a few seconds gets one or two, and the number
+    /// grows with the logarithm of the run while the captures stay under a quarter of the time.
+    ///
+    /// Kept: the newest two heap dumps (the stack walk of the newest may be incomplete, then the one
+    /// before it is read) and the newest gcdump. A capture that ends after the exit path started is
+    /// dropped and its tool process ended.
+    /// </summary>
+    internal static partial class Capture
+    {
+        internal const double FirstCaptureMs = 100.0;
+        internal const double CaptureGrowth = 2.0;
+        internal const double CaptureBudget = 0.25;
+
+        /// <summary>How long the exit path waits for a capture already running.</summary>
+        internal const long ExitGraceMs = 5000;
+
+        private static bool inDraining;
+        private const int KeepDumps = 2;
+
+        private sealed class HeldDump
+        {
+            internal string Path = "";
+            internal double Ms;
+            internal long Bytes;
+        }
+
+        private static readonly object InMu = new object();
+        private static readonly List<HeldDump> HeldDumps = new List<HeldDump>();
+        private static readonly List<string> InRunNotes = new List<string>();
+        private static readonly ManualResetEventSlim InDone = new ManualResetEventSlim(false);
+        private static Thread? inThread;
+        private static bool inStopped;
+        private static string? heldGcdump;
+        private static double heldGcdumpMs;
+        private static int heapRounds;
+        private static int histogramRounds;
+        private static int heapFailures;
+        private static int histogramFailures;
+        private static double captureSpent;
+
+        /// <summary>The tool process of the capture in progress, so the exit path can end it.</summary>
+        internal static volatile Process? Inflight;
+
+        /// <summary>Starts the capture thread when DLA_CAPTURE names heap or histogram (command mode).</summary>
+        internal static void StartInRun()
+        {
+            if (!Enabled || Sampler.Disabled || (!Kinds.Contains("heap") && !Kinds.Contains("histogram")))
+            {
+                return;
+            }
+            var t = new Thread(InRunLoop)
+            {
+                IsBackground = true,
+                Name = "dla-capture",
+            };
+            inThread = t;
+            t.Start();
+        }
+
+        /// <summary>Ends the capture thread: the capture in progress is dropped and its tool ended.</summary>
+        internal static void StopInRun()
+        {
+            lock (InMu)
+            {
+                if (inDraining)
+                {
+                    return;
+                }
+                inDraining = true;
+            }
+            // No new round starts; the capture in progress may finish (bounded), since
+            // a run can end before a heap dump of it is done.
+            InDone.Set();
+            Thread? t = inThread;
+            if (t != null)
+            {
+                t.Join((int)Math.Min(int.MaxValue, Env.Long("DLA_CAPTURE_EXIT_GRACE_MS", ExitGraceMs)));
+            }
+            lock (InMu)
+            {
+                inStopped = true;
+            }
+            if (t == null)
+            {
+                return;
+            }
+            for (int i = 0; i < 40 && t.IsAlive; i++)
+            {
+                try
+                {
+                    Process? p = Inflight;
+                    if (p != null)
+                    {
+                        p.Kill(true);
+                    }
+                }
+                catch (Exception)
+                {
+                    // The tool ended by itself.
+                }
+                t.Join(250);
+            }
+        }
+
+        private static bool InStopped()
+        {
+            lock (InMu)
+            {
+                return inStopped;
+            }
+        }
+
+        private static void InRunLoop()
+        {
+            try
+            {
+                string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
+                double next = FirstCaptureMs;
+                while (true)
+                {
+                    double wait = next - Dump.ElapsedMs;
+                    if (wait > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+                    {
+                        return;
+                    }
+                    if (InDone.IsSet)
+                    {
+                        return;
+                    }
+                    double began = Dump.ElapsedMs;
+                    if (Kinds.Contains("heap") && heapFailures < 2)
+                    {
+                        InRunHeap(d);
+                    }
+                    if (Kinds.Contains("histogram") && histogramFailures < 2 && !InStopped())
+                    {
+                        InRunHistogram(d);
+                    }
+                    double end = Dump.ElapsedMs;
+                    captureSpent += end - began;
+                    bool heapLive = Kinds.Contains("heap") && heapFailures < 2;
+                    bool histogramLive = Kinds.Contains("histogram") && histogramFailures < 2;
+                    if (InStopped() || (!heapLive && !histogramLive))
+                    {
+                        return;
+                    }
+                    next = Math.Max(CaptureGrowth * end, captureSpent / CaptureBudget);
+                }
+            }
+            catch (Exception e)
+            {
+                lock (InMu)
+                {
+                    InRunNotes.Add("dotnet in-run capture stopped: " + e.GetType().Name + ": " + e.Message);
+                }
+            }
+        }
+
+        private static bool InRunHeap(string d)
+        {
+            string dump = Path.Combine(d, "dotnet-1.inrun" + heapRounds + ".dmp.tmp");
+            try
+            {
+                string tool = ToolPath("dotnet-dump");
+                if (ToolsDir() == null || !File.Exists(tool))
+                {
+                    heapFailures = 2;
+                    NoteInRun("heap", MissingHint + " (dotnet-dump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
+                    return false;
+                }
+                long held = 0;
+                lock (InMu)
+                {
+                    foreach (HeldDump h in HeldDumps)
+                    {
+                        held += h.Bytes;
+                    }
+                }
+                string? skip = DiskSkip(d, held);
+                if (skip != null)
+                {
+                    heapFailures++;
+                    NoteInRun("heap", skip);
+                    return false;
+                }
+                Exec c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null, true);
+                if (InStopped())
+                {
+                    TryDelete(dump);
+                    return false;
+                }
+                if (c.Code != 0 || !File.Exists(dump))
+                {
+                    heapFailures++;
+                    NoteInRun("heap", "dotnet-dump collect " + Describe(c));
+                    TryDelete(dump);
+                    return false;
+                }
+                heapFailures = 0;
+                heapRounds++;
+                var h2 = new HeldDump { Path = dump + ".keep", Ms = Dump.ElapsedMs, Bytes = new FileInfo(dump).Length };
+                // The ".tmp" name marks a half file for dla; a finished dump is renamed.
+                File.Move(dump, h2.Path, true);
+                string? drop = null;
+                lock (InMu)
+                {
+                    if (inStopped)
+                    {
+                        drop = h2.Path;
+                    }
+                    else
+                    {
+                        HeldDumps.Add(h2);
+                        if (HeldDumps.Count > KeepDumps)
+                        {
+                            drop = HeldDumps[0].Path;
+                            HeldDumps.RemoveAt(0);
+                        }
+                    }
+                }
+                if (drop != null)
+                {
+                    TryDelete(drop);
+                }
+                return true;
+            }
+            catch (Exception e)
+            {
+                heapFailures++;
+                NoteInRun("heap", e.GetType().Name + ": " + e.Message);
+                TryDelete(dump);
+                return false;
+            }
+        }
+
+        private static bool InRunHistogram(string d)
+        {
+            string gcdump = Path.Combine(d, "dotnet-1.inrun" + histogramRounds + ".tmp.gcdump");
+            try
+            {
+                string tool = ToolPath("dotnet-gcdump");
+                if (ToolsDir() == null || !File.Exists(tool))
+                {
+                    histogramFailures = 2;
+                    NoteInRun("histogram", MissingHint + " (dotnet-gcdump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
+                    return false;
+                }
+                // A live listener on the runtime provider makes the dump print UNKNOWN type names.
+                Cover.Suspend();
+                Exec r;
+                try
+                {
+                    r = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "-o", gcdump }, null, true);
+                }
+                finally
+                {
+                    Cover.Resume();
+                }
+                if (InStopped())
+                {
+                    TryDelete(gcdump);
+                    return false;
+                }
+                if (r.Code != 0 || !File.Exists(gcdump))
+                {
+                    histogramFailures++;
+                    NoteInRun("histogram", "dotnet-gcdump collect " + Describe(r));
+                    TryDelete(gcdump);
+                    return false;
+                }
+                histogramFailures = 0;
+                histogramRounds++;
+                string? old;
+                lock (InMu)
+                {
+                    if (inStopped)
+                    {
+                        old = gcdump;
+                    }
+                    else
+                    {
+                        old = heldGcdump;
+                        heldGcdump = gcdump;
+                        heldGcdumpMs = Dump.ElapsedMs;
+                    }
+                }
+                if (old != null)
+                {
+                    TryDelete(old);
+                }
+                return true;
+            }
+            catch (Exception e)
+            {
+                histogramFailures++;
+                NoteInRun("histogram", e.GetType().Name + ": " + e.Message);
+                TryDelete(gcdump);
+                return false;
+            }
+        }
+
+        private static void NoteInRun(string kind, string why)
+        {
+            lock (InMu)
+            {
+                InRunNotes.Add("dotnet in-run " + kind + " capture failed: " + why);
+            }
+        }
+
+        private static string Ms0(double ms)
+        {
+            return ms.ToString("F0", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>The heap capture of a command-mode exit record: the newest in-run dump, else the exit dump.</summary>
+        private static CaptureNote HeapAtExit(string d, int seq, ICollection<string> limitations)
+        {
+            List<HeldDump> held;
+            lock (InMu)
+            {
+                foreach (string n in InRunNotes)
+                {
+                    limitations.Add(n);
+                }
+                InRunNotes.Clear();
+                held = new List<HeldDump>(HeldDumps);
+                HeldDumps.Clear();
+            }
+            if (held.Count == 0)
+            {
+                limitations.Add("dotnet command mode: no in-run heap capture was taken (the process ended before the first one finished, or the capture failed); the heap capture is an exit capture and cannot see objects held by locals of Main");
+                return Heap(d, seq, false);
+            }
+            limitations.Add("dotnet command mode: " + heapRounds + " in-run heap capture(s) taken, the newest " + held.Count + " kept");
+            string file = "dotnet-" + seq + ".heap.json";
+            string helper = HelperDll();
+            var sw = Stopwatch.StartNew();
+            CaptureNote? chosen = null;
+            string? chosenWhy = null;
+            try
+            {
+                if (!File.Exists(helper))
+                {
+                    return Failed("heap", file, sw, MissingHint + " (helper not found: " + helper + ")");
+                }
+                // Newest first; the first whose stack walk completed is used, else the newest.
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    HeldDump h = held[i];
+                    string outTmp = Path.Combine(d, file + ".tmp" + i);
+                    Exec r = Run("dotnet", new[] { helper, "heap", h.Path }, outTmp);
+                    if (r.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
+                    {
+                        chosenWhy ??= "helper heap " + Describe(r);
+                        TryDelete(outTmp);
+                        continue;
+                    }
+                    bool complete = StackWalk(outTmp, out long roots, out string detail);
+                    string note = "heap dump taken in the run at " + Ms0(h.Ms) + " ms: stack walk " + (complete ? "complete" : "incomplete (" + detail + ")") + ", " + roots + " stack roots";
+                    if (chosen != null && !complete)
+                    {
+                        TryDelete(outTmp);
+                        continue;
+                    }
+                    string final = Path.Combine(d, file);
+                    File.Move(outTmp, final, true);
+                    chosen = new CaptureNote
+                    {
+                        Kind = "heap",
+                        File = file,
+                        Role = "heap graph with holders and retention paths (ClrMD), taken in the run at " + Ms0(h.Ms) + " ms",
+                        Bytes = new FileInfo(final).Length,
+                        DumpBytes = h.Bytes,
+                        Ms = sw.ElapsedMilliseconds,
+                    };
+                    chosenWhy = note;
+                    if (complete)
+                    {
+                        break;
+                    }
+                    limitations.Add("dotnet command mode: the stack walk of the in-run dump at " + Ms0(h.Ms) + " ms was incomplete (" + detail + "); " + (i > 0 ? "the one before it is read too" : "no older dump is held") + ": the stack roots of Main may be missing from it");
+                }
+            }
+            catch (Exception e)
+            {
+                chosen ??= Failed("heap", file, sw, e.GetType().Name + ": " + e.Message);
+            }
+            finally
+            {
+                foreach (HeldDump h in held)
+                {
+                    TryDelete(h.Path);
+                }
+            }
+            if (chosen == null)
+            {
+                limitations.Add("dotnet command mode: the in-run heap dumps could not be read (" + chosenWhy + "); the heap capture is an exit capture and cannot see objects held by locals of Main");
+                return Heap(d, seq, false);
+            }
+            if (chosenWhy != null && chosen.Error == null)
+            {
+                limitations.Add("dotnet command mode: " + chosenWhy);
+            }
+            return chosen;
+        }
+
+        /// <summary>Whether the helper's summary says the stack walk of every managed thread completed.</summary>
+        internal static bool StackWalk(string summaryFile, out long stackRoots, out string detail)
+        {
+            stackRoots = 0;
+            detail = "";
+            try
+            {
+                using (var fs = File.OpenRead(summaryFile))
+                using (JsonDocument doc = JsonDocument.Parse(fs))
+                {
+                    if (!doc.RootElement.TryGetProperty("stack_walk", out JsonElement sw))
+                    {
+                        return true;
+                    }
+                    if (sw.TryGetProperty("stack_roots", out JsonElement r) && r.TryGetInt64(out long n))
+                    {
+                        stackRoots = n;
+                    }
+                    bool complete = !sw.TryGetProperty("complete", out JsonElement c) || c.ValueKind != JsonValueKind.False;
+                    if (!complete && sw.TryGetProperty("incomplete", out JsonElement inc) && inc.ValueKind == JsonValueKind.Array)
+                    {
+                        var parts = new List<string>();
+                        foreach (JsonElement e in inc.EnumerateArray())
+                        {
+                            parts.Add(e.GetString() ?? "");
+                        }
+                        detail = string.Join("; ", parts);
+                    }
+                    return complete;
+                }
+            }
+            catch (Exception)
+            {
+                return true;
+            }
+        }
+
+        /// <summary>The histogram of a command-mode exit record: the newest in-run gcdump, else the exit attempt.</summary>
+        private static CaptureNote HistogramAtExit(string d, int seq, ICollection<string> limitations)
+        {
+            string? gcdump;
+            double ms;
+            lock (InMu)
+            {
+                foreach (string n in InRunNotes)
+                {
+                    if (!limitations.Contains(n))
+                    {
+                        limitations.Add(n);
+                    }
+                }
+                InRunNotes.Clear();
+                gcdump = heldGcdump;
+                ms = heldGcdumpMs;
+                heldGcdump = null;
+            }
+            if (gcdump == null)
+            {
+                limitations.Add("dotnet command mode: no in-run histogram capture was taken (the process ended before the first one finished, or the capture failed); the histogram is an exit capture and cannot see objects held by locals of Main");
+                return Histogram(d, seq);
+            }
+            limitations.Add("dotnet command mode: " + histogramRounds + " in-run histogram capture(s) taken, the newest kept");
+            string file = "dotnet-" + seq + ".types.txt";
+            var sw = Stopwatch.StartNew();
+            string outTmp = Path.Combine(d, file + ".tmp");
+            try
+            {
+                string tool = ToolPath("dotnet-gcdump");
+                Exec rep = Run(tool, new[] { "report", gcdump }, outTmp);
+                if (rep.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
+                {
+                    return Failed("histogram", file, sw, "dotnet-gcdump report " + Describe(rep));
+                }
+                string final = Path.Combine(d, file);
+                File.Move(outTmp, final, true);
+                return new CaptureNote
+                {
+                    Kind = "histogram",
+                    File = file,
+                    Role = "type histogram (dotnet-gcdump report), taken in the run at " + Ms0(ms) + " ms",
+                    Bytes = new FileInfo(final).Length,
+                    Ms = sw.ElapsedMilliseconds,
+                };
+            }
+            catch (Exception e)
+            {
+                return Failed("histogram", file, sw, e.GetType().Name + ": " + e.Message);
+            }
+            finally
+            {
+                TryDelete(gcdump);
+                TryDelete(outTmp);
+            }
+        }
+    }
+}

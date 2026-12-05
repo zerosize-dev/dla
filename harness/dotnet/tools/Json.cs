@@ -76,6 +76,32 @@ namespace DlaDotnetTools
         public List<string>? Context { get; set; }
     }
 
+    /// <summary>A field that keeps a set of objects alive although no project static dominates them (the shape of
+    /// dla_parsers::hprof::summary::ViaHolder).</summary>
+    public sealed class ViaHolder
+    {
+        public string Key { get; set; } = "";
+        public string Kind { get; set; } = "";
+        public string OwnerClass { get; set; } = "";
+        public string? RawOwnerClass { get; set; }
+        public string Field { get; set; } = "";
+        public string Dominator { get; set; } = "";
+        public long Retained { get; set; }
+        public long DominatedCount { get; set; }
+        public Accumulation Accumulation { get; set; } = new();
+        public List<string> Path { get; set; } = new();
+    }
+
+    /// <summary>Whether the stack of every managed thread could be walked in the dump. A walk that fails leaves the
+    /// locals of that thread out of the roots, so a holder that only a local holds would be missing.</summary>
+    public sealed class StackWalkInfo
+    {
+        public bool Complete { get; set; } = true;
+        public int Threads { get; set; }
+        public long StackRoots { get; set; }
+        public List<string> Incomplete { get; set; } = new();
+    }
+
     public sealed class Stats
     {
         public long FileBytes { get; set; }
@@ -96,6 +122,8 @@ namespace DlaDotnetTools
         public SortedDictionary<string, long> GcRootsByKind { get; set; } = new(System.StringComparer.Ordinal);
         public List<ClassStat> TopClasses { get; set; } = new();
         public List<Holder> Holders { get; set; } = new();
+        public List<ViaHolder>? ViaHolders { get; set; }
+        public StackWalkInfo? StackWalk { get; set; }
         public List<string> Notes { get; set; } = new();
         public bool Truncated { get; set; }
         public List<string> Warnings { get; set; } = new();

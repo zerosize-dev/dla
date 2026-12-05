@@ -1036,6 +1036,33 @@ mod tests {
     }
 
     #[test]
+    fn a_dotnet_in_run_reading_becomes_a_heap_column_after_gc() {
+        let pts: Vec<PointInput> = (1..=4)
+            .map(|k| {
+                let n = 100.0 * f64::from(k);
+                pt(
+                    n,
+                    json!({"dla_harness":1,"phase":"exit","pid":1,"runtime":"dotnet",
+                        "values":{"dotnet.heap_used": 180e3},
+                        "values_in_run":{"dotnet.heap_used": 1e6*n}}),
+                )
+            })
+            .collect();
+        let s = build_series(&ctx(), &manifest(Runtime::Dotnet), &params(), &pts);
+        s.validate().unwrap();
+        let i = s.column_index("dotnet.heap_used.in_run").unwrap();
+        let c = &s.columns[i];
+        assert_eq!(
+            (c.region, c.after_gc, c.baseline),
+            (SeriesRegion::Heap, true, false)
+        );
+        assert_eq!(
+            s.values(i),
+            [Some(100e6), Some(200e6), Some(300e6), Some(400e6)]
+        );
+    }
+
+    #[test]
     fn a_class_loader_probe_is_a_non_heap_primary_column_with_classes_and_bytes_of_its_fields() {
         let pts: Vec<PointInput> = (1..=4)
             .map(|k| {

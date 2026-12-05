@@ -12,7 +12,7 @@ namespace DlaAgent
     /// its own process. Nothing here throws into the program: a capture that fails becomes a note
     /// with an error, and a dump is deleted on every path.
     /// </summary>
-    internal static class Capture
+    internal static partial class Capture
     {
         private const int DefaultDumps = 4;
         private static readonly HashSet<string> Kinds = ReadKinds();
@@ -101,14 +101,18 @@ namespace DlaAgent
             }
             if (Kinds.Contains("histogram"))
             {
-                notes.Add(Histogram(d, seq));
+                notes.Add(checkpoint ? Histogram(d, seq) : HistogramAtExit(d, seq, limitations));
             }
             if (Kinds.Contains("heap"))
             {
                 int dumps = (int)Math.Max(0, Env.Long("DLA_CAPTURE_DUMPS", DefaultDumps));
                 int warmup = (int)Math.Max(0, Env.Long("DLA_WARMUP", 0));
                 int rounds = (int)Math.Max(0, Env.Long("DLA_ROUNDS", 0));
-                if (!checkpoint || DumpHere(seq, warmup, rounds, dumps))
+                if (!checkpoint)
+                {
+                    notes.Add(HeapAtExit(d, seq, limitations));
+                }
+                else if (DumpHere(seq, warmup, rounds, dumps))
                 {
                     notes.Add(Heap(d, seq, checkpoint));
                 }
@@ -304,7 +308,7 @@ namespace DlaAgent
         }
 
         /// <summary>The reason to skip a heap dump, or null: 4 x heap x 1.2 + 200 MB against free disk and the limits.</summary>
-        private static string? DiskSkip(string d)
+        private static string? DiskSkip(string d, long held = 0)
         {
             long heap;
             try
@@ -325,7 +329,7 @@ namespace DlaAgent
             try
             {
                 long free = new DriveInfo(d).AvailableFreeSpace;
-                if (estimate > free - floorMb * 1024 * 1024)
+                if (estimate + held > free - floorMb * 1024 * 1024)
                 {
                     return "heap dump skipped: estimated " + estimate / (1024 * 1024) + " MB, free disk " + free / (1024 * 1024) + " MB, floor " + floorMb + " MB";
                 }
@@ -385,7 +389,7 @@ namespace DlaAgent
         }
 
         /// <summary>Runs a program, stdout to <paramref name="stdoutFile"/> (or discarded), within the capture time limit.</summary>
-        private static Exec Run(string file, string[] args, string? stdoutFile)
+        private static Exec Run(string file, string[] args, string? stdoutFile, bool track = false)
         {
             var psi = new ProcessStartInfo(file)
             {
@@ -411,6 +415,10 @@ namespace DlaAgent
                     }
                 };
                 p.Start();
+                if (track)
+                {
+                    Inflight = p;
+                }
                 p.BeginErrorReadLine();
                 Stream? sink = stdoutFile == null ? null : new FileStream(stdoutFile, FileMode.Create, FileAccess.Write, FileShare.Read);
                 try
@@ -432,6 +440,10 @@ namespace DlaAgent
                 }
                 finally
                 {
+                    if (track)
+                    {
+                        Inflight = null;
+                    }
                     sink?.Dispose();
                 }
             }

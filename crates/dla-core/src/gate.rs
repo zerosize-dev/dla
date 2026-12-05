@@ -4131,6 +4131,7 @@ mod in_run_column_tests {
     fn a_go_in_run_column_is_a_whole_process_heap_column_judged_by_the_heap_residual_row() {
         assert!(is_whole_process("go.heap_live.in_run"));
         assert!(is_whole_process("go.heap_objects.in_run"));
+        assert!(is_whole_process("dotnet.heap_used.in_run"));
         let mut cov = CoverageManifest::new(None);
         cov.residual = vec![row(Region::Heap, 1.0), row(Region::NonHeap, 9.0)];
         let rows = column_rows(&cov, "S1", &trend_of("go.heap_live.in_run"));

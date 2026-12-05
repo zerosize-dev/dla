@@ -22,7 +22,7 @@ use crate::{
     finding::{Region, Shape},
     fsutil::{to_pretty_json, write_atomic},
     ids::FindingId,
-    series::{ColumnKind, SeriesRegion, Unit, numbered},
+    series::{ColumnKind, IN_RUN_LIVE_HEAP_COLUMNS, SeriesRegion, Unit, numbered},
     version::{SchemaError, SchemaErrorKind, read_version},
 };
 
@@ -136,10 +136,10 @@ pub const LIVE_HEAP_COLUMNS: [&str; 6] = [
     "dotnet.heap_used",
 ];
 
-/// True for a live heap column ([`LIVE_HEAP_COLUMNS`], and the Go heap read while the workload
-/// ran).
+/// True for a live heap column ([`LIVE_HEAP_COLUMNS`], and the runtime heap read while the
+/// workload ran, [`IN_RUN_LIVE_HEAP_COLUMNS`]).
 pub fn is_live_heap_column(name: &str) -> bool {
-    name == "go.heap_live.in_run" || LIVE_HEAP_COLUMNS.contains(&name)
+    IN_RUN_LIVE_HEAP_COLUMNS.contains(&name) || LIVE_HEAP_COLUMNS.contains(&name)
 }
 
 /// How far a column leads in a passed list: a live heap column first, then the other heap

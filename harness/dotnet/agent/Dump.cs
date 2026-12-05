@@ -64,6 +64,12 @@ namespace DlaAgent
         private static bool exitWritten;
         private static bool runtimeNoted;
 
+        /// <summary>Milliseconds since the agent started (the clock of t_ms).</summary>
+        internal static double ElapsedMs
+        {
+            get { return Clock.Elapsed.TotalMilliseconds; }
+        }
+
         /// <summary>The number of checkpoint records written so far.</summary>
         internal static int Checkpoints
         {
@@ -209,6 +215,7 @@ namespace DlaAgent
             List<ProbeResult>? probes = null;
             CoverageSnapshot? cover = null;
             List<CaptureNote>? captures = null;
+            InRunReading? inRun = phase == "exit" ? Sampler.Reading(limits) : null;
             if (phase != "tick")
             {
                 if (last)
@@ -231,6 +238,37 @@ namespace DlaAgent
                 if (pre != null)
                 {
                     WriteMap(w, "values_pre_gc", pre);
+                }
+                if (inRun != null)
+                {
+                    w.WriteStartObject("values_in_run");
+                    foreach (KeyValuePair<string, double> kv in inRun.Values)
+                    {
+                        w.WriteNumber(kv.Key, kv.Value);
+                    }
+                    w.WriteEndObject();
+                    w.WriteStartObject("in_run");
+                    w.WriteNumber("samples", inRun.Samples);
+                    w.WriteNumber("window_samples", inRun.WindowSamples);
+                    w.WriteNumber("reading_ms", inRun.ReadingMs);
+                    w.WriteNumber("end_ms", inRun.EndMs);
+                    w.WriteNumber("spent_ms", inRun.SpentMs);
+                    w.WriteString("statistic", "floor-at-three-quarters");
+                    w.WriteString("how", inRun.How);
+                    w.WriteNumber("last_sample_ms", inRun.LastSampleMs);
+                    w.WriteStartArray("sample_ms");
+                    foreach (double d in inRun.SampleMs)
+                    {
+                        w.WriteNumberValue(d);
+                    }
+                    w.WriteEndArray();
+                    w.WriteStartArray("sample_live");
+                    foreach (double d in inRun.SampleLive)
+                    {
+                        w.WriteNumberValue(d);
+                    }
+                    w.WriteEndArray();
+                    w.WriteEndObject();
                 }
                 if (purge != null)
                 {

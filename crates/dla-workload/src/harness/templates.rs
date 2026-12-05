@@ -72,6 +72,11 @@ pub const DOTNET_AGENT_PROBE: &str = include_str!("../../../../harness/dotnet/ag
 pub const DOTNET_AGENT_COVER: &str = include_str!("../../../../harness/dotnet/agent/Cover.cs");
 /// .NET agent in-process capture code.
 pub const DOTNET_AGENT_CAPTURE: &str = include_str!("../../../../harness/dotnet/agent/Capture.cs");
+/// .NET agent in-run sampler of command mode.
+pub const DOTNET_AGENT_SAMPLER: &str = include_str!("../../../../harness/dotnet/agent/Sampler.cs");
+/// .NET agent in-run captures of command mode.
+pub const DOTNET_AGENT_CAPTURE_IN_RUN: &str =
+    include_str!("../../../../harness/dotnet/agent/CaptureInRun.cs");
 /// .NET agent test-loop code (xUnit v3).
 pub const DOTNET_AGENT_LOOP: &str = include_str!("../../../../harness/dotnet/agent/LoopHook.cs");
 /// .NET agent project file.
@@ -85,6 +90,8 @@ pub const DOTNET_AGENT_FILES: &[(&str, &str)] = &[
     ("Probe.cs", DOTNET_AGENT_PROBE),
     ("Cover.cs", DOTNET_AGENT_COVER),
     ("Capture.cs", DOTNET_AGENT_CAPTURE),
+    ("CaptureInRun.cs", DOTNET_AGENT_CAPTURE_IN_RUN),
+    ("Sampler.cs", DOTNET_AGENT_SAMPLER),
     ("LoopHook.cs", DOTNET_AGENT_LOOP),
 ];
 /// .NET helper project file (reads dumps and traces).

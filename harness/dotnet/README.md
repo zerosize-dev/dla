@@ -13,6 +13,8 @@ runtime are in `../README.md` ("Environment contract").
 | `agent/Dump.cs` | Env helpers and the record writer (one JSON line per record). |
 | `agent/Probe.cs` | `DotnetStatic` and `DotnetClass` probes by reflection. |
 | `agent/Cover.cs` | Function coverage from the JIT events. |
+| `agent/Sampler.cs` | Command mode: the in-run sampler (floor of the after-collection readings while Main runs, read at three quarters of the run; written as `values_in_run` and `in_run`). `DLA_INRUN=off` turns it off. |
+| `agent/CaptureInRun.cs` | Command mode: in-run heap and histogram captures while Main runs; the newest two dumps are kept and the newest one with a complete stack walk is converted at exit. |
 | `agent/Capture.cs` | Histogram and heap captures (runs the diagnostic tools against the own process). |
 | `agent/LoopHook.cs` | The xUnit v3 loop (`DLA_MODE=testloop`). |
 | `tools/` | `DlaDotnetTools` helper (`heap`, `alloc`): see the files in `tools/`. |
@@ -55,7 +57,7 @@ Every record carries the limitation `dotnet runtime that ran: <FrameworkDescript
   again), `values_pre_gc` read before it, all series listed below, probes, coverage at
   the first, second, fourth, eighth ... and last checkpoint, captures. A driver that wrote
   checkpoints gets no exit record.
-- `command`: ticks and one `exit` record (forced collection, `x` = `DLA_ITER`) at `ProcessExit`.
+- `command`: ticks and one `exit` record (forced collection, `x` = `DLA_ITER`) at `ProcessExit`. Objects held only by locals of Main are garbage by then, so two things run while Main runs: the sampler (series column `dotnet.<name>.in_run`) and, when heap or histogram captures are asked for, a slow capture loop (first at 100 ms, then at twice the last end or when the capture cost is under a quarter of the run). A capture still running at exit may finish (up to `DLA_CAPTURE_EXIT_GRACE_MS`, 5000). A run shorter than one heap dump (about 0.7 s) gets one dump at most, taken early, so a holder that grows with the run length can look flat across points; use a longer run.
 - `testloop`: `LoopHook` runs instead of `Main`, see "xUnit v3".
 
 ### Series

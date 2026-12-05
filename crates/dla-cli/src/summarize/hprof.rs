@@ -289,7 +289,7 @@ fn owner_of(h: &Holder) -> String {
 /// figure what is kept alive through it. The accumulation class is filled in when the
 /// root holder has none. From here on they are holders like any other: they get
 /// `holder:<key>` columns, pass the same gate, and tie by the same rule.
-fn add_via_holders(summary: &mut HeapSummary) {
+pub(super) fn add_via_holders(summary: &mut HeapSummary) {
     let mut added: Vec<Holder> = Vec::new();
     for v in &summary.via_holders {
         match summary.tracked.iter_mut().find(|h| h.key == v.key) {

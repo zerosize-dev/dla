@@ -165,6 +165,11 @@ namespace DlaDotnet.Tests
         internal string Loop2 => Path.Combine(Root, "out", "loop2", "DlaDriver.dll");
         internal string Loop2Tests => Path.Combine(Root, "out", "loop2", "Xunit2App.dll");
         internal string V3 => Path.Combine(Root, "out", "v3", "Xunit3App.dll");
+        internal string InRun => Path.Combine(Root, "out", "inrun", "inrun.dll");
+        private readonly Lazy<string> tools;
+
+        /// <summary>The tools directory of a dla install: dotnet/tools with dotnet-dump and dotnet-gcdump, dotnet/helper with the helper.</summary>
+        internal string Tools => tools.Value;
 
         public BuiltApps()
         {
@@ -211,6 +216,34 @@ namespace DlaDotnet.Tests
             string x3 = Path.Combine(Root, "src", "xunit3");
             Proc.CopyTree(Path.Combine(harness, "tests", "apps", "xunit3"), x3);
             Proc.Build(Path.Combine(x3, "Xunit3App.csproj"), Path.Combine(Root, "out", "v3"));
+
+            // A command-mode app whose Main holds a growing list in a local.
+            string inrun = Path.Combine(Root, "src", "inrun");
+            Proc.CopyTree(Path.Combine(harness, "tests", "apps", "inrun"), inrun);
+            Proc.Build(Path.Combine(inrun, "InRun.csproj"), Path.Combine(Root, "out", "inrun"));
+
+            tools = new Lazy<string>(InstallTools);
+        }
+
+        private string InstallTools()
+        {
+            string dir = Path.Combine(Root, "dla-tools", "dotnet");
+            string bin = Path.Combine(dir, "tools");
+            string helper = Path.Combine(dir, "helper");
+            Directory.CreateDirectory(bin);
+            Directory.CreateDirectory(helper);
+            var rollForward = new Dictionary<string, string?> { ["DOTNET_ROLL_FORWARD"] = "LatestMajor" };
+            foreach (string tool in new[] { "dotnet-dump", "dotnet-gcdump" })
+            {
+                var install = Proc.Run("dotnet", new[] { "tool", "install", "--tool-path", bin, tool, "--version", "10.0.750501" }, env: rollForward);
+                Assert.True(install.Code == 0, "tool install " + tool + " failed:\n" + install.Out + install.Err);
+            }
+            string helperDir = Path.GetDirectoryName(typeof(DlaDotnetTools.Program).Assembly.Location)!;
+            foreach (string f in Directory.GetFiles(helperDir))
+            {
+                File.Copy(f, Path.Combine(helper, Path.GetFileName(f)), true);
+            }
+            return bin;
         }
 
         public void Dispose()
@@ -328,6 +361,109 @@ namespace DlaDotnet.Tests
             string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
             Assert.Contains("\"holders\"", File.ReadAllText(file));
             Assert.Empty(Directory.GetFiles(capDir, "*.tmp", SearchOption.AllDirectories));
+        }
+
+        private static long Heap(JsonElement section, string name)
+        {
+            return (long)Math.Round(section.GetProperty(name).GetDouble());
+        }
+
+        [Fact]
+        public void Command_mode_reads_the_heap_while_Main_runs_and_the_exit_reading_stays_flat()
+        {
+            var shortRun = Proc.Run("dotnet", new[] { apps.InRun, "1500" },
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-short.jsonl"), ("DLA_ITER", "1")));
+            var longRun = Proc.Run("dotnet", new[] { apps.InRun, "4000" },
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-long.jsonl"), ("DLA_ITER", "2")));
+            Assert.True(shortRun.Code == 0 && longRun.Code == 0, shortRun.Err + longRun.Err);
+            JsonElement a = Assert.Single(Proc.Records(Temp("inrun-short.jsonl")));
+            JsonElement b = Assert.Single(Proc.Records(Temp("inrun-long.jsonl")));
+            Assert.Equal("exit", b.GetProperty("phase").GetString());
+            JsonElement inRun = b.GetProperty("in_run");
+            Assert.True(inRun.GetProperty("samples").GetInt32() >= 5, inRun.ToString());
+            Assert.Equal("floor-at-three-quarters", inRun.GetProperty("statistic").GetString());
+            Assert.True(Math.Abs(inRun.GetProperty("reading_ms").GetDouble() - 0.75 * inRun.GetProperty("end_ms").GetDouble()) < 1);
+            // The reading rises with the run: the list holds about 2.7 MB a second.
+            long inShort = Heap(a.GetProperty("values_in_run"), "dotnet.heap_used");
+            long inLong = Heap(b.GetProperty("values_in_run"), "dotnet.heap_used");
+            Assert.True(inLong > inShort + 2_000_000, "in-run " + inShort + " then " + inLong);
+            // The exit reading is taken after Main returned: the list is gone and the two runs read alike.
+            long exitShort = a.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
+            long exitLong = b.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
+            Assert.True(Math.Abs(exitLong - exitShort) < 400_000, "exit " + exitShort + " then " + exitLong);
+            Assert.True(inLong > exitLong + 4_000_000, "in-run " + inLong + " exit " + exitLong);
+            Assert.Contains(b.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("dotnet.*.in_run: the floor"));
+        }
+
+        [Fact]
+        public void DLA_INRUN_off_gives_no_in_run_reading_and_the_driver_mode_has_none()
+        {
+            string off = Temp("inrun-off.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "800" },
+                env: Proc.HookEnv("command", "inrun", off, ("DLA_ITER", "1"), ("DLA_INRUN", "off")));
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(off));
+            Assert.False(rec.TryGetProperty("values_in_run", out _));
+            Assert.False(rec.TryGetProperty("in_run", out _));
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("DLA_INRUN=off"));
+
+            string driver = Temp("inrun-driver.jsonl");
+            var d = Proc.Run("dotnet", new[] { apps.Driver }, env: Proc.HookEnv("driver", "DlaDriver", driver));
+            Assert.True(d.Code == 0, d.Err);
+            Assert.All(Proc.Records(driver), x =>
+            {
+                Assert.False(x.TryGetProperty("values_in_run", out _));
+                Assert.False(x.TryGetProperty("in_run", out _));
+            });
+        }
+
+        [Fact]
+        public void Command_mode_takes_the_heap_and_histogram_captures_while_Main_runs()
+        {
+            string outFile = Temp("inrun-capture.jsonl");
+            string capDir = Temp("captures-inrun");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "6000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap,histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.Tools)));
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            var notes = rec.GetProperty("captures").EnumerateArray().ToList();
+            JsonElement heap = Assert.Single(notes, n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Matches(new Regex(@"^heap graph .* taken in the run at \d+ ms$"), heap.GetProperty("role").GetString()!);
+            JsonElement hist = Assert.Single(notes, n => n.GetProperty("kind").GetString() == "histogram");
+            Assert.False(hist.TryGetProperty("error", out JsonElement herr), herr.ToString());
+            Assert.Matches(new Regex(@"taken in the run at \d+ ms$"), hist.GetProperty("role").GetString()!);
+
+            // The list is held by a local of Main: only the via holder of the in-run dump names its field.
+            string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
+            JsonElement via = doc.RootElement.GetProperty("via_holders").EnumerateArray().Single(v => v.GetProperty("key").GetString() == "field:Bag.Items");
+            Assert.True(via.GetProperty("retained").GetInt64() > 1_000_000, via.ToString());
+            Assert.Contains("Bag.Items", string.Join(" | ", via.GetProperty("path").EnumerateArray().Select(x => x.GetString())));
+            JsonElement walk = doc.RootElement.GetProperty("stack_walk");
+            Assert.True(walk.GetProperty("stack_roots").GetInt64() > 0);
+            string types = File.ReadAllText(Directory.GetFiles(capDir, "dotnet-1.types.txt", SearchOption.AllDirectories).Single());
+            Assert.Matches(new Regex(@"System\.Byte\[\]"), types);
+            // No half file and no dump is left behind.
+            Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json") || f.EndsWith("dotnet-1.types.txt"), "left behind: " + f));
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("in-run heap capture(s) taken"));
+        }
+
+        [Fact]
+        public void Without_an_in_run_capture_the_exit_capture_stays_and_says_what_it_cannot_see()
+        {
+            string outFile = Temp("inrun-late.jsonl");
+            string capDir = Temp("captures-late");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "10" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.Tools), ("DLA_INRUN", "off")));
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.DoesNotContain("in the run", heap.GetProperty("role").GetString()!);
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("exit capture and cannot see objects held by locals of Main"));
         }
 
         [Fact]
