@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using DlaAgent;
 using Xunit;
 
@@ -852,6 +853,53 @@ namespace DlaDotnet.Tests
             Proc.Records(outFile);
             // The only gcdump is the one of the exit capture, after the thread ended.
             Assert.Single(Lines(mark), l => l.StartsWith("dotnet-gcdump "));
+        }
+
+        [Fact]
+        public void The_phase_file_names_the_exit_step_and_the_tool_that_runs()
+        {
+            string outFile = Temp("phase.jsonl");
+            string capDir = Temp("captures-phase");
+            string mark = Temp("phase.mark");
+            string phaseFile = outFile + ".phase";
+            var seen = new List<string>();
+            using var stop = new CancellationTokenSource();
+            // The stand-in histogram tool takes 1.5 s: long enough to be read while it runs. Its in-run round, started
+            // early in the 600 ms of Main, is still running when the exit path begins.
+            Task watch = Task.Run(() =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    try
+                    {
+                        string line = File.ReadAllText(phaseFile).Trim();
+                        if (line.Length > 0 && (seen.Count == 0 || seen[^1] != line))
+                        {
+                            seen.Add(line);
+                        }
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    Thread.Sleep(20);
+                }
+            });
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "600" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "1500")));
+            stop.Cancel();
+            watch.Wait();
+            Assert.True(r.Code == 0, r.Err);
+            Assert.Single(Proc.Records(outFile));
+            string all = string.Join(" | ", seen);
+            Assert.Matches(@"^exit: the exit record is written \(at \d+ ms\)$", File.ReadAllText(phaseFile).Trim());
+            // The steps come in the order they run: the wait for the in-run round, a step of the exit record, its tool.
+            // (The steps between the readings and the tool take a few ms and can fall between two reads.)
+            int wait = seen.FindIndex(l => l.StartsWith("exit: waiting for the in-run capture to end"));
+            int record = seen.FindIndex(l => l.StartsWith("exit record 1: "));
+            int tool = seen.FindIndex(l => l.StartsWith("running dotnet-gcdump collect (at ") && l.EndsWith(" ms)"));
+            Assert.True(wait >= 0 && wait < record && record < tool, "phases seen: " + all);
         }
 
         [Fact]

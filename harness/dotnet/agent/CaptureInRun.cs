@@ -198,10 +198,12 @@ namespace DlaAgent
             }
             long total = Math.Max(0, Env.Long("DLA_CAPTURE_EXIT_GRACE_MS", ExitGraceMs));
             long kill = Math.Min(ExitKillMs, total / 2);
+            Phase.Mark("exit: waiting for the in-run capture to end (at most " + total + " ms)");
             bool cancelled = false;
             bool ended = JoinBounded(t, total, kill, () =>
             {
                 cancelled = true;
+                Phase.Mark("exit: ending the in-run capture's tool or request");
                 lock (InMu)
                 {
                     inStopped = true;

@@ -152,7 +152,8 @@ namespace DlaAgent
         /// </summary>
         private static void Settle(ICollection<string> limitations)
         {
-            if (listener == null || settleLate)
+            JitListener? waitingOn = Volatile.Read(ref listener);
+            if (waitingOn == null || settleLate)
             {
                 return;
             }
@@ -174,7 +175,10 @@ namespace DlaAgent
             AgentTrace.Mark("settle-begin " + name);
             bool got = Settled.Wait(SettleMs);
             AgentTrace.Mark("settle-end got=" + got);
-            if (!got)
+            // A heap dump of the in-run thread ends the listener (Suspend) without the gate this record holds: a
+            // listener ended or replaced during the wait drops the marker's event, and that says nothing about how
+            // late the runtime hands events over.
+            if (!got && ReferenceEquals(Volatile.Read(ref listener), waitingOn))
             {
                 settleLate = true;
                 limitations.Add("coverage: the runtime did not hand the JIT event of a method compiled at a checkpoint to the listener within " + SettleMs + " ms; the coverage of this record and later ones may miss the methods compiled last");

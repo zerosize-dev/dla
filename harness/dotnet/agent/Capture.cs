@@ -469,6 +469,7 @@ namespace DlaAgent
                         err.AppendLine(e.Data);
                     }
                 };
+                Phase.Mark("running " + Path.GetFileNameWithoutExtension(file) + (args.Length > 0 ? " " + args[0] : "") + (track ? " (in-run capture)" : ""));
                 p.Start();
                 if (track)
                 {

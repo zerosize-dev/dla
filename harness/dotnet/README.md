@@ -51,6 +51,13 @@ not `dotnet run`, so that no parent process loads the hook.
 
 Every record carries the limitation `dotnet runtime that ran: <FrameworkDescription>` once.
 
+The agent writes what the process is doing to `<DLA_HARNESS_OUT>.phase` (one line, overwritten, ending
+`(at <ms> ms)` of the agent clock) at the steps that can take long: `exit: ending the sampler and the in-run
+capture`, `exit: waiting for the in-run capture to end (at most <n> ms)`, `exit: ending the in-run capture's tool or
+request`, `<phase> record <seq>: forced collection and readings` and then `: probes`, `: coverage`, `: captures` (not
+for `tick` records), `running <tool> <verb>` with ` (in-run capture)` for a tool of the in-run thread, and `exit: the
+exit record is written`. `dla harness run` appends the last line to the note of a point it killed at its timeout.
+
 ### Modes
 
 - `driver`: the hook publishes two delegates in the AppDomain data and does not link to the driver:

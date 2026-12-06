@@ -145,9 +145,11 @@ namespace DlaAgent
             try
             {
                 // Readings and captures that end after this point would read a dead heap: dropped.
+                Phase.Mark("exit: ending the sampler and the in-run capture");
                 Sampler.Stop();
                 Capture.StopInRun();
                 Dump.Exit(exitX, true);
+                Phase.Mark("exit: the exit record is written");
             }
             catch (Exception e)
             {

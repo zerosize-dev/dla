@@ -197,6 +197,11 @@ namespace DlaAgent
                 limits.Add("dotnet runtime that ran: " + RuntimeInformation.FrameworkDescription);
             }
             SortedDictionary<string, long>? pre = null;
+            string step = phase + " record " + seq;
+            if (phase != "tick")
+            {
+                Phase.Mark(step + ": forced collection and readings");
+            }
             if (forceGc)
             {
                 pre = Values.ReadPre();
@@ -222,8 +227,11 @@ namespace DlaAgent
                 {
                     purge = Values.RunPurge(Env.Get("DLA_PURGE"), limits);
                 }
+                Phase.Mark(step + ": probes");
                 probes = Probe.ReadAll(limits);
+                Phase.Mark(step + ": coverage");
                 cover = Cover.Snapshot(seq, last, limits);
+                Phase.Mark(step + ": captures");
                 captures = Capture.Take(seq, phase == "checkpoint", last, limits);
             }
             limits.InsertRange(0, DrainPending());
