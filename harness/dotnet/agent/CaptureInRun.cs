@@ -134,9 +134,17 @@ namespace DlaAgent
                 string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
                 var ready = new Thread(() =>
                 {
-                    DiagIpc.Warm();
-                    DiskSkip(d, 0);
-                    PrepareRequestPath();
+                    // An exception here would end the program on this thread before Main runs: whatever fails, the
+                    // request makes itself ready later, as it did before.
+                    try
+                    {
+                        DiagIpc.Warm();
+                        DiskSkip(d, 0);
+                        PrepareRequestPath();
+                    }
+                    catch (Exception)
+                    {
+                    }
                 })
                 {
                     IsBackground = true,

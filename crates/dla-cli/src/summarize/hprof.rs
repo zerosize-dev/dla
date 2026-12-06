@@ -965,9 +965,14 @@ fn series_part(
             .map(|v| v.key.clone())
             .min()
     };
-    let is_thread = |key: &str| latest(key).is_some_and(|h| h.kind == HolderKind::Thread);
+    // Only a thread that holds a via holder's set waits for that holder's finding; every other
+    // holder keeps the retained order, so the finding ids of other summaries do not move.
+    let waits: Vec<bool> = passed
+        .iter()
+        .map(|(k, _)| same_set_via(k).is_some())
+        .collect();
     let mut order: Vec<usize> = (0..passed.len()).collect();
-    order.sort_by_key(|&i| is_thread(&passed[i].0));
+    order.sort_by_key(|&i| waits[i]);
     let mut cand_json = Vec::new();
     let mut tie_of: Vec<(String, Tie)> = Vec::new();
     let mut rows: Vec<TiedRow> = Vec::new();

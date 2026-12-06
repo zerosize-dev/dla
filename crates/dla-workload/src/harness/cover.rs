@@ -1777,9 +1777,7 @@ mod tests {
             ])
         );
         assert!(
-            !ex.limitations
-                .iter()
-                .any(|l| l.contains(dla_core::runtime::DOTNET_PENDING_MARKER)),
+            !ex.limitations.iter().any(|l| l.contains("DOTNET-PENDING")),
             "{:?}",
             ex.limitations
         );

@@ -141,3 +141,18 @@ fn a_via_holder_with_less_than_half_of_the_thread_keeps_two_findings() {
         "{v}"
     );
 }
+
+#[test]
+fn a_thread_that_holds_no_via_holders_set_keeps_its_place_in_the_retained_order() {
+    // The thread keeps four times what the via holder keeps, so it is not the same set: it is
+    // the larger holder and is added first, as it was before the same-set rule.
+    let (v, ledger) = series(&[
+        (1_000_000, 4_000_000),
+        (1_500_000, 6_000_000),
+        (2_000_000, 8_000_000),
+    ]);
+    assert_eq!(v["gate"], "pass", "{v}");
+    let added = findings_added(&ledger);
+    assert_eq!(added.len(), 2, "{added:?}");
+    assert_eq!(added[0]["owner"], THREAD, "{added:?}");
+}

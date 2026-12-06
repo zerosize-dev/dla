@@ -276,13 +276,6 @@ pub(crate) fn sites(hits: &[StaticHit], rule: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// DLA rows shipped with `verified = false` until their fixture pair passes in CI.
-    const UNVERIFIED_DLA: [&str; 3] = [
-        "dla/dotnet-unbounded-collection",
-        "dla/dotnet-event-no-unsubscribe",
-        "dla/dotnet-timer-no-dispose",
-    ];
-
     const TABLES: [(Runtime, &str, &str); 7] = [
         (
             Runtime::Jvm,
@@ -480,10 +473,7 @@ mod tests {
                 assert_eq!(d.rule, info.rule);
                 assert_eq!(d.suggested_archetype, info.archetype, "{id}");
                 assert!((d.precision_prior - info.prior).abs() < 1e-9, "{id}");
-                assert!(
-                    d.verified || UNVERIFIED_DLA.contains(&id.as_str()),
-                    "{id} must be verified"
-                );
+                assert!(d.verified, "{id} must be verified");
                 assert!(info.rule.starts_with(&format!("{name}-")), "{id} naming");
             }
         }

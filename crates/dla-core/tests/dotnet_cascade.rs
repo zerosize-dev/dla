@@ -14,7 +14,7 @@ use dla_core::{
     queue::batch_command,
     rank::is_non_product_site,
     release::{RemoverRun, remover_run},
-    runtime::{DOTNET_PENDING_MARKER, Runtime},
+    runtime::Runtime,
     series::{SeriesRegion, Unit, column_meta},
     trend::LIVE_HEAP_COLUMNS,
 };
@@ -100,7 +100,7 @@ fn manifest(rt: Runtime) -> HarnessManifest {
 fn remover_run_site(rt: Runtime) -> Answer {
     let dir = tempfile::tempdir().unwrap();
     match remover_run(dir.path(), &manifest(rt), None, "src/a.cs:10") {
-        RemoverRun::NotShown(why) if why.contains(DOTNET_PENDING_MARKER) => pending(&why),
+        RemoverRun::NotShown(why) if rt == Runtime::Dotnet && why.is_empty() => pending(&why),
         _ => Ok(()),
     }
 }
@@ -138,16 +138,16 @@ fn is_test_file_site(rt: Runtime) -> Answer {
 
 fn batch_driver_site(rt: Runtime) -> Answer {
     let text = batch_command(rt.as_str(), false);
-    if text.contains(DOTNET_PENDING_MARKER) {
+    if rt == Runtime::Dotnet && !text.contains("--lang dotnet") {
         return pending(&text);
     }
     Ok(())
 }
 
 fn batch_loop_site(rt: Runtime) -> Answer {
-    // Only the runtimes that have a test loop answer with a loop command; dotnet's is pending.
+    // A .NET queue has no class-by-class test batches: the loop is its own first step.
     let text = batch_command(rt.as_str(), true);
-    if text.contains(DOTNET_PENDING_MARKER) {
+    if rt == Runtime::Dotnet && !text.contains("--lang dotnet") {
         return pending(&text);
     }
     Ok(())
@@ -165,7 +165,7 @@ fn hook_hint_site(rt: Runtime) -> Answer {
         test_loop: false,
     };
     let text = h.fix("run-1");
-    if text.contains(DOTNET_PENDING_MARKER) {
+    if rt == Runtime::Dotnet && !text.contains("--lang dotnet --dotnet-test") {
         return pending(&text);
     }
     Ok(())

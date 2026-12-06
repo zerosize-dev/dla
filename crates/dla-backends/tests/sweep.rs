@@ -781,8 +781,7 @@ fn shipped_detector_tables_are_valid_and_complete() {
                 .unwrap_or_else(|e| panic!("{lang}: {}", e.message));
         for d in &t.detector {
             ids.insert(d.id.clone());
-            // The C# rules ship unverified until their fixture pairs pass (VERIFY.md).
-            if d.backend == "dla" && lang != "dotnet" {
+            if d.backend == "dla" {
                 assert!(
                     d.verified,
                     "{} is a DLA-owned rule and must be verified",
