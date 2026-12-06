@@ -592,7 +592,9 @@ namespace DlaDotnet.Tests
             Assert.True(m.Success, line);
             long at = long.Parse(m.Groups[1].Value);
             Assert.True(at >= target, "requested after " + at + " bytes, asked for " + target);
-            Assert.True(at - startAgain <= 330_000, "requested after " + at + " bytes, asked for " + target + " (start-up " + startAgain + " bytes): more than 10% of the 300 KB over");
+            // Measured from the target, not from this run's start-up bytes: those can differ from the first run's by a few
+            // KB, and the target was set from the first run's.
+            Assert.True(at - target <= 30_000, "requested after " + at + " bytes, asked for " + target + " (start-up " + startAgain + " bytes in this run, " + start + " in the first): more than 10% of the 300 KB over");
         }
 
         [Fact]
