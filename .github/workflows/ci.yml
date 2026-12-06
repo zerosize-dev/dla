@@ -295,7 +295,6 @@ jobs:
         run: ./target/debug/dla-bench dynamic --only dotnet- --json "$RUNNER_TEMP/dotnet-dynamic.json"
         env:
           DLA_AGENT_TRACE: ${{ runner.temp }}/dotnet-dynamic.logs/agent-trace
-      # Build servers and node reuse keep files of the work copies open on Windows.
       # Artifacts cannot always be fetched, so a failure also prints the summaries and the request
       # phases of the points that asked for an in-run dump.
       - name: Print the dotnet summaries and agent traces
@@ -307,6 +306,7 @@ jobs:
             [ -f "$f" ] || continue
             if head -1 "$f" | grep -q "at_ms=[0-9]"; then echo "== $f"; grep -v sampler-gc "$f" | head -60; fi
           done
+      # Build servers and node reuse keep files of the work copies open on Windows.
       - name: Stop the .NET build servers
         if: always()
         run: dotnet build-server shutdown

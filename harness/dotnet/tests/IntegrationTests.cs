@@ -606,26 +606,32 @@ namespace DlaDotnet.Tests
         [Fact]
         public void With_DLA_CAPTURE_AT_ALLOC_the_gate_is_waited_for_from_the_time_the_bytes_were_reached()
         {
-            // The clock time (100 ms) is long past when the 4 MB is reached, and the gate is held until 700 ms. The wait
-            // for the gate must run 50 ms from the time the bytes were reached, so the request goes out about 50 ms (about
-            // 1 MB of this app's allocation) after the target, not 5 ms after it.
+            // The clock time (100 ms) is long past when the 4 MB is reached, and the gate is held until 2500 ms (the app
+            // reaches the bytes at about 200 ms on Linux and at about 1 s on macOS, where its sleeps of 10 ms last up to
+            // 50 ms). The wait for the gate must run 50 ms from the time the bytes were reached, so the request goes out
+            // about 50 ms after them, not 5 ms after them.
             const long target = 4_000_000;
             string outFile = Temp("at-alloc-gate.jsonl");
             string capDir = Temp("captures-at-alloc-gate");
             var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
                 env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
-                    ("INRUN_HOLD_GATE", "20,700"),
+                    ("INRUN_HOLD_GATE", "20,2500"),
                     ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
             Assert.True(r.Code == 0, r.Err);
             JsonElement rec = Assert.Single(Proc.Records(outFile));
             string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
             Assert.Contains(lines, l => l.Contains("the collection gate was still held"));
             string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
-            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested");
+            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested, the bytes reached at (\d+) ms$");
             Assert.True(m.Success, line);
-            long at = long.Parse(m.Groups[2].Value);
-            Assert.True(at >= target + 600_000, "requested after " + at + " bytes, the target was " + target + ": the gate was not waited for 50 ms");
+            Assert.True(long.Parse(m.Groups[2].Value) >= target, line);
+            string when = Assert.Single(lines, l => l.Contains("in-run heap dump requested at"));
+            Match r2 = Regex.Match(when, @"requested at (\d+) ms");
+            Assert.True(r2.Success, when);
+            double waited = double.Parse(r2.Groups[1].Value) - double.Parse(m.Groups[3].Value);
+            // A timed wait can end up to 4 ms early on Linux (the runtime's coarse tick), and both times are rounded.
+            Assert.True(waited >= 44, "requested " + waited + " ms after the bytes were reached: the gate was not waited for 50 ms from then");
         }
 
         [Fact]
@@ -726,7 +732,10 @@ namespace DlaDotnet.Tests
             }
             else
             {
-                string file = Directory.GetFiles(Path.GetTempPath(), "dotnet-diagnostic-" + pid + "-*-socket").Single();
+                // A process that was killed leaves its socket behind, and a later process can get its pid: the newest
+                // socket is the live one (the agent picks it the same way).
+                string file = Directory.GetFiles(Path.GetTempPath(), "dotnet-diagnostic-" + pid + "-*-socket")
+                    .OrderByDescending(File.GetLastWriteTimeUtc).First();
                 var sock = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
                 sock.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint(file));
                 s = new System.Net.Sockets.NetworkStream(sock, true);

@@ -344,18 +344,24 @@ namespace DlaAgent
                     // The lead wait also watches the counter: a run that is faster than its calibration run
                     // may reach the bytes before the clock reaches the lead, and then it must not wait.
                     long seen = 0;
-                    while (lead > 0 && !(reached = (seen = Allocated(alloc)) >= alloc))
+                    while (lead > 0 && !(reached = (seen = Allocated()) >= alloc))
                     {
-                        if (PauseForBytes(seen, alloc))
+                        if (Pause(BytesDueMs(seen, alloc), lead, MaxProjectedWaitMs))
                         {
                             return;
                         }
                         lead = at - PreconnectLeadMs - Dump.ElapsedMs;
                     }
                 }
-                else if (lead > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(lead))))
+                else
                 {
-                    return;
+                    while ((lead = at - PreconnectLeadMs - Dump.ElapsedMs) > 0)
+                    {
+                        if (Pause(double.PositiveInfinity, lead))
+                        {
+                            return;
+                        }
+                    }
                 }
                 AgentTrace.Mark("lead-end reached=" + reached);
                 if (Draining)
@@ -393,27 +399,26 @@ namespace DlaAgent
                 // connection is held ahead and the request connects by itself. The poll waits on a flag and reads
                 // a counter: it allocates nothing, so it does not move the number it watches.
                 long now;
-                while ((now = Allocated(alloc)) < alloc)
+                while ((now = Allocated()) < alloc)
                 {
-                    if (PauseForBytes(now, alloc) || Draining)
+                    if (Pause(BytesDueMs(now, alloc), double.PositiveInfinity, MaxProjectedWaitMs) || Draining)
                     {
                         return;
                     }
                 }
                 // The collection gate is waited for from the time the bytes were reached, not from the clock time.
-                askedAt = Math.Max(at, Dump.ElapsedMs);
-                AgentTrace.Mark("bytes-reached exact=" + GC.GetTotalAllocatedBytes(true));
-
+                bytesReachedMs = Dump.ElapsedMs;
+                askedAt = Math.Max(at, bytesReachedMs);
+                AgentTrace.Mark("bytes-reached");
             }
             else
             {
-                // A timed wait is measured on the runtime's coarse tick count (4 ms steps on Linux), so it can end a few
-                // milliseconds before the time asked for; the request is made ready before Main and goes out at once, so
-                // it would go out early. What is left is waited for again.
-                double wait;
-                while ((wait = at - Dump.ElapsedMs) > 0)
+                // A timed wait can end a few milliseconds early (it is measured on the runtime's coarse tick count, 4 ms
+                // steps on Linux) or well past the time asked for (see Pause); the request is made ready before Main and
+                // goes out at once, so the time is waited for in steps and the last stretch is spun.
+                while (Dump.ElapsedMs < at)
                 {
-                    if (InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+                    if (Pause(at - Dump.ElapsedMs))
                     {
                         return;
                     }
@@ -437,27 +442,96 @@ namespace DlaAgent
         }
 
         /// <summary>
-        /// One pause of the poll for the bytes. Far from the target it is a timed wait of 1 ms; once the counter is within 10%
-        /// of the target it only yields the processor, because a timed wait of 1 ms can last 15 ms on Windows, and the request
-        /// would then go out well past the work it was set for. Returns true when the exit began.
+        /// The bytes the process has allocated, as the runtime counts them without stopping anything: a thread's whole
+        /// allocation context counts when the thread gets it, so the count runs ahead of the work by tens of KB. It is
+        /// the count the target was taken from (dotnet.allocated_bytes of the calibration run). The exact count stops
+        /// every managed thread to read their allocation contexts, so it is not read in a poll.
         /// </summary>
-        private static long Allocated(long target)
+        private static long Allocated()
         {
-            // The quick reading counts a whole allocation context as allocated when the thread gets it, so it runs
-            // ahead of the work by tens of KB. Within 10% of the target the exact reading is used: it is what a
-            // request set for the target should be measured against.
-            long seen = GC.GetTotalAllocatedBytes(false);
-            return seen >= target - target / 10 ? GC.GetTotalAllocatedBytes(true) : seen;
+            return GC.GetTotalAllocatedBytes(false);
         }
 
-        private static bool PauseForBytes(long seen, long target)
+        // The poll's last reading, when it was taken, and the bytes per ms the process allocated up to it.
+        private static long pollBytes;
+        private static double pollAt = -1;
+        private static double pollRate;
+        private static double pollSpinUntil;
+
+        // The most a timed wait of this process has run past the time it asked for, in ms (at most MaxOverrunMs). A wait
+        // of 1 ms lasts up to 15 ms on Windows and 5 to 20 ms on the macOS CI machines, so that is where it starts there.
+        private static double waitOverrun = OperatingSystem.IsWindows() ? 16 : OperatingSystem.IsMacOS() ? 20 : 1;
+        private const double MaxOverrunMs = 250;
+
+        // The longest timed wait asked for on a projection of the bytes. A projection is a guess: the rate of the first
+        // ms of a run is often a small part of its rate later, and a wait of half the projected time once lasted past
+        // the end of a 3 s run, so no dump was taken in the run.
+        private const double MaxProjectedWaitMs = 10;
+
+        // The last stretch before something due is spun at least this long, whatever the overruns seen: a busy machine
+        // makes a timed wait of 3 ms last 5, and an app that allocates 16 KB per ms is then 10% past a target of 300 KB.
+        private const double SpinWithinMs = 8;
+
+        // The ms into the run when the process had allocated the DLA_CAPTURE_AT_ALLOC bytes (-1 when it did not).
+        private static double bytesReachedMs = -1;
+
+        /// <summary>
+        /// The ms until the process reaches <paramref name="target"/> bytes at the rate it allocated over the last reading
+        /// (infinity while it allocates nothing). The first 2 ms of a poll are spun to measure the rate: a fast run can be
+        /// a few ms from the target when the request is ready.
+        /// </summary>
+        private static double BytesDueMs(long seen, long target)
         {
-            if (seen >= target - target / 10)
+            double now = Dump.ElapsedMs;
+            if (pollAt < 0)
             {
-                Thread.Yield();
+                pollAt = now;
+                pollBytes = seen;
+                pollSpinUntil = now + 2;
+            }
+            else if (now - pollAt >= 1)
+            {
+                pollRate = (seen - pollBytes) / (now - pollAt);
+                pollAt = now;
+                pollBytes = seen;
+            }
+            if (now < pollSpinUntil)
+            {
+                return 0;
+            }
+            return pollRate > 0 ? (target - seen) / pollRate : double.PositiveInfinity;
+        }
+
+        /// <summary>
+        /// One pause of a wait for something due in <paramref name="dueMs"/> (infinity when not known), that is to end no
+        /// later than <paramref name="limitMs"/> from now. Within SpinWithinMs or two overruns of a timed wait of the due
+        /// time, whichever is longer, it spins: it neither waits nor yields, because a yield can give the processor away
+        /// for a whole time slice. Before that
+        /// it is a timed wait of at most half the time left, because a timed wait can run well past the time it asked for:
+        /// on macOS one of 1 ms lasted 5 to 20 ms and one of 450 ms ended 130 ms late, and the request went out with the
+        /// work done 60 to 100% past the point it was set for. No timed wait is longer than <paramref name="maxAskMs"/>.
+        /// Returns true when the exit began.
+        /// </summary>
+        private static bool Pause(double dueMs, double limitMs = double.PositiveInfinity, double maxAskMs = double.PositiveInfinity)
+        {
+            if (dueMs <= Math.Max(SpinWithinMs, 2 * waitOverrun + 1))
+            {
+                Thread.SpinWait(32);
                 return InDone.IsSet;
             }
-            return InDone.Wait(1);
+            double left = Math.Min(dueMs, limitMs);
+            int ask = double.IsInfinity(left) ? 1 : (int)Math.Max(1, Math.Min(Math.Min(left / 2, maxAskMs), int.MaxValue));
+            double start = Dump.ElapsedMs;
+            if (InDone.Wait(ask))
+            {
+                return true;
+            }
+            double over = Dump.ElapsedMs - start - ask;
+            if (over > waitOverrun)
+            {
+                waitOverrun = Math.Min(over, MaxOverrunMs);
+            }
+            return false;
         }
 
         private static bool InRunHeap(string d, bool viaRuntime, long askedAtMs, bool diskChecked)
@@ -484,7 +558,7 @@ namespace DlaAgent
                 // The time of the request is the time the heap is frozen at (the runtime freezes it a few
                 // milliseconds after it got the request; a tool needs 0.2 to 0.5 s of its own start-up first).
                 double requested = Dump.ElapsedMs;
-                long allocAtRequest = GC.GetTotalAllocatedBytes(true);
+                long allocAtRequest = Allocated();
                 string via = "";
                 bool written = false;
                 if (viaRuntime)
@@ -516,7 +590,7 @@ namespace DlaAgent
                         try
                         {
                             // The bytes are read when the request goes out, after the wait for the gate.
-                            allocAtRequest = GC.GetTotalAllocatedBytes(true);
+                            allocAtRequest = Allocated();
                             why = DiagIpc.WriteHeapDump(dump, out requested);
                             AgentTrace.Mark("written requested=" + requested.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) + " why=" + (why ?? "-"));
                         }
@@ -775,7 +849,7 @@ namespace DlaAgent
             long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
             if (atAlloc > 0)
             {
-                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest + " bytes allocated when it was requested");
+                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest + " bytes allocated when it was requested" + (bytesReachedMs >= 0 ? ", the bytes reached at " + Ms0(bytesReachedMs) + " ms" : ""));
             }
             string file = "dotnet-" + seq + ".heap.json";
             string helper = HelperDll();
