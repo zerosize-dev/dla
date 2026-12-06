@@ -469,7 +469,9 @@ namespace DlaAgent
                         err.AppendLine(e.Data);
                     }
                 };
-                Phase.Mark("running " + Path.GetFileNameWithoutExtension(file) + (args.Length > 0 ? " " + args[0] : "") + (track ? " (in-run capture)" : ""));
+                // The helper runs as `dotnet <path of the helper> <verb>`: its file name and verb, not the path.
+                string what = args.Length == 0 ? "" : Path.IsPathRooted(args[0]) ? " " + Path.GetFileName(args[0]) + (args.Length > 1 ? " " + args[1] : "") : " " + args[0];
+                Phase.Mark("running " + Path.GetFileNameWithoutExtension(file) + what + (track ? " (in-run capture)" : ""));
                 p.Start();
                 if (track)
                 {

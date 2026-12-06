@@ -69,6 +69,8 @@ namespace DlaAgent
         private static Thread? inThread;
         private static bool inStopped;
         private static string? heldGcdump;
+        /// <summary>Why the newest in-run histogram round failed, for the exit record's histogram note.</summary>
+        private static string? lastHistogramWhy;
         private static double heldGcdumpMs;
         private static int heapRounds;
         private static int histogramRounds;
@@ -829,6 +831,10 @@ namespace DlaAgent
             lock (InMu)
             {
                 InRunNotes.Add("dotnet in-run " + kind + " capture failed: " + why);
+                if (kind == "histogram")
+                {
+                    lastHistogramWhy = why;
+                }
             }
         }
 
@@ -1047,8 +1053,27 @@ namespace DlaAgent
             }
             if (gcdump == null)
             {
-                limitations.Add("dotnet command mode: no in-run histogram capture was taken (the process ended before the first one finished, or the capture failed); the histogram is an exit capture and cannot see objects held by locals of Main");
-                return Histogram(d, seq);
+                // No exit attempt: dotnet-gcdump needs the runtime's diagnostics port, which the runtime closes
+                // before the exit handlers run. On Linux the attempt failed within 150 ms (exit 255); on the
+                // Windows CI machines it never wrote a file and once did not return, so the harness killed the
+                // point at its 300 s limit with the exit record unwritten.
+                string? why;
+                lock (InMu)
+                {
+                    why = lastHistogramWhy;
+                }
+                string noFile = "dotnet-" + seq + ".types.txt";
+                var none = Stopwatch.StartNew();
+                limitations.Add("dotnet command mode: no in-run histogram capture was taken (" + (why != null ? "the capture failed" : "the process ended before the first one finished") + "), and none is taken at exit: the runtime has closed its diagnostics port by then");
+                if (why != null)
+                {
+                    return Failed("histogram", noFile, none, "in the run: " + why);
+                }
+                if (ToolsDir() == null || !File.Exists(ToolPath("dotnet-gcdump")))
+                {
+                    return Failed("histogram", noFile, none, MissingHint + " (dotnet-gcdump not found in " + (ToolsDir() ?? "DLA_DOTNET_TOOLS unset") + ")");
+                }
+                return Failed("histogram", noFile, none, "no in-run histogram capture finished before the process ended, and the runtime closes its diagnostics port before the exit handlers run, so a command-mode process cannot be captured at its end; use a driver, the test loop or an attach window");
             }
             limitations.Add("dotnet command mode: " + histogramRounds + " in-run histogram capture(s) taken, the newest kept");
             string file = "dotnet-" + seq + ".types.txt";

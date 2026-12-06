@@ -851,8 +851,31 @@ namespace DlaDotnet.Tests
                     ("DLA_CAPTURE_AT_MS", "200"), ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "1500")));
             Assert.True(r.Code == 0, r.Err);
             Proc.Records(outFile);
-            // The only gcdump is the one of the exit capture, after the thread ended.
-            Assert.Single(Lines(mark), l => l.StartsWith("dotnet-gcdump "));
+            // No gcdump at all: no round starts after the exit path began, and the exit record does not try one.
+            Assert.DoesNotContain(Lines(mark), l => l.StartsWith("dotnet-gcdump "));
+        }
+
+        [Fact]
+        public void Without_an_in_run_histogram_the_exit_record_starts_no_gcdump_and_says_why()
+        {
+            string outFile = Temp("hist-exit.jsonl");
+            string capDir = Temp("captures-hist-exit");
+            string mark = Temp("hist-exit.mark");
+            var clock = Stopwatch.StartNew();
+            // No in-run capture, and a stand-in tool that would run for two minutes: a gcdump started at exit
+            // would hold the exit (on Windows the real one once did not return in 300 s).
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "300" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_INRUN", "off"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "120000")));
+            double seconds = clock.Elapsed.TotalSeconds;
+            Assert.True(r.Code == 0, r.Err);
+            Assert.True(seconds < 30, "the run took " + seconds + " s");
+            Assert.DoesNotContain(Lines(mark), l => l.StartsWith("dotnet-gcdump "));
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement hist = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "histogram");
+            Assert.Contains("closes its diagnostics port before the exit handlers run", hist.GetProperty("error").GetString()!);
+            Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("none is taken at exit"));
         }
 
         [Fact]
@@ -864,8 +887,9 @@ namespace DlaDotnet.Tests
             string phaseFile = outFile + ".phase";
             var seen = new List<string>();
             using var stop = new CancellationTokenSource();
-            // The stand-in histogram tool takes 1.5 s: long enough to be read while it runs. Its in-run round, started
-            // early in the 600 ms of Main, is still running when the exit path begins.
+            // The diagnostics endpoint is off, so the in-run heap dump at 200 ms goes through the stand-in dotnet-dump,
+            // which takes 1.5 s: it is still running when the 600 ms of Main end. The exit heap capture then starts
+            // the runtime's own dump writer.
             Task watch = Task.Run(() =>
             {
                 while (!stop.IsCancellationRequested)
@@ -886,20 +910,25 @@ namespace DlaDotnet.Tests
             });
             var r = Proc.Run("dotnet", new[] { apps.Ticker, "600" },
                 env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
-                    ("DLA_CAPTURE", "histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
-                    ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "1500")));
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "200"), ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MARK", mark), ("SLEEPER_MS", "1500")));
             stop.Cancel();
             watch.Wait();
             Assert.True(r.Code == 0, r.Err);
             Assert.Single(Proc.Records(outFile));
             string all = string.Join(" | ", seen);
             Assert.Matches(@"^exit: the exit record is written \(at \d+ ms\)$", File.ReadAllText(phaseFile).Trim());
-            // The steps come in the order they run: the wait for the in-run round, a step of the exit record, its tool.
-            // (The steps between the readings and the tool take a few ms and can fall between two reads.)
+            Assert.Contains(seen, l => l.StartsWith("running dotnet-dump collect (in-run capture) (at "));
+            // The steps come in the order they run: the wait for the in-run capture (about a second), the dump writer
+            // and the helper that reads its dump (hundreds of ms each).
             int wait = seen.FindIndex(l => l.StartsWith("exit: waiting for the in-run capture to end"));
+            int tool = seen.FindIndex(l => l.StartsWith("running createdump --withheap (at ") && l.EndsWith(" ms)"));
+            int helper = seen.FindIndex(l => l.StartsWith("running dotnet DlaDotnetTools.dll heap (at "));
+            Assert.True(wait >= 0 && wait < tool && tool < helper, "phases seen: " + all);
+            // The steps of the record before the tool (readings, probes, coverage) take a few ms and can fall between
+            // two reads (on a CI machine all of them did); a step that was read is in its place.
             int record = seen.FindIndex(l => l.StartsWith("exit record 1: "));
-            int tool = seen.FindIndex(l => l.StartsWith("running dotnet-gcdump collect (at ") && l.EndsWith(" ms)"));
-            Assert.True(wait >= 0 && wait < record && record < tool, "phases seen: " + all);
+            Assert.True(record < 0 || (wait < record && record < tool), "phases seen: " + all);
         }
 
         [Fact]
