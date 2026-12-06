@@ -139,13 +139,16 @@ namespace DlaAgent
         /// until <paramref name="untilMs"/> on the agent clock or until <paramref name="cancelled"/>.
         /// Without a connection the request connects by itself, as before.
         /// </summary>
+        internal static string ZConn = "";
         internal static void Preconnect(double untilMs, Func<bool> cancelled)
         {
             try
             {
                 while (!cancelled())
                 {
+                    double zc0 = Dump.ElapsedMs;
                     Stream? s = Connect(out string? why);
+                    ZConn = zc0 + "->" + Dump.ElapsedMs;
                     if (s != null)
                     {
                         lock (Mu)
@@ -217,6 +220,26 @@ namespace DlaAgent
             }
         }
 
+        private static string? NamedEndpoint(string dir, int pid)
+        {
+            try
+            {
+                if (!OperatingSystem.IsLinux())
+                {
+                    return null;
+                }
+                string stat = File.ReadAllText("/proc/self/stat");
+                string[] rest = stat.Substring(stat.LastIndexOf(')') + 2).Split(' ');
+                // The start time is field 22; the fields after the name start at field 3.
+                string path = Path.Combine(dir, "dotnet-diagnostic-" + pid + "-" + rest[19] + "-socket");
+                return File.Exists(path) ? path : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
         private static Stream? Connect(out string? why)
         {
             why = null;
@@ -241,7 +264,14 @@ namespace DlaAgent
                 string dir = Path.GetTempPath();
                 string? best = null;
                 DateTime bestTime = DateTime.MinValue;
-                foreach (string f in Directory.GetFiles(dir, "dotnet-diagnostic-" + pid + "-*-socket"))
+                // Where the temp directory is large, listing it takes 10 ms or more: on Linux the name is built from the
+                // start time of the process (the runtime does the same), and the listing is the fallback.
+                string? named = NamedEndpoint(dir, pid);
+                if (named != null)
+                {
+                    best = named;
+                }
+                foreach (string f in best != null ? Array.Empty<string>() : Directory.GetFiles(dir, "dotnet-diagnostic-" + pid + "-*-socket"))
                 {
                     DateTime t = File.GetLastWriteTimeUtc(f);
                     if (best == null || t > bestTime)

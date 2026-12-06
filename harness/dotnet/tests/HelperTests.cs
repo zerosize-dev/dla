@@ -26,6 +26,7 @@ namespace DlaDotnet.Tests
         [InlineData(new[] { "heap", "a.dmp", "b.dmp" }, "unexpected argument 'b.dmp'")]
         [InlineData(new[] { "heap", "a.dmp", "--bogus", "1" }, "unknown option --bogus")]
         [InlineData(new[] { "heap", "a.dmp", "--top" }, "option --top needs a value")]
+        [InlineData(new[] { "heap", "a.dmp", "--main" }, "option --main needs a value")]
         [InlineData(new[] { "heap", "a.dmp", "--top", "x" }, "--top needs a whole number")]
         [InlineData(new[] { "heap", "a.dmp", "--max-objects", "0" }, "--max-objects needs a whole number of at least 1")]
         [InlineData(new[] { "alloc", "a.nettrace", "--dac", "x" }, "unknown option --dac")]

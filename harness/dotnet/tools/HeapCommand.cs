@@ -20,6 +20,7 @@ namespace DlaDotnetTools
         public const int MaxPath = 12;
         public const int FanOut = 16;
         public const int DefaultMaxObjects = 5_000_000;
+        public const int FanOutWalkLimit = 100_000;
 
         // A synthetic node above the objects: one per static field, thread static field, thread or
         // group of handle roots.
@@ -256,6 +257,14 @@ namespace DlaDotnetTools
 
             var conservative = new List<(string Thread, ulong Address)>();
             summary.StackWalk = CheckStackWalk(rt, target, a => Find(a) >= 0, conservative);
+            string? mainSpec = o.Get("--main");
+            if (mainSpec != null && taken != null && taken.StartsWith("in-run:", StringComparison.Ordinal) && MainHasReturned(rt, target, mainSpec))
+            {
+                // The agent asked for the dump while Main ran, but the heap was frozen after Main returned: the locals of
+                // Main are gone, so this is an exit dump whatever was asked for.
+                summary.Notes.Add("requested in the run at " + taken.Substring("in-run:".Length) + " ms, but Main had returned when the heap was frozen");
+                summary.Header.Taken = "exit";
+            }
             foreach (ScannedThread st in summary.StackWalk.Scanned)
             {
                 summary.Notes.Add("conservative stack scan of " + st.Thread + " (" + st.Reason + "), leaf " + st.Leaf + ": " + st.RootsAdded + " root(s) added"
@@ -917,6 +926,179 @@ namespace DlaDotnetTools
                     }
                 }
                 long min = Math.Max(retained[superRoot] / 100, ViaMinBytes);
+
+                // The accumulation point below a top member: where the heavy path of the dominator tree fans out.
+                int AccumulationPoint(int top)
+                {
+                    int at = top;
+                    int steps = 0;
+                    while (kids[at] > 0 && kids[at] < FanOut && steps++ < MaxPath)
+                    {
+                        int hc = heavy[at];
+                        if (hc < 0 || retained[hc] * 2 < retained[at])
+                        {
+                            break;
+                        }
+                        at = hc;
+                    }
+                    return at;
+                }
+
+                // A set is named by the field nearest above the point where it fans out. In a cycle every root reaches
+                // every member, so neither the order of the roots nor the first field below a root says who holds the
+                // set. The container where the set fans out does not move, and the program's field nearest above it
+                // is the one the program adds to. The walk goes backwards from that point, shortest first. It never
+                // enters the objects below the point (members that point back up), and it only passes through the
+                // dominator subtree of the top member: an object outside it can only hold the top member itself.
+                int[]? revStart = null;
+                int[]? revSrc = null;
+                void BuildReverse()
+                {
+                    revStart = new int[n + 2];
+                    for (int v = 0; v < n; v++)
+                    {
+                        for (int e = start[v]; e < start[v + 1]; e++)
+                        {
+                            int w = targets[e];
+                            if (w < n)
+                            {
+                                revStart[w + 1]++;
+                            }
+                        }
+                    }
+                    for (int v = 0; v < n; v++)
+                    {
+                        revStart[v + 1] += revStart[v];
+                    }
+                    revSrc = new int[revStart[n]];
+                    var fill = new int[n];
+                    for (int v = 0; v < n; v++)
+                    {
+                        for (int e = start[v]; e < start[v + 1]; e++)
+                        {
+                            int w = targets[e];
+                            if (w < n)
+                            {
+                                revSrc[revStart[w] + fill[w]++] = v;
+                            }
+                        }
+                    }
+                }
+                bool[] SubtreeOf(int rootNode)
+                {
+                    var inside = new bool[n];
+                    foreach (int v in order)
+                    {
+                        if (v < n)
+                        {
+                            int d = idom[v];
+                            inside[v] = v == rootNode || (d >= 0 && d < n && inside[d]);
+                        }
+                    }
+                    return inside;
+                }
+                (string Key, int Holder, int Held, (string Decl, string Raw, string Name) Field)? FanOutName(int top)
+                {
+                    int at = AccumulationPoint(top);
+                    if (revStart == null)
+                    {
+                        BuildReverse();
+                    }
+                    bool[] inTop = SubtreeOf(top);
+                    bool[] belowAt = SubtreeOf(at);
+                    var live = new bool[n];
+                    foreach (int v in order)
+                    {
+                        if (v < n)
+                        {
+                            live[v] = true;
+                        }
+                    }
+                    var visited = new HashSet<int> { at };
+                    var frontier = new List<int> { at };
+                    while (frontier.Count > 0)
+                    {
+                        (string Key, int Holder, int Held, (string Decl, string Raw, string Name) Field)? best = null;
+                        var next = new List<int>();
+                        foreach (int x in frontier.OrderBy(v => v))
+                        {
+                            for (int e = revStart![x]; e < revStart[x + 1]; e++)
+                            {
+                                int r = revSrc![e];
+                                if (r == x || !live[r] || belowAt[r] || (!inTop[r] && x != top))
+                                {
+                                    continue;
+                                }
+                                string holderType = typeNames[typeOf[Orig(r)]];
+                                var f = IsOwnType(holderType) || IsRuntimeType(holderType) ? null : FieldOf(r, x);
+                                if (f != null && !IsOwn(f.Value.Decl) && !IsRuntime(f.Value.Decl))
+                                {
+                                    string key = "field:" + f.Value.Decl + "." + f.Value.Name;
+                                    if (best == null || string.CompareOrdinal(key, best.Value.Key) < 0)
+                                    {
+                                        best = (key, r, x, f.Value);
+                                    }
+                                }
+                                else if (inTop[r] && visited.Add(r))
+                                {
+                                    next.Add(r);
+                                    if (visited.Count > FanOutWalkLimit)
+                                    {
+                                        summary.Notes.Add("the walk that names a set by its fan-out stopped after " + FanOutWalkLimit + " objects; the set keeps the name of the first field below its root");
+                                        return null;
+                                    }
+                                }
+                            }
+                        }
+                        if (best != null)
+                        {
+                            return best;
+                        }
+                        frontier = next;
+                    }
+                    return null;
+                }
+                var namingEdge = new Dictionary<int, string>();
+                {
+                    var renames = new List<(int From, int To, string Edge)>();
+                    foreach (int via in sumRet.Keys.OrderBy(k => viaKeys[k].Key, StringComparer.Ordinal).ToList())
+                    {
+                        if (sumRet[via] < min)
+                        {
+                            continue;
+                        }
+                        var name = FanOutName(rep[via]);
+                        if (name == null)
+                        {
+                            continue;
+                        }
+                        var fo = name.Value;
+                        int to = Intern("field:", "instance", fo.Field.Decl, fo.Field.Decl != fo.Field.Raw ? fo.Field.Raw : null, fo.Field.Name);
+                        if (to != via)
+                        {
+                            renames.Add((via, to, NodeClass(fo.Holder) + " -> " + fo.Field.Decl + "." + fo.Field.Name + " -> " + NodeClass(fo.Held)));
+                        }
+                    }
+                    foreach (var (from, to, edge) in renames)
+                    {
+                        bool larger = !rep.TryGetValue(to, out int toRep) || retained[rep[from]] > retained[toRep];
+                        sumRet[to] = sumRet.GetValueOrDefault(to) + sumRet[from];
+                        sumCnt[to] = sumCnt.GetValueOrDefault(to) + sumCnt[from];
+                        tops[to] = tops.GetValueOrDefault(to) + tops[from];
+                        if (larger)
+                        {
+                            rep[to] = rep[from];
+                            domOf[to] = domOf[from];
+                            namingEdge[to] = edge;
+                        }
+                        sumRet.Remove(from);
+                        sumCnt.Remove(from);
+                        tops.Remove(from);
+                        rep.Remove(from);
+                        domOf.Remove(from);
+                        namingEdge.Remove(from);
+                    }
+                }
                 var chosen = sumRet.Where(kv => kv.Value >= min)
                     .OrderByDescending(kv => kv.Value).ThenBy(kv => viaKeys[kv.Key].Key, StringComparer.Ordinal)
                     .Take(MaxVia).Select(kv => kv.Key).ToList();
@@ -972,17 +1154,10 @@ namespace DlaDotnetTools
                             path.Add(Edge(i));
                         }
                     }
-                    // The accumulation point below the top member: where the heavy path fans out.
-                    int at = top;
-                    int steps = 0;
-                    while (kids[at] > 0 && kids[at] < FanOut && steps++ < MaxPath)
+                    int at = AccumulationPoint(top);
+                    if (namingEdge.TryGetValue(via, out string? edgeText))
                     {
-                        int hc = heavy[at];
-                        if (hc < 0 || retained[hc] * 2 < retained[at])
-                        {
-                            break;
-                        }
-                        at = hc;
+                        path.Add(edgeText);
                     }
                     int dom = domOf[via];
                     result.Add(new ViaHolder
@@ -1034,6 +1209,107 @@ namespace DlaDotnetTools
             }
             summary.Stats.PeakRssKib = Process.GetCurrentProcess().PeakWorkingSet64 / 1024;
             return Json.Write(summary);
+        }
+
+        /// <summary>
+        /// True when <paramref name="spec"/> (<c>Type.Method</c>, the entry point of the program) is on no thread's stack: no
+        /// frame of the method on a stack that can be walked, and no word that points into the method's code on the stack
+        /// of a thread that cannot be walked (a thread frozen in runtime code, or one that runs an exit handler, shows no
+        /// usable frames, but the return address into Main stays on its stack while Main runs). A method that never ran
+        /// (no code) or a spec that names no method gives false: the dump keeps the way it was asked for.
+        /// </summary>
+        internal static bool MainHasReturned(ClrRuntime rt, DataTarget target, string spec)
+        {
+            int dot = spec.LastIndexOf('.');
+            if (dot <= 0 || dot == spec.Length - 1)
+            {
+                throw new UsageException("--main needs <Type>.<Method>");
+            }
+            string type = spec.Substring(0, dot);
+            string method = spec.Substring(dot + 1);
+            var ranges = new List<(ulong Lo, ulong Hi)>();
+            foreach (ClrModule module in rt.EnumerateModules())
+            {
+                foreach ((ulong mt, int _) in module.EnumerateTypeDefToMethodTableMap())
+                {
+                    ClrType? t = rt.GetTypeByMethodTable(mt);
+                    if (t == null || TypeNames.Normalize(t.Name) != type)
+                    {
+                        continue;
+                    }
+                    foreach (ClrMethod m in t.Methods)
+                    {
+                        if (m.Name != method)
+                        {
+                            continue;
+                        }
+                        HotColdRegions regions = m.HotColdInfo;
+                        if (regions.HotStart != 0 && regions.HotSize > 0)
+                        {
+                            ranges.Add((regions.HotStart, regions.HotStart + regions.HotSize));
+                        }
+                        if (regions.ColdStart != 0 && regions.ColdSize > 0)
+                        {
+                            ranges.Add((regions.ColdStart, regions.ColdStart + regions.ColdSize));
+                        }
+                    }
+                }
+            }
+            if (ranges.Count == 0)
+            {
+                return false;
+            }
+            bool InMain(ulong a)
+            {
+                foreach (var (lo, hi) in ranges)
+                {
+                    if (a >= lo && a < hi)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            List<MemoryRegion>? memory = null;
+            foreach (ClrThread th in rt.Threads)
+            {
+                if (!th.IsAlive)
+                {
+                    continue;
+                }
+                bool usable = true;
+                ulong lowestSp = 0;
+                try
+                {
+                    int frames = 0;
+                    foreach (ClrStackFrame f in th.EnumerateStackTrace())
+                    {
+                        frames++;
+                        if (f.Kind == ClrStackFrameKind.ManagedMethod && f.Method == null)
+                        {
+                            usable = false;
+                        }
+                        if (InMain(f.InstructionPointer) || (f.Method != null && f.Method.Name == method && TypeNames.Normalize(f.Method.Type?.Name) == type))
+                        {
+                            return false;
+                        }
+                        if (f.StackPointer != 0 && (lowestSp == 0 || f.StackPointer < lowestSp))
+                        {
+                            lowestSp = f.StackPointer;
+                        }
+                    }
+                    usable &= frames > 0;
+                }
+                catch (Exception)
+                {
+                    usable = false;
+                }
+                if (!usable && StackScan.HoldsWordIn(target, th, lowestSp, InMain, ref memory))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -1368,6 +1644,35 @@ namespace DlaDotnetTools
                 }
             }
             return 0;
+        }
+
+        /// <summary>
+        /// True when a word of the stack of <paramref name="th"/> (from its stack pointer to the end of the stack) satisfies
+        /// <paramref name="test"/>. False when the stack memory cannot be read.
+        /// </summary>
+        internal static bool HoldsWordIn(DataTarget target, ClrThread th, ulong fallbackSp, Func<ulong, bool> test, ref List<MemoryRegion>? regions)
+        {
+            Context? ctx = ReadContext(target, th.OSThreadId, out string _);
+            ulong sp = ctx != null ? ctx.Sp : fallbackSp;
+            if (sp == 0)
+            {
+                return false;
+            }
+            int ptr = Math.Max(4, target.DataReader.PointerSize);
+            ulong start = (sp + (ulong)(ptr - 1)) & ~(ulong)(ptr - 1);
+            ulong end = StackEnd(target, th, sp, ref regions);
+            long want = end > start ? (long)Math.Min(end - start, (ulong)MaxStackBytes) : UnknownEndBytes;
+            var buf = new byte[want];
+            int got = target.DataReader.Read(start, buf);
+            for (int i = 0; i + ptr <= got; i += ptr)
+            {
+                ulong v = ptr == 8 ? BitConverter.ToUInt64(buf, i) : BitConverter.ToUInt32(buf, i);
+                if (v != 0 && test(v))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>

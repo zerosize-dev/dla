@@ -11,6 +11,8 @@ using System.Threading;
 // Usage: inrun [milliseconds] (default 3000).
 // INRUN_HOLD_GATE=<from>,<to> (milliseconds into the run) makes the app take the agent's collection gate for that
 // window, as a collection of the sampler does; only a test of the gate wait sets it.
+// INRUN_FINE=<kb> makes each pass add one array of that many KB and sleep 1 ms, so the bytes allocated grow in
+// small steps; only a test of the request time for a small target sets it.
 public sealed class Bag
 {
     public List<byte[]> Items = new List<byte[]>();
@@ -24,8 +26,15 @@ public static class Program
         HoldGate();
         var bag = new Bag();
         DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
+        int fineKb = int.TryParse(Environment.GetEnvironmentVariable("INRUN_FINE"), out int kb) ? kb : 0;
         while (DateTime.UtcNow < end)
         {
+            if (fineKb > 0)
+            {
+                bag.Items.Add(new byte[fineKb * 1024]);
+                Thread.Sleep(1);
+                continue;
+            }
             for (int i = 0; i < 50; i++)
             {
                 bag.Items.Add(new byte[4096]);

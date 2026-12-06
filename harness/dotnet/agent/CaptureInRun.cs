@@ -88,6 +88,7 @@ namespace DlaAgent
             {
                 return;
             }
+            ReadyRequest();
             var t = new Thread(InRunLoop)
             {
                 IsBackground = true,
@@ -95,6 +96,59 @@ namespace DlaAgent
             };
             inThread = t;
             t.Start();
+        }
+
+        /// <summary>The entry point of the program as <c>Type.Method</c>, or null: the helper looks for its frame in a dump.</summary>
+        internal static string? MainSpec;
+
+        /// <summary>
+        /// Compiles the methods of the request ahead. Measured on runtime 8: the first request goes out 2 to 3.5 ms after the
+        /// bytes were reached when they are compiled on the first call (the big method of the request is the cost), and 0.2
+        /// to 0.3 ms when they are compiled here.
+        /// </summary>
+        private static void PrepareRequestPath()
+        {
+            const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            foreach (string name in new[] { "InRunHeap", "EnterGate", "QuietGc", "EndQuietGc" })
+            {
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(Capture).GetMethod(name, all)!.MethodHandle);
+            }
+            System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(typeof(DiagIpc).GetMethod("WriteHeapDump", all)!.MethodHandle);
+        }
+
+        /// <summary>
+        /// Does the first-time work of the dump request (compiling it, finding the socket, the disk check) before Main starts,
+        /// on a thread of its own that the start-up hook waits for. A short run reaches the half-way point of its work
+        /// within a few tens of milliseconds, before a request that is made ready in parallel with Main can go out; the
+        /// dump is then frozen later than the work it was set for, and two points of a series can hold the same work.
+        /// The wait is bounded: a request that cannot be made ready does not hold the program back.
+        /// </summary>
+        private static void ReadyRequest()
+        {
+            if (Env.Long("DLA_CAPTURE_AT_MS", 0) <= 0 || !Kinds.Contains("heap"))
+            {
+                return;
+            }
+            try
+            {
+                string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
+                var ready = new Thread(() =>
+                {
+                    DiagIpc.Warm();
+                    DiskSkip(d, 0);
+                    PrepareRequestPath();
+                })
+                {
+                    IsBackground = true,
+                    Name = "dla-capture-ready",
+                };
+                ready.Start();
+                ready.Join(5000);
+            }
+            catch (Exception)
+            {
+                // The request makes itself ready later, as it did before.
+            }
         }
 
         /// <summary>True from the moment the exit path began: no new capture round or step starts.</summary>
@@ -235,7 +289,7 @@ namespace DlaAgent
                     double began = Dump.ElapsedMs;
                     if (Kinds.Contains("heap") && heapFailures < 2)
                     {
-                        InRunHeap(d, false, 0);
+                        InRunHeap(d, false, 0, false);
                     }
                     // A round that ended after the exit path began starts nothing new.
                     if (Kinds.Contains("histogram") && histogramFailures < 2 && !Draining && !InStopped())
@@ -265,12 +319,10 @@ namespace DlaAgent
         /// <summary>The one round at DLA_CAPTURE_AT_MS: the heap dump, then the histogram.</summary>
         private static void InRunAt(string d, long at, long alloc)
         {
-            if (Kinds.Contains("heap"))
+            bool heapRound = Kinds.Contains("heap");
+            Thread? preconnect = null;
+            if (heapRound)
             {
-                // What the request does for the first time costs 15 to 40 ms (compiling, finding the
-                // socket, the disk check): do it before the time asked for, not after it.
-                DiagIpc.Warm();
-                DiskSkip(d, 0);
                 // The runtime serves one diagnostics connection at a time, so the connection is opened
                 // only in the last PreconnectLeadMs before the request: a tool of the user is held up
                 // for no longer than that, not for the whole wait.
@@ -280,9 +332,10 @@ namespace DlaAgent
                 {
                     // The lead wait also watches the counter: a run that is faster than its calibration run
                     // may reach the bytes before the clock reaches the lead, and then it must not wait.
-                    while (lead > 0 && !(reached = GC.GetTotalAllocatedBytes(false) >= alloc))
+                    long seen = 0;
+                    while (lead > 0 && !(reached = (seen = Allocated(alloc)) >= alloc))
                     {
-                        if (InDone.Wait(1))
+                        if (PauseForBytes(seen, alloc))
                         {
                             return;
                         }
@@ -299,7 +352,29 @@ namespace DlaAgent
                 }
                 if (!reached)
                 {
-                    DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
+                    // Finding the endpoint takes 10 ms or more where the temp directory is large, so it runs beside
+                    // the poll: a poll that waited for it would read the counter only after the run had passed the
+                    // bytes it was set for.
+                    preconnect = new Thread(() => DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining))
+                    {
+                        IsBackground = true,
+                        Name = "dla-preconnect",
+                    };
+                    preconnect.Start();
+                }
+            }
+            if (heapRound && !Draining)
+            {
+                // The disk check reads the heap size and the free space and takes a few milliseconds: it is made while the
+                // run is still short of the bytes, not after they were reached. Nothing is held yet in the first round, so
+                // it is the check the request itself would make.
+                string? diskSkip = DiskSkip(d, 0);
+                if (diskSkip != null)
+                {
+                    heapFailures++;
+                    NoteInRun("heap", diskSkip);
+                    heapRound = false;
+                    DiagIpc.Abort();
                 }
             }
             double askedAt = at;
@@ -311,15 +386,17 @@ namespace DlaAgent
                 // PreconnectLeadMs; one that is faster may reach the bytes during the lead wait, and then no
                 // connection is held ahead and the request connects by itself. The poll waits on a flag and reads
                 // a counter: it allocates nothing, so it does not move the number it watches.
-                while (GC.GetTotalAllocatedBytes(false) < alloc)
+                long now;
+                while ((now = Allocated(alloc)) < alloc)
                 {
-                    if (InDone.Wait(1) || Draining)
+                    if (PauseForBytes(now, alloc) || Draining)
                     {
                         return;
                     }
                 }
                 // The collection gate is waited for from the time the bytes were reached, not from the clock time.
                 askedAt = Math.Max(at, Dump.ElapsedMs);
+
             }
             else
             {
@@ -333,9 +410,13 @@ namespace DlaAgent
             {
                 return;
             }
-            if (Kinds.Contains("heap"))
+            // The runtime serves one connection at a time: the request waits for the one being opened.
+            double zj0 = Dump.ElapsedMs; long zj0a = GC.GetTotalAllocatedBytes(true);
+            preconnect?.Join(2000);
+            System.IO.File.AppendAllText("/tmp/zq7/zz.txt", "join " + zj0 + "->" + Dump.ElapsedMs + " bytes " + zj0a + " conn=" + DiagIpc.ZConn + "\n");
+            if (heapRound)
             {
-                InRunHeap(d, true, (long)Math.Ceiling(askedAt));
+                InRunHeap(d, true, (long)Math.Ceiling(askedAt), true);
             }
             if (Kinds.Contains("histogram") && !Draining && !InStopped())
             {
@@ -343,7 +424,31 @@ namespace DlaAgent
             }
         }
 
-        private static bool InRunHeap(string d, bool viaRuntime, long askedAtMs)
+        /// <summary>
+        /// One pause of the poll for the bytes. Far from the target it is a timed wait of 1 ms; once the counter is within 10%
+        /// of the target it only yields the processor, because a timed wait of 1 ms can last 15 ms on Windows, and the request
+        /// would then go out well past the work it was set for. Returns true when the exit began.
+        /// </summary>
+        private static long Allocated(long target)
+        {
+            // The quick reading counts a whole allocation context as allocated when the thread gets it, so it runs
+            // ahead of the work by tens of KB. Within 10% of the target the exact reading is used: it is what a
+            // request set for the target should be measured against.
+            long seen = GC.GetTotalAllocatedBytes(false);
+            return seen >= target - target / 10 ? GC.GetTotalAllocatedBytes(true) : seen;
+        }
+
+        private static bool PauseForBytes(long seen, long target)
+        {
+            if (seen >= target - target / 10)
+            {
+                Thread.Yield();
+                return InDone.IsSet;
+            }
+            return InDone.Wait(1);
+        }
+
+        private static bool InRunHeap(string d, bool viaRuntime, long askedAtMs, bool diskChecked)
         {
             string dump = Path.Combine(d, "dotnet-1.inrun" + heapRounds + ".dmp.tmp");
             heapTried = true;
@@ -357,7 +462,7 @@ namespace DlaAgent
                         held += h.Bytes;
                     }
                 }
-                string? skip = DiskSkip(d, held);
+                string? skip = diskChecked ? null : DiskSkip(d, held);
                 if (skip != null)
                 {
                     heapFailures++;
@@ -367,7 +472,7 @@ namespace DlaAgent
                 // The time of the request is the time the heap is frozen at (the runtime freezes it a few
                 // milliseconds after it got the request; a tool needs 0.2 to 0.5 s of its own start-up first).
                 double requested = Dump.ElapsedMs;
-                long allocAtRequest = GC.GetTotalAllocatedBytes(false);
+                long allocAtRequest = GC.GetTotalAllocatedBytes(true);
                 string via = "";
                 bool written = false;
                 if (viaRuntime)
@@ -676,7 +781,13 @@ namespace DlaAgent
                 {
                     HeldDump h = held[i];
                     string outTmp = Path.Combine(d, file + ".tmp" + i);
-                    Exec r = Run("dotnet", new[] { helper, "heap", h.Path, "--taken", "in-run:" + Ms0(h.Ms) }, outTmp);
+                    var helperArgs = new List<string> { helper, "heap", h.Path, "--taken", "in-run:" + Ms0(h.Ms) };
+                    if (MainSpec != null)
+                    {
+                        helperArgs.Add("--main");
+                        helperArgs.Add(MainSpec);
+                    }
+                    Exec r = Run("dotnet", helperArgs.ToArray(), outTmp);
                     if (r.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
                     {
                         chosenWhy ??= "helper heap " + Describe(r);
@@ -685,7 +796,8 @@ namespace DlaAgent
                     }
                     bool complete = StackWalk(outTmp, out long roots, out string detail, out List<string> scanned);
                     int rank = !complete ? 2 : scanned.Count > 0 ? 1 : 0;
-                    string note = "heap dump taken in the run at " + Ms0(h.Ms) + " ms: stack walk " + (complete ? "complete" : "incomplete (" + detail + ")") + ", " + roots + " stack roots";
+                    bool afterMain = TakenOf(outTmp) == "exit";
+                    string note = "heap dump " + (afterMain ? "requested in the run at " + Ms0(h.Ms) + " ms but frozen after Main returned (an exit dump)" : "taken in the run at " + Ms0(h.Ms) + " ms") + ": stack walk " + (complete ? "complete" : "incomplete (" + detail + ")") + ", " + roots + " stack roots";
                     if (chosen != null && rank >= chosenRank)
                     {
                         TryDelete(outTmp);
@@ -697,7 +809,7 @@ namespace DlaAgent
                     {
                         Kind = "heap",
                         File = file,
-                        Role = "heap graph with holders and retention paths (ClrMD), taken in the run at " + Ms0(h.Ms) + " ms",
+                        Role = "heap graph with holders and retention paths (ClrMD), " + (afterMain ? "requested in the run at " + Ms0(h.Ms) + " ms but frozen after Main returned (an exit dump)" : "taken in the run at " + Ms0(h.Ms) + " ms"),
                         Bytes = new FileInfo(final).Length,
                         DumpBytes = h.Bytes,
                         Ms = sw.ElapsedMilliseconds,
@@ -736,6 +848,27 @@ namespace DlaAgent
                 limitations.Add("dotnet command mode: " + line);
             }
             return chosen;
+        }
+
+        /// <summary>The <c>header.taken</c> record of a helper summary, or null.</summary>
+        private static string? TakenOf(string summaryFile)
+        {
+            try
+            {
+                using (var fs = File.OpenRead(summaryFile))
+                using (JsonDocument doc = JsonDocument.Parse(fs))
+                {
+                    if (doc.RootElement.TryGetProperty("header", out JsonElement h) && h.TryGetProperty("taken", out JsonElement t))
+                    {
+                        return t.GetString();
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // No record: nothing to say.
+            }
+            return null;
         }
 
         /// <summary>

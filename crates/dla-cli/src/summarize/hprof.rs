@@ -826,6 +826,9 @@ fn bound_holder(ledger: &Ledger, f: &FindingId, dumps: &[Dump]) -> Res<(FindingI
     }
 }
 
+/// A passing holder's place in `passed`, its new candidate (if any), row and tie.
+type TiedRow = (usize, Option<Value>, CandidateRow, (String, Tie));
+
 /// The finding a passing holder belongs to: by holder identity (the owner), else by the
 /// declaration site the resolver finds when that finding names no other owner.
 struct Tie {
@@ -943,9 +946,33 @@ fn series_part(
         .filter_map(|k| latest(k))
         .map(owner_of)
         .collect();
+    // A thread that holds the same set as a via holder is not a second finding: the via
+    // holders are tied first, then the thread holders (see `same_set_via`).
+    let same_set_via = |key: &str| -> Option<String> {
+        let h = latest(key)?;
+        if h.kind != HolderKind::Thread {
+            return None;
+        }
+        let d = dumps.iter().rev().find(|d| {
+            find(d, key).is_some() && d.summary.via_holders.iter().any(|v| v.dominator == key)
+        })?;
+        let thread = find(d, key)?.retained;
+        d.summary
+            .via_holders
+            .iter()
+            .filter(|v| v.dominator == key && v.retained.saturating_mul(2) >= thread)
+            .filter(|v| passed.iter().any(|(k, _)| *k == v.key))
+            .map(|v| v.key.clone())
+            .min()
+    };
+    let is_thread = |key: &str| latest(key).is_some_and(|h| h.kind == HolderKind::Thread);
+    let mut order: Vec<usize> = (0..passed.len()).collect();
+    order.sort_by_key(|&i| is_thread(&passed[i].0));
     let mut cand_json = Vec::new();
     let mut tie_of: Vec<(String, Tie)> = Vec::new();
-    for (key, _) in &passed {
+    let mut rows: Vec<TiedRow> = Vec::new();
+    for i in order {
+        let key = &passed[i].0;
         let Some(h) = latest(key) else { continue };
         let owner = owner_of(h);
         let resolved = if ctx.artifact_run {
@@ -963,6 +990,11 @@ fn series_part(
             Some((f, k)) if k == key => Some((f.clone(), tie::TieReason::holder(&owner))),
             _ => tie::finding_for_holder(ledger, &who, &owner, site.as_deref(), &holder_owners),
         };
+        let existing = existing.or_else(|| {
+            let via = same_set_via(key)?;
+            let (_, t) = rows.iter().map(|r| &r.3).find(|(k, _)| *k == via)?;
+            Some((t.finding.clone(), tie::TieReason::same_set(&via)))
+        });
         let (fid, fsite, added, why) = match existing {
             Some((f, why)) => {
                 let fsite = tie::site_of(ledger, &f);
@@ -995,15 +1027,15 @@ fn series_part(
                 )
             }
         };
-        if added {
+        let cand = added.then(|| {
             let mut c = json!({"finding": fid, "owner": owner, "holder": observed_holder(h)});
             if let Some(s) = &site {
                 c["site"] = json!(s);
                 c["via"] = json!(resolved.as_ref().map_or("", |r| r.via.as_str()));
             }
-            cand_json.push(c);
-        }
-        cands.push(CandidateRow {
+            c
+        });
+        let row = CandidateRow {
             finding: fid.clone(),
             owner: Some(owner),
             holder: Some(observed_holder(h)),
@@ -1012,16 +1044,20 @@ fn series_part(
             origin: "growth-series".into(),
             added,
             via: resolved.as_ref().map(|r| r.via.as_str()),
-        });
-        tie_of.push((
-            key.clone(),
-            Tie {
-                finding: fid,
-                site: fsite,
-                why,
-                holder: observed_holder(h),
-            },
-        ));
+        };
+        let tie = Tie {
+            finding: fid,
+            site: fsite,
+            why,
+            holder: observed_holder(h),
+        };
+        rows.push((i, cand, row, (key.clone(), tie)));
+    }
+    rows.sort_by_key(|r| r.0);
+    for (_, cand, row, tie) in rows {
+        cand_json.extend(cand);
+        cands.push(row);
+        tie_of.push(tie);
     }
     let tie_for = |key: &str| tie_of.iter().find(|(k, _)| k == key).map(|(_, t)| t);
 

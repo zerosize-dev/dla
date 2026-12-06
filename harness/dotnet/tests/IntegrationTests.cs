@@ -554,6 +554,36 @@ namespace DlaDotnet.Tests
         }
 
         [Fact]
+        public void With_DLA_CAPTURE_AT_ALLOC_a_small_target_is_requested_within_10_percent_of_it()
+        {
+            // The app adds 16 KB per millisecond, so 300 KB is reached about 20 ms after Main starts: before a request that
+            // is made ready in parallel with Main can go out (it was 435 KB to 625 KB when requested, 45 to 108% over).
+            // The start-up hook makes the request ready before Main runs, and the poll yields within 10% of the target.
+            const long target = 300_000;
+            // The fixture has just built a dozen apps: the build servers and their nodes keep the machine busy for a few
+            // seconds, and a busy machine delays the poll of the request by several milliseconds (a request that was 2 to 4 ms
+            // late was 10 to 25% over the target). The test starts the app on a quiet machine.
+            Thread.Sleep(8000);
+            string outFile = Temp("at-alloc-small.jsonl");
+            string capDir = Temp("captures-at-alloc-small");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("INRUN_FINE", "16"),
+                    ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+            string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
+            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested");
+            Assert.True(m.Success, line);
+            Assert.Equal(target, long.Parse(m.Groups[1].Value));
+            long at = long.Parse(m.Groups[2].Value);
+            Assert.True(at >= target, "requested after " + at + " bytes, asked for " + target);
+            Assert.True(at <= target + target / 10, "requested after " + at + " bytes, asked for " + target + ": more than 10% over");
+        }
+
+        [Fact]
         public void With_DLA_CAPTURE_AT_ALLOC_a_run_that_reaches_the_bytes_before_the_clock_time_requests_at_once()
         {
             // The clock time is 1500 ms; the 1 MB is reached within about 100 ms. The request must not wait for the clock.

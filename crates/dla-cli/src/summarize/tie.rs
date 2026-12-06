@@ -57,6 +57,14 @@ impl TieReason {
         }
     }
 
+    /// A tie of a thread holder to the finding of a via holder that holds the same set.
+    pub fn same_set(via_key: &str) -> Self {
+        Self {
+            rule: "holder",
+            key: format!("same set as {via_key}"),
+        }
+    }
+
     /// A tie by site identity.
     pub fn site(key: &str) -> Self {
         Self {

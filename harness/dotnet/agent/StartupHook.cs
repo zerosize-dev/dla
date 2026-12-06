@@ -109,6 +109,11 @@ namespace DlaAgent
                     break;
                 case "command":
                     exitX = Env.Long("DLA_ITER", 0);
+                    MethodInfo? entryPoint = entryAsm?.EntryPoint;
+                    if (entryPoint?.DeclaringType?.FullName != null)
+                    {
+                        Capture.MainSpec = entryPoint.DeclaringType.FullName + "." + entryPoint.Name;
+                    }
                     // The exit record is written after Main returned: the sampler and the in-run
                     // captures see what the locals of Main hold while it runs.
                     Sampler.Start();
