@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using DlaAgent;
 using Xunit;
 
@@ -550,6 +551,84 @@ namespace DlaDotnet.Tests
             double frozen = t0 + items;
             Assert.True(frozen >= requested - 30 && frozen <= requested + 400, "request at " + requested + " ms, heap frozen at " + frozen + " ms (T0 " + t0 + ", " + items + " items)");
             Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json"), "left behind: " + f));
+        }
+
+        /// <summary>The seconds a raw ProcessInfo request to the runtime's diagnostics endpoint of <paramref name="pid"/> takes to be answered.</summary>
+        private static double DiagnosticsAnswerSeconds(int pid)
+        {
+            byte[] msg = new byte[20];
+            Encoding.ASCII.GetBytes("DOTNET_IPC_V1\0").CopyTo(msg, 0);
+            msg[14] = 20;
+            msg[16] = 4; // command set: process
+            msg[17] = 0; // command: process info
+            var clock = Stopwatch.StartNew();
+            System.IO.Stream s;
+            if (OperatingSystem.IsWindows())
+            {
+                var pipe = new System.IO.Pipes.NamedPipeClientStream(".", "dotnet-diagnostic-" + pid, System.IO.Pipes.PipeDirection.InOut);
+                pipe.Connect(30000);
+                s = pipe;
+            }
+            else
+            {
+                string file = Directory.GetFiles(Path.GetTempPath(), "dotnet-diagnostic-" + pid + "-*-socket").Single();
+                var sock = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+                sock.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint(file));
+                s = new System.Net.Sockets.NetworkStream(sock, true);
+            }
+            using (s)
+            {
+                s.Write(msg, 0, msg.Length);
+                s.Flush();
+                byte[] head = new byte[20];
+                int got = 0;
+                while (got < head.Length)
+                {
+                    int n = s.Read(head, got, head.Length - got);
+                    Assert.True(n > 0, "the runtime closed the connection");
+                    got += n;
+                }
+            }
+            return clock.Elapsed.TotalSeconds;
+        }
+
+        [Fact]
+        public void The_agent_does_not_hold_the_runtime_diagnostics_connection_while_it_waits_for_the_capture_time()
+        {
+            string outFile = Temp("at-idle.jsonl");
+            string capDir = Temp("captures-at-idle");
+            var env = Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                ("DLA_CAPTURE_AT_MS", "6000"), ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"), ("DOTNET_NOLOGO", "1"));
+            var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            psi.ArgumentList.Add(apps.Ticker);
+            psi.ArgumentList.Add("7000");
+            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal)).ToList())
+            {
+                psi.Environment.Remove(key);
+            }
+            foreach (var kv in env)
+            {
+                psi.Environment[kv.Key] = kv.Value;
+            }
+            using Process p = Process.Start(psi)!;
+            try
+            {
+                Assert.StartsWith("T0=", p.StandardOutput.ReadLine());
+                // Another diagnostics tool (a counter or a trace) asks at about 1.5 s: the request waits for the
+                // connection the agent holds, if it holds one, until the capture at 6 s.
+                Thread.Sleep(1500);
+                double seconds = DiagnosticsAnswerSeconds(p.Id);
+                Assert.True(seconds < 2, "a second diagnostics client waited " + seconds + " s");
+            }
+            finally
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill(true);
+                }
+                p.WaitForExit();
+            }
         }
 
         [Fact]

@@ -36,6 +36,8 @@ namespace DlaAgent
         internal const double FirstCaptureMs = 100.0;
         internal const double CaptureGrowth = 2.0;
         internal const double CaptureBudget = 0.25;
+        /// <summary>How long before the asked time the agent opens its connection to the runtime.</summary>
+        internal const double PreconnectLeadMs = 150.0;
 
         /// <summary>The whole time the exit path spends on a capture already running: waiting, then ending it.</summary>
         internal const long ExitGraceMs = 5000;
@@ -263,6 +265,18 @@ namespace DlaAgent
                 // socket, the disk check): do it before the time asked for, not after it.
                 DiagIpc.Warm();
                 DiskSkip(d, 0);
+                // The runtime serves one diagnostics connection at a time, so the connection is opened
+                // only in the last PreconnectLeadMs before the request: a tool of the user is held up
+                // for no longer than that, not for the whole wait.
+                double lead = at - PreconnectLeadMs - Dump.ElapsedMs;
+                if (lead > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(lead))))
+                {
+                    return;
+                }
+                if (Draining)
+                {
+                    return;
+                }
                 DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
             }
             double wait = at - Dump.ElapsedMs;
