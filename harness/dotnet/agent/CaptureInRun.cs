@@ -179,7 +179,9 @@ namespace DlaAgent
                     }
                     if (limited)
                     {
-                        return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned; the largest pause of the agent's clock until then was " + Ms0(gap) + " ms");
+                        // The request ran past the limit, so the freeze may have come after the witness
+                        // stopped; a pause seen before is not taken for it.
+                        return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned, so the freeze may have come later; the largest pause of the agent's clock until then, " + Ms0(gap) + " ms, is not used");
                     }
                     if (gap < MinGapMs || gapBytes < 0)
                     {

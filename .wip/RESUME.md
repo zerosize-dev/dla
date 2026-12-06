@@ -4556,3 +4556,6 @@ unattended run at a time and no builder beside it.
 - 9ba73c8 (local): phase write shares reading, retries; test watcher reads sharing writes (review finding, Windows race).
 - CI 47700816502 (snapshot 001dec5): macOS dotnet-price-feed FAIL (heap-graph: p6 dump held more than p9; p6 requested 28% past its byte target; Main lasts 40-100 ms on macOS). Windows dotnet fixtures green.
 - Fix in progress: workflow wa52x2a80, brief u195/freeze-brief.md (freeze witness -> alloc_frozen; captures.json x_work; per_point orders by work at the freeze).
+
+- 2026-12-06 late: the target sweeper (u195/sweep-target.py) is disabled: it deleted live build units (a crate can have two live variants) and broke a test build. Do not run any sweeper during builds; if disk is short, cargo clean when no build runs.
+- FW review fixes done (b56f663 on csharp-work): End() says why no freeze was seen, with the largest pause; tests (a)/(b) updated; README/VERIFY say so. 100 ms bar kept: Linux 160-181 ms; macOS writes 0.5-1.7 s; Windows measured by test (a) in CI. dotnet test 136/136. Snapshot 7cd7972, CI run 47709713865.
