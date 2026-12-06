@@ -12,6 +12,7 @@ first; `--backend <name>` forces one.
 |---|---|---|---|---|---|
 | `heap-graph` | JVM | `dla-hprof` | `.hprof`, `.hprof.gz`, 3 or more of one process, or 3 or more command-mode captures of one harness (per-point series) | none | none |
 | `heap-graph` | Node | `node-heapsnapshot` | `.heapsnapshot`, 3 or more of one process (driver mode), or 3 or more command-mode captures of one harness (per-point series) | none | none |
+| `heap-graph` | .NET | `dla-clrmd` | `dotnet-<n>.heap.json` from the DLA helper, 3 or more of one process, or 3 or more command-mode captures of one harness (per-point series) | none to read; `dotnet-dump` and the helper to capture (`dla install dotnet-diagnostics`) | `dotnet-dump` (capture) |
 | `heap-graph` | native | `valgrind-vgdb` | the `vgdb-*.txt` answers of `harness run --tool valgrind` (one chain per point) | none to read; valgrind and vgdb to capture | `valgrind` (harness) |
 | `type-histogram-diff` | JVM | `dla-hprof-histogram` | HPROF dumps | none | none |
 | `type-histogram-diff` | JVM | `jcmd-class-histogram` | `GC.class_histogram` text (`attach` or `--capture histogram`) | none to read (`jcmd` to attach) | none for reading; `jcmd` (attach) |
@@ -19,6 +20,7 @@ first; `--backend <name>` forces one.
 | `type-histogram-diff` | Go | `go-pprof-heap-functions` | `go-<n>.heap.pb.gz` (rows are functions, not types) | none | none |
 | `type-histogram-diff` | Python | `py-types` | `py-<n>.types.json` | none | none |
 | `type-histogram-diff` | native | `shim-stack-groups` | shim `dump.jsonl` of command-mode points | `addr2line` for project sites | `addr2line` |
+| `type-histogram-diff` | .NET | `dotnet-gcdump-types` | `dotnet-<n>.types.txt` (`dotnet-gcdump report` text; `attach dotnet --op histogram` or `--capture histogram`) | none to read (`dotnet-gcdump` to capture) | none for reading; `dotnet-gcdump` (capture) |
 | `type-histogram-diff` | any | `harness-types` | harness dump files with a type histogram | none | none |
 | `alloc-stack-diff` | JVM | `jfr-old-object-sample` | a `.jfr` recording | `jfr` (JDK 11+) | `jfr-old-object-sample` |
 | `alloc-stack-diff` | JVM | `jfr-old-object-text` | `jfr print` text of `jdk.OldObjectSample` | none | none |
@@ -31,7 +33,7 @@ first; `--backend <name>` forces one.
 | `alloc-stack-diff` | native | `heaptrack` | `heaptrack_print` text, a `-d` diff, `-F` folded files; raw `heaptrack.*.gz`/`.zst` | `heaptrack_print` for raw recordings only | `heaptrack_print` (raw), `heaptrack` (harness) |
 | `alloc-stack-diff` | native | `dhat` | valgrind DHAT or dhat-rs JSON (live at exit) | none | none |
 | `alloc-stack-diff` | native | `lsan` | LeakSanitizer text | none | none |
-| `alloc-stack-diff` | any | `dla-alloc-json` | DLA's own allocation JSON | none | none |
+| `alloc-stack-diff` | any | `dla-alloc-json` | DLA's own allocation JSON (this is how .NET `dotnet-<n>.alloc.json` is read: sampled allocation, not live objects) | none | none |
 | `non-heap` | JVM | `jvm-thread-dump` | `threads.json` (`Thread.dump_to_file -format=json`) | none | none |
 | `non-heap` | JVM | `jvm-classloader-stats` | `VM.classloader_stats` text | none | none |
 | `non-heap` | JVM | `jvm-nmt` | `nmt-summary.txt` or `nmt-diff.txt` (not mixed) | none | none |
@@ -41,6 +43,8 @@ first; `--backend <name>` forces one.
 | `non-heap` | Python | `py-resources` | `py-<n>.nonheap.json` (threads, tasks, ResourceWarnings) | none | none |
 | `non-heap` | any | `proc-fd` | `ls -l /proc/<pid>/fd` listings, harness dumps with `fd.*` | none | none |
 | `non-heap` | any | `dla-nonheap-json` | DLA's own non-heap JSON | none | none |
+
+The attach backend `Backend::Dotnet` (`dla attach dotnet`) runs `dotnet-gcdump`, `dotnet-dump` with the DLA helper, `dotnet-counters` and `dotnet-trace`; all four come from `dla install dotnet-diagnostics`. `dla correlate` is refused for a dotnet harness: `not supported for dotnet: correlate`.
 
 `dla intervene` is not a `summarize` op and has no adapter table row: it runs a harness clone and writes one `intervention` record (see Intervene below). It works for every runtime, needs no tool beyond the harness's own build tools, and its record is a retention-independent second class for `dla ledger strong`.
 
@@ -73,6 +77,8 @@ driver for at tier 3 (bcc `memleak`, GPU memory, Valgrind on a JVM) get a `block
 | Node command mode | the same flag; one process per point | `heap-graph` on 3 or more snapshots, as printed (per-point series over n) |
 | Go | `dla harness run H1 --capture alloc,nonheap` | `alloc-stack-diff` on `go-*.heap.pb.gz`; `non-heap` on `go-*.goroutine.txt`, then on `go-*.goroutineleak.txt` |
 | Python | `dla harness run H1 --capture histogram,alloc,nonheap` | `type-histogram-diff` on `py-*.types.json`; `alloc-stack-diff` on `py-*.alloc.json`, then on `py-*.memray.json`; `non-heap` on `py-*.nonheap.json` |
+| .NET | `dla harness run H1 --capture histogram,heap,alloc` (command mode takes one heap dump in the run at half the point's run time; driver and test-loop modes take the dumps at checkpoints) | `type-histogram-diff` on `dotnet-*.types.txt`; `heap-graph` on 3 or more `dotnet-*.heap.json` (all dumps of the label, or the per-point series); `alloc-stack-diff` on `dotnet-*.alloc.json` |
+| .NET process or artifact | `dla attach dotnet --pid <P> --op histogram\|heap-dump\|memory\|record` | the same ops on `attach/P<n>/` files |
 | Rust (driver or command mode) | `dla harness run H1 --mode fresh --capture alloc` (driver: four extra short processes `out/p<k>-alloc/` with the shim preloaded; command mode: the shim dumps of the points) | `alloc-stack-diff` on the `shim-dump.jsonl` files it prints: the first project frame with its demangled function and `file:line`, tied by the existing site rule (the finding's site or a recorded writer at that exact line); a finding with a site or writer elsewhere in the same function is only named (`same_function`) with the `dla ledger annotate <F> --writer <file:line>` command to run if the block allocated there is what its holder keeps, then repeat the summarize; `ledger add --origin growth-series --evidence <its growth evidence>` takes that site |
 | Rust, native (program started directly) | `dla harness run H1 --tool valgrind` | `alloc-stack-diff` on the `valgrind.xml` files; `heap-graph` on the `vgdb-*.txt` files |
 | Rust, native | `dla harness run H1 --tool heaptrack` | `alloc-stack-diff` on `heaptrack.txt` files, a second command on `heaptrack-diff.txt` |

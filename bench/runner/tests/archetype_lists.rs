@@ -65,7 +65,7 @@ fn shipped_rows() -> BTreeSet<String> {
             }
         }
     }
-    assert_eq!(files, 6, "one archetypes file per runtime family");
+    assert_eq!(files, 7, "one archetypes file per runtime family");
     rows
 }
 

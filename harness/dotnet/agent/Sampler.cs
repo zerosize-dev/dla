@@ -57,7 +57,7 @@ namespace DlaAgent
             internal double Loh;
         }
 
-        /// <summary>Held by a sample while it collects, and by an in-run heap dump request while the heap is frozen.</summary>
+        /// <summary>Held by a sample around each of its collections, and by an in-run heap dump request while the heap is frozen.</summary>
         internal static readonly object GcGate = new object();
 
         private static readonly object Mu = new object();
@@ -145,18 +145,16 @@ namespace DlaAgent
                     Sample s;
                     double end;
                     // A heap dump request holds the gate: no collection of ours runs while the runtime
-                    // freezes the heap for the dump (a dump taken during a collection cannot be read).
-                    lock (GcGate)
+                    // freezes the heap for the dump (a dump taken during a collection cannot be read). The
+                    // sample holds it only around each collection, not while it waits for the finalizers.
+                    if (Done.IsSet)
                     {
-                        if (Done.IsSet)
-                        {
-                            return;
-                        }
-                        began = Dump.ElapsedMs;
-                        Values.ForcedGc(() => Done.IsSet);
-                        s = Read(notes);
-                        end = Dump.ElapsedMs;
+                        return;
                     }
+                    began = Dump.ElapsedMs;
+                    Values.ForcedGc(() => Done.IsSet, GcGate);
+                    s = Read(notes);
+                    end = Dump.ElapsedMs;
                     s.EndMs = end;
                     double total;
                     lock (Mu)

@@ -218,6 +218,36 @@ fn short_type(ty: &str) -> &str {
     &ty[cut..]
 }
 
+/// Whether a declared type is a collection of timers: an array of timers, or a generic
+/// container whose element (the last type argument, so the value of a dictionary) is a
+/// timer. The dump-side adapter uses the same rule for the type text of a heap path.
+pub fn holds_timers(ty: &str) -> bool {
+    let ty = ty.trim().trim_end_matches('?').trim();
+    if let Some(elem) = ty.strip_suffix("[]") {
+        return vocab::cs_timer().is_match(elem.trim().trim_end_matches('?'));
+    }
+    let Some(open) = ty.find('<') else {
+        return false;
+    };
+    let Some(inner) = ty[open + 1..].strip_suffix('>') else {
+        return false;
+    };
+    if !vocab::cs_container().is_match(short_type(&ty[..open])) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '[' => depth += 1,
+            '>' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => start = i + 1,
+            _ => {}
+        }
+    }
+    vocab::cs_timer().is_match(inner[start..].trim().trim_end_matches('?'))
+}
+
 /// What a field or property is, from its declared type and name, or `None` when it cannot
 /// keep a growing structure alive.
 struct FieldSpec<'a> {
@@ -243,6 +273,19 @@ fn classify_field(f: &FieldSpec<'_>, info: &ProjectInfo) -> Option<(&'static str
     let container = vocab::cs_container().is_match(ty);
     if vocab::cs_timer().is_match(f.ty.trim().trim_end_matches('?')) {
         return Some(("timer-field", Holder::RegistrationTable, Region::Heap));
+    }
+    // A collection of timers is a registration table: each timer in it is registered with
+    // the runtime's timer queue and keeps its callback target alive until it is disposed.
+    if holds_timers(f.ty) {
+        return Some((
+            if f.is_static {
+                "static-registry"
+            } else {
+                "registry-field"
+            },
+            Holder::RegistrationTable,
+            Region::Heap,
+        ));
     }
     if vocab::cs_thread().is_match(f.ty.trim().trim_end_matches('?')) {
         return Some(("spawned-unit-field", Holder::BlockedStack, Region::NonHeap));
@@ -815,6 +858,41 @@ mod tests {
         assert_eq!(local.scope, Scope::Lines(7, 13));
         assert_eq!(at(&r, 11).len(), 1);
         assert_eq!(at(&r, 12)[0].0, "thread");
+    }
+
+    #[test]
+    fn a_collection_of_timers_is_a_registration_table() {
+        let r = run(
+            "using System.Threading;\nnamespace P;\npublic class Sched\n{\n    private readonly List<Timer> _timers = new();\n    private Timer[] _ring;\n    private readonly Dictionary<string, Timer> _byName = new();\n    private static readonly ConcurrentBag<System.Threading.Timer> Shared = new();\n    private readonly List<TimeSpan> _gaps = new();\n    private readonly List<TimerState> _states = new();\n    private readonly HashSet<System.Timers.Timer?> _maybe = new();\n}\nclass TimerState { }\n",
+        );
+        assert_eq!(
+            at(&r, 5),
+            [("registry-field", "registration-table", "P.Sched._timers")]
+        );
+        assert_eq!(
+            at(&r, 6),
+            [("registry-field", "registration-table", "P.Sched._ring")]
+        );
+        assert_eq!(
+            at(&r, 7),
+            [("registry-field", "registration-table", "P.Sched._byName")]
+        );
+        assert_eq!(
+            at(&r, 8),
+            [("static-registry", "registration-table", "P.Sched.Shared")]
+        );
+        assert_eq!(
+            at(&r, 9),
+            [("container-field", "container-field", "P.Sched._gaps")]
+        );
+        assert_eq!(
+            at(&r, 10),
+            [("container-field", "container-field", "P.Sched._states")]
+        );
+        assert_eq!(
+            at(&r, 11),
+            [("registry-field", "registration-table", "P.Sched._maybe")]
+        );
     }
 
     #[test]

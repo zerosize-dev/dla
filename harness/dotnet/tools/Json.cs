@@ -100,6 +100,10 @@ namespace DlaDotnetTools
         public int Threads { get; set; }
         public long StackRoots { get; set; }
         public List<string> Incomplete { get; set; } = new();
+        /// <summary>Roots that the conservative scan of threads added (see <see cref="Scanned"/>).</summary>
+        public long ConservativeRoots { get; set; }
+        /// <summary>The threads whose precise walk could not be trusted and whose stack was scanned conservatively.</summary>
+        public List<ScannedThread> Scanned { get; set; } = new();
     }
 
     public sealed class Stats

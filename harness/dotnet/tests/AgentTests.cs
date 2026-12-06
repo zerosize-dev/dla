@@ -489,5 +489,37 @@ namespace DlaDotnet.Tests
             Assert.Equal(0u, BitConverter.ToUInt32(m, 50));
             Assert.Equal(54, m.Length);
         }
+
+        [Fact]
+        public void A_missing_endpoint_names_the_diagnostics_switch_only_when_the_environment_sets_it()
+        {
+            string plain = DlaAgent.DiagIpc.MissingEndpoint("/tmp", 42, false);
+            Assert.Contains("no diagnostics endpoint in /tmp for process 42", plain);
+            Assert.DoesNotContain("EnableDiagnostics", plain);
+            Assert.Contains("may not have opened it yet", plain);
+            string off = DlaAgent.DiagIpc.MissingEndpoint("/tmp", 42, true);
+            Assert.Contains("DOTNET_EnableDiagnostics or DOTNET_EnableDiagnostics_IPC is set to 0", off);
+
+            string? keep = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics");
+            string? keepIpc = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC");
+            try
+            {
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", null);
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", null);
+                Assert.False(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", "0");
+                Assert.True(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", null);
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "0");
+                Assert.True(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "1");
+                Assert.False(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", keep);
+                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", keepIpc);
+            }
+        }
     }
 }

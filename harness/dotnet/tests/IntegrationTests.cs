@@ -171,6 +171,7 @@ namespace DlaDotnet.Tests
         internal string InRun => Path.Combine(Root, "out", "inrun", "inrun.dll");
         internal string Ticker => Path.Combine(Root, "out", "ticker", "ticker.dll");
         internal string Stall => Path.Combine(Root, "out", "stall", "stall.dll");
+        internal string Scanner => Path.Combine(Root, "out", "scanner", "scanner.dll");
         /// <summary>A tools directory whose dotnet-dump and dotnet-gcdump only record that they started, sleep and fail; the helper is the real one.</summary>
         internal string FakeTools => Path.Combine(Root, "fake", "dotnet", "tools");
         private readonly Lazy<string> tools;
@@ -230,7 +231,7 @@ namespace DlaDotnet.Tests
             Proc.Build(Path.Combine(inrun, "InRun.csproj"), Path.Combine(Root, "out", "inrun"));
 
             // A command-mode app that adds an array per millisecond, and one whose finalizers are slow.
-            foreach (var (name, proj) in new[] { ("ticker", "Ticker.csproj"), ("stall", "Stall.csproj") })
+            foreach (var (name, proj) in new[] { ("ticker", "Ticker.csproj"), ("stall", "Stall.csproj"), ("scanner", "Scanner.csproj") })
             {
                 string src = Path.Combine(Root, "src", name);
                 Proc.CopyTree(Path.Combine(harness, "tests", "apps", name), src);
@@ -553,6 +554,53 @@ namespace DlaDotnet.Tests
             Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json"), "left behind: " + f));
         }
 
+        [Fact]
+        public void Dumps_taken_while_Main_runs_inside_the_runtime_still_name_the_field_of_the_local()
+        {
+            // Main copies arrays of references and allocates, so most of its time is spent in runtime helpers. A dump
+            // the runtime writes then freezes it inside one, where the stack walk finds no frame of the program, and
+            // the list that a local of Main holds is reached only through a scan of the stack memory. Measured before
+            // the scan existed: every one of eight such dumps lacked the via holder.
+            var retained = new List<long>();
+            var scannedRuns = new List<int>();
+            int[] at = { 150, 250, 350, 450, 550, 650, 750, 850, 950, 1050, 1150, 1250 };
+            for (int i = 0; i < at.Length; i++)
+            {
+                string outFile = Temp("scan-" + i + ".jsonl");
+                string capDir = Temp("captures-scan-" + i);
+                var r = Proc.Run("dotnet", new[] { apps.Scanner, "1600" },
+                    env: Proc.HookEnv("command", "scanner", outFile, ("DLA_ITER", "1"),
+                        ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                        ("DLA_CAPTURE_AT_MS", at[i].ToString())), seconds: 120);
+                Assert.True(r.Code == 0, r.Err);
+                JsonElement rec = Assert.Single(Proc.Records(outFile));
+                JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+                Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+                string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
+                JsonElement walk = doc.RootElement.GetProperty("stack_walk");
+                Assert.True(walk.GetProperty("complete").GetBoolean(), "dump " + i + ": " + walk);
+                if (walk.GetProperty("scanned").GetArrayLength() > 0)
+                {
+                    scannedRuns.Add(i);
+                    Assert.Contains(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("read by a scan of its stack"));
+                    Assert.Contains(doc.RootElement.GetProperty("notes").EnumerateArray(), n => n.GetString()!.StartsWith("conservative stack scan of managed-"));
+                }
+                var vias = doc.RootElement.GetProperty("via_holders").EnumerateArray().ToList();
+                JsonElement via = vias.SingleOrDefault(v => v.GetProperty("key").GetString() == "field:Bag.Items");
+                Assert.True(via.ValueKind == JsonValueKind.Object, "dump " + i + " (asked at " + at[i] + " ms, scanned " + walk.GetProperty("scanned").GetArrayLength() + " thread(s)) has no field:Bag.Items among " + string.Join(", ", vias.Select(v => v.GetProperty("key").GetString())));
+                Assert.Equal("instance", via.GetProperty("kind").GetString());
+                retained.Add(via.GetProperty("retained").GetInt64());
+                Assert.All(Directory.GetFiles(capDir, "*", SearchOption.AllDirectories), f => Assert.True(f.EndsWith("dotnet-1.heap.json"), "left behind: " + f));
+            }
+            // Each 1 KB array is kept: the size follows the time the heap was frozen at, so it grows with the time asked for.
+            Assert.All(retained, x => Assert.True(x >= 100L * 1024, "retained " + string.Join(", ", retained)));
+            long early = retained.Take(4).Sum();
+            long late = retained.Skip(8).Sum();
+            Assert.True(late > 2 * early, "retained " + string.Join(", ", retained));
+            Assert.True(scannedRuns.Count > 0, "no dump was read by the scan: the app did not stay in runtime code, so this test shows nothing");
+        }
+
         /// <summary>The seconds a raw ProcessInfo request to the runtime's diagnostics endpoint of <paramref name="pid"/> takes to be answered.</summary>
         private static double DiagnosticsAnswerSeconds(int pid)
         {
@@ -745,6 +793,33 @@ namespace DlaDotnet.Tests
                 Assert.True(r.Code == 0, r.Err);
                 Assert.True(seconds < 5, "run " + i + " took " + seconds + " s for 0.8 s of Main");
                 Assert.Single(Proc.Records(outFile));
+            }
+        }
+
+        [Fact]
+        public void A_sample_waiting_for_slow_finalizers_does_not_hold_up_the_dump_request()
+        {
+            // The sampler waits seconds for the finalizers of this app. It holds the collection gate only around
+            // its collections, so the request at 450 ms is sent on time. Before, the capture thread waited for the
+            // gate without a bound: none of eight runs had an in-run dump and each took 6.9 s for 0.9 s of Main.
+            for (int i = 0; i < 4; i++)
+            {
+                string outFile = Temp("stall-at-" + i + ".jsonl");
+                string capDir = Temp("captures-stall-at-" + i);
+                var clock = Stopwatch.StartNew();
+                var r = Proc.Run("dotnet", new[] { apps.Stall, "900" },
+                    env: Proc.HookEnv("command", "stall", outFile, ("DLA_ITER", "1"),
+                        ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                        ("DLA_CAPTURE_AT_MS", "450")), seconds: 60);
+                double seconds = clock.Elapsed.TotalSeconds;
+                Assert.True(r.Code == 0, r.Err);
+                Assert.True(seconds < 3, "run " + i + " took " + seconds + " s for 0.9 s of Main");
+                JsonElement rec = Proc.Records(outFile).Last(x => x.TryGetProperty("captures", out _));
+                JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+                Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+                Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"taken in the run at (\d+) ms$");
+                Assert.True(role.Success, "run " + i + ": " + heap.GetProperty("role").GetString());
+                Assert.InRange(double.Parse(role.Groups[1].Value), 450, 450 + 100);
             }
         }
 

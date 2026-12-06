@@ -22,10 +22,7 @@ use dla_core::{
 /// The sites that still answer with the marker or with nothing, and the package that
 /// finishes each. A package removes its rows in its own definition of done. The test fails
 /// when a row here already answers (remove it) and when a site is pending but not named.
-const PENDING: &[(&str, &str)] = &[(
-    "archetypes::runtime_rows",
-    "P6 (adds the dotnet archetype rows and dotnet-archetypes.md)",
-)];
+const PENDING: &[(&str, &str)] = &[];
 
 /// `Ok` when `rt` has a deliberate answer at the site, `Err` with a reason when the answer
 /// is the marker or nothing.

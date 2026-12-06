@@ -257,7 +257,19 @@ fn finding_holder(h: &Holder) -> FindingHolder {
 /// The holder kind DLA reports for a holder: the kind of its retention root. An instance
 /// field whose retention path starts at a static field of a class is static/global; the
 /// other kinds are the root's own.
-fn observed_holder(h: &Holder) -> FindingHolder {
+pub(super) fn observed_holder(h: &Holder) -> FindingHolder {
+    // A .NET field that holds a collection of timers is a registration table, the same
+    // rule the census applies to the declared type.
+    if matches!(h.kind, HolderKind::Instance | HolderKind::Static)
+        && let Some(f) = h.field.as_deref()
+        && h.path.iter().any(|p| {
+            p.split_once(" -> ").is_some_and(|(left, ty)| {
+                left.ends_with(&format!(".{f}")) && dla_census::lang::csharp::holds_timers(ty)
+            })
+        })
+    {
+        return FindingHolder::RegistrationTable;
+    }
     if h.kind == HolderKind::Instance
         && let Some(rest) = h.path.first().and_then(|p| p.strip_prefix("root "))
         && (rest.starts_with("class ") || !rest.contains([' ', ':']))

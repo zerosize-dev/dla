@@ -229,7 +229,7 @@ namespace DlaAgent
                     double began = Dump.ElapsedMs;
                     if (Kinds.Contains("heap") && heapFailures < 2)
                     {
-                        InRunHeap(d, false);
+                        InRunHeap(d, false, 0);
                     }
                     // A round that ended after the exit path began starts nothing new.
                     if (Kinds.Contains("histogram") && histogramFailures < 2 && !Draining && !InStopped())
@@ -290,7 +290,7 @@ namespace DlaAgent
             }
             if (Kinds.Contains("heap"))
             {
-                InRunHeap(d, true);
+                InRunHeap(d, true, at);
             }
             if (Kinds.Contains("histogram") && !Draining && !InStopped())
             {
@@ -298,7 +298,7 @@ namespace DlaAgent
             }
         }
 
-        private static bool InRunHeap(string d, bool viaRuntime)
+        private static bool InRunHeap(string d, bool viaRuntime, long askedAtMs)
         {
             string dump = Path.Combine(d, "dotnet-1.inrun" + heapRounds + ".dmp.tmp");
             heapTried = true;
@@ -328,10 +328,25 @@ namespace DlaAgent
                 {
                     string? why;
                     // No collection of ours runs during the request, and the runtime is asked not to start
-                    // one: a dump frozen in the middle of a collection cannot be walked.
-                    lock (Sampler.GcGate)
+                    // one: a dump frozen in the middle of a collection cannot be walked. A sample holds the
+                    // gate only around a collection, so the wait is short; it is bounded all the same: when
+                    // the gate is not free by GateWaitMs after the asked time, or the exit began, the request
+                    // is sent without it (a request that is late costs more than a dump that may be unreadable).
+                    bool gate = EnterGate(askedAtMs + GateWaitMs);
+                    if (!gate && (Draining || InStopped()))
                     {
-                        bool region = QuietGc();
+                        return false;
+                    }
+                    if (!gate)
+                    {
+                        lock (InMu)
+                        {
+                            InRunNotes.Add("dotnet in-run heap capture: the collection gate was still held " + GateWaitMs + " ms after the asked time, so the dump request was sent without it; a sample's collection may have run during the dump");
+                        }
+                    }
+                    try
+                    {
+                        bool region = gate && QuietGc();
                         try
                         {
                             why = DiagIpc.WriteHeapDump(dump, out requested);
@@ -342,6 +357,13 @@ namespace DlaAgent
                             {
                                 EndQuietGc();
                             }
+                        }
+                    }
+                    finally
+                    {
+                        if (gate)
+                        {
+                            Monitor.Exit(Sampler.GcGate);
                         }
                     }
                     if (InStopped())
@@ -422,6 +444,28 @@ namespace DlaAgent
                 NoteInRun("heap", e.GetType().Name + ": " + e.Message);
                 TryDelete(dump);
                 return false;
+            }
+        }
+
+        /// <summary>How long after the asked time the capture thread waits for the collection gate before it sends the request without it.</summary>
+        internal const long GateWaitMs = 50;
+
+        /// <summary>
+        /// Takes the collection gate, waiting in short steps; gives up when the exit began or the agent clock
+        /// passes <paramref name="giveUpAtMs"/>. Returns whether the gate is held.
+        /// </summary>
+        private static bool EnterGate(double giveUpAtMs)
+        {
+            while (true)
+            {
+                if (Monitor.TryEnter(Sampler.GcGate, 5))
+                {
+                    return true;
+                }
+                if (Draining || InStopped() || Dump.ElapsedMs >= giveUpAtMs)
+                {
+                    return false;
+                }
             }
         }
 
@@ -564,14 +608,18 @@ namespace DlaAgent
             var sw = Stopwatch.StartNew();
             CaptureNote? chosen = null;
             string? chosenWhy = null;
+            List<string> chosenScanned = new List<string>();
             try
             {
                 if (!File.Exists(helper))
                 {
                     return Failed("heap", file, sw, MissingHint + " (helper not found: " + helper + ")");
                 }
-                // Newest first; the first whose stack walk completed is used, else the newest.
-                for (int i = held.Count - 1; i >= 0; i--)
+                // Newest first. A dump whose stack walk completed with no thread read by the conservative scan is
+                // used at once (rank 0); else the newest dump whose walk completed with the help of the scan
+                // (rank 1); else the newest (rank 2). An older dump replaces the chosen one only for a lower rank.
+                int chosenRank = int.MaxValue;
+                for (int i = held.Count - 1; i >= 0 && chosenRank > 0; i--)
                 {
                     HeldDump h = held[i];
                     string outTmp = Path.Combine(d, file + ".tmp" + i);
@@ -582,9 +630,10 @@ namespace DlaAgent
                         TryDelete(outTmp);
                         continue;
                     }
-                    bool complete = StackWalk(outTmp, out long roots, out string detail);
+                    bool complete = StackWalk(outTmp, out long roots, out string detail, out List<string> scanned);
+                    int rank = !complete ? 2 : scanned.Count > 0 ? 1 : 0;
                     string note = "heap dump taken in the run at " + Ms0(h.Ms) + " ms: stack walk " + (complete ? "complete" : "incomplete (" + detail + ")") + ", " + roots + " stack roots";
-                    if (chosen != null && !complete)
+                    if (chosen != null && rank >= chosenRank)
                     {
                         TryDelete(outTmp);
                         continue;
@@ -601,11 +650,12 @@ namespace DlaAgent
                         Ms = sw.ElapsedMilliseconds,
                     };
                     chosenWhy = note;
-                    if (complete)
+                    chosenRank = rank;
+                    chosenScanned = scanned;
+                    if (rank == 2)
                     {
-                        break;
+                        limitations.Add("dotnet command mode: the stack walk of the in-run dump at " + Ms0(h.Ms) + " ms was incomplete (" + detail + "); " + (i > 0 ? "the one before it is read too" : "no older dump is held") + ": the stack roots of Main may be missing from it");
                     }
-                    limitations.Add("dotnet command mode: the stack walk of the in-run dump at " + Ms0(h.Ms) + " ms was incomplete (" + detail + "); " + (i > 0 ? "the one before it is read too" : "no older dump is held") + ": the stack roots of Main may be missing from it");
                 }
             }
             catch (Exception e)
@@ -628,14 +678,22 @@ namespace DlaAgent
             {
                 limitations.Add("dotnet command mode: " + chosenWhy);
             }
+            foreach (string line in chosenScanned)
+            {
+                limitations.Add("dotnet command mode: " + line);
+            }
             return chosen;
         }
 
-        /// <summary>Whether the helper's summary says the stack walk of every managed thread completed.</summary>
-        internal static bool StackWalk(string summaryFile, out long stackRoots, out string detail)
+        /// <summary>
+        /// Whether the helper's summary says the stack walk of every managed thread completed, and the threads it read by a
+        /// conservative scan of their stack, one line each (thread, leaf, roots added).
+        /// </summary>
+        internal static bool StackWalk(string summaryFile, out long stackRoots, out string detail, out List<string> scanned)
         {
             stackRoots = 0;
             detail = "";
+            scanned = new List<string>();
             try
             {
                 using (var fs = File.OpenRead(summaryFile))
@@ -648,6 +706,16 @@ namespace DlaAgent
                     if (sw.TryGetProperty("stack_roots", out JsonElement r) && r.TryGetInt64(out long n))
                     {
                         stackRoots = n;
+                    }
+                    if (sw.TryGetProperty("scanned", out JsonElement sc) && sc.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement t in sc.EnumerateArray())
+                        {
+                            string thread = t.TryGetProperty("thread", out JsonElement th) ? th.GetString() ?? "?" : "?";
+                            string leaf = t.TryGetProperty("leaf", out JsonElement lf) ? lf.GetString() ?? "?" : "?";
+                            long added = t.TryGetProperty("roots_added", out JsonElement ra) && ra.TryGetInt64(out long a) ? a : 0;
+                            scanned.Add(thread + " was frozen in runtime code and read by a scan of its stack (leaf " + leaf + "): " + added + " root(s) added");
+                        }
                     }
                     bool complete = !sw.TryGetProperty("complete", out JsonElement c) || c.ValueKind != JsonValueKind.False;
                     if (!complete && sw.TryGetProperty("incomplete", out JsonElement inc) && inc.ValueKind == JsonValueKind.Array)

@@ -54,10 +54,11 @@ Every column has a unit (`bytes`, `count`, `ratio`, `seconds`), a kind, a region
 | Go | `go.heap_live`, `go.heap_objects`, `go.total`, `go.released`, `go.stacks`, `go.goroutines` |
 | Node | `node.heap_used`, `node.heap_total`, `node.external`, `node.array_buffers` |
 | Python | `py.traced`, `py.gc_objects`; driver runs: `py.blocks@<file:line>` (live traced blocks allocated at one project line, only the sites that grew) |
+| .NET | `dotnet.heap_used`, `dotnet.heap_size`, `dotnet.heap_committed`, `dotnet.gen2_size`, `dotnet.loh_size`, `dotnet.threads`, `dotnet.threadpool_threads`, `dotnet.timers`, `dotnet.alc_count`, `dotnet.allocated_bytes`; command mode adds `dotnet.<name>.in_run` |
 | Rust, native | `native.live_bytes`, `native.live_blocks`, `native.peak_bytes` |
 | Grouped counters | `<base>@<file:line>`, for example `go.goroutines@internal/notify/subscription.go:33`, `node.timers@src/heartbeat.js:15`, `py.blocks@src/render/font.py:580`, `native.live_bytes@src/decoder.c:29` |
 | Holder probes | `probe:<target>` (entry or reachable-object count, a counter), `probe:<target>.bytes` (a gauge, when the runtime can estimate bytes) and, for a JVM class loader, `probe:<target>.classes` (the classes it defined) |
-| Type counts | `jvm.class:<name>.count`, `py.type:<name>.count` (top types by growth) |
+| Type counts | `jvm.class:<name>.count`, `py.type:<name>.count`, `dotnet.type:<T>.count` (top types by growth; the .NET counts come from the histogram capture and are read by `dotnet-gcdump-types`; heap summaries come from `dla-clrmd`; allocation stacks from `dla-alloc-json`) |
 | Gap | `gap.accounted`, `gap.unexplained` |
 
 A column's meaning depends on the mode. In command mode the process exits at each point and the

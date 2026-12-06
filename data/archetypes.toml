@@ -38,7 +38,7 @@ holders = ["static/global", "container-field"]
 regions = ["heap"]
 requires = [["growth-series", "retention-path"], ["growth-series", "histogram-diff"], ["growth-series", "alloc-stack"], ["unit-count-series", "census-holder"]]
 disconfirm = ["N-WARM", "N-HWM", "N-INTENT", "N-SCALE"]
-signals = ["jvm.heap_used", "go.heap_live", "go.heap_objects", "node.heap_used", "py.traced", "py.gc_objects"]
+signals = ["jvm.heap_used", "go.heap_live", "go.heap_objects", "node.heap_used", "py.traced", "py.gc_objects", "dotnet.heap_used"]
 repair = ["bound/evict", "remove-entry"]
 summary = "A long-lived collection gains an entry per unit of work and nothing removes or bounds it."
 
@@ -47,7 +47,7 @@ holders = ["registration-table", "static/global"]
 regions = ["heap", "non-heap"]
 requires = [["unit-count-series"], ["growth-series", "retention-path"], ["growth-series", "non-heap"], ["growth-series", "alloc-stack"]]
 disconfirm = ["N-SCALE", "N-WARM", "N-INTENT"]
-signals = ["node.listeners", "node.timers", "node.active.", "os.threads"]
+signals = ["node.listeners", "node.timers", "node.active.", "os.threads", "dotnet.timers"]
 repair = ["deregister"]
 summary = "A listener, callback, timer or subscription is added to a long-lived table and never removed."
 
@@ -56,7 +56,7 @@ holders = ["blocked-stack", "registration-table"]
 regions = ["non-heap", "heap"]
 requires = [["unit-count-series"], ["growth-series", "non-heap"], ["growth-series", "should-be-dead"]]
 disconfirm = ["N-SCALE", "N-HWM", "N-INTENT", "N-WARM"]
-signals = ["go.goroutines", "jvm.threads", "os.threads", "node.active."]
+signals = ["go.goroutines", "jvm.threads", "os.threads", "node.active.", "dotnet.threads", "dotnet.threadpool_threads"]
 repair = ["stop/cancel", "restructure-sync"]
 summary = "A thread, goroutine or task is started per unit of work and never finishes because it waits on a signal that never comes."
 

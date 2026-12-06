@@ -115,4 +115,26 @@ mod tests {
         assert_eq!(h.field.as_deref(), Some("_timers"));
         assert!(h.path.iter().any(|p| p.contains("ReportScheduler._timers")));
     }
+
+    #[test]
+    fn a_field_holding_timers_is_observed_as_a_registration_table() {
+        let text = include_str!("../../tests/fixtures/summarize/dla-clrmd/heap-via.json");
+        let mut s: HeapSummary = serde_json::from_str(text).unwrap();
+        s.tracked = s.holders.clone();
+        super::super::hprof::add_via_holders(&mut s);
+        let key = "field:Reports.ReportScheduler._timers";
+        let h = s.tracked.iter().find(|h| h.key == key).unwrap();
+        assert_eq!(
+            super::super::hprof::observed_holder(h),
+            dla_core::finding::Holder::RegistrationTable
+        );
+        // A list of plain bytes stays what its root says.
+        let items = s.tracked.iter().find(|h| h.key == "static:Holder.Items");
+        if let Some(items) = items {
+            assert_eq!(
+                super::super::hprof::observed_holder(items),
+                dla_core::finding::Holder::StaticGlobal
+            );
+        }
+    }
 }

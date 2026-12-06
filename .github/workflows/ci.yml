@@ -118,10 +118,22 @@ jobs:
   static:
     name: static acceptance on the fixtures
     runs-on: ubuntu-latest
+    env:
+      DLA_EXPECT_DOTNET: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The C# fixtures build with the .NET SDK; the runtime that runs them is the newest one installed.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
       - name: Build dla and dla-bench
         run: cargo build -p dla-cli -p dla-bench
       # Most external analyzers are absent on the runner: the built-in census and
@@ -147,10 +159,22 @@ jobs:
     # The 64 fixtures at --parallel 4 take about 70 minutes on four cores (the last run that
     # got past the setup steps ran 34 fixtures in 44 minutes); the limit leaves room.
     timeout-minutes: 120
+    env:
+      DLA_EXPECT_DOTNET: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The C# fixtures build with the .NET SDK; the runtime that runs them is the newest one installed.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -215,6 +239,45 @@ jobs:
             ${{ runner.temp }}/dynamic.json
             ${{ runner.temp }}/dynamic.logs
           if-no-files-found: ignore
+
+  # The C# fixtures on the two other systems. The ubuntu runs are in the static and dynamic jobs
+  # above; the .NET harness tests run in the test job on every system, so they are not repeated.
+  dotnet-fixtures:
+    name: dotnet fixtures (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      DLA_EXPECT_DOTNET: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Build dla and dla-bench
+        run: cargo build -p dla-cli -p dla-bench
+      - name: dla-bench static (dotnet fixtures)
+        run: ./target/debug/dla-bench static --only dotnet-
+      - name: dla-bench dynamic (dotnet fixtures)
+        run: ./target/debug/dla-bench dynamic --only dotnet-
+      # Build servers and node reuse keep files of the work copies open on Windows.
+      - name: Stop the .NET build servers
+        if: always()
+        run: dotnet build-server shutdown
 
   plugin:
     name: plugin validation

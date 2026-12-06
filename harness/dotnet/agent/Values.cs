@@ -26,22 +26,37 @@ namespace DlaAgent
         /// The forced collection of a checkpoint: compact the large object heap once, collect
         /// generation 2 (blocking, compacting), let the finalizers run, collect again.
         /// </summary>
-        internal static void ForcedGc(Func<bool>? stopping = null)
+        internal static void ForcedGc(Func<bool>? stopping = null, object? gate = null)
         {
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            CollectUnder(gate);
             // The exit handlers run on the finalizer thread, so a thread that waits for the finalizers
             // after the exit began waits for a thread that waits for it: the sampler does not wait then.
             if (stopping != null && stopping())
             {
                 return;
             }
+            // The gate is not held while waiting: the finalizers can take seconds, and a request that needs
+            // the gate (an in-run heap dump) would wait for them.
             GC.WaitForPendingFinalizers();
             if (stopping != null && stopping())
             {
                 return;
             }
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            CollectUnder(gate);
+        }
+
+        private static void CollectUnder(object? gate)
+        {
+            if (gate == null)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, true, true);
+                return;
+            }
+            lock (gate)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, true, true);
+            }
         }
 
         /// <summary>

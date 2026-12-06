@@ -252,7 +252,7 @@ namespace DlaAgent
                 }
                 if (best == null)
                 {
-                    why = "the runtime has no diagnostics endpoint in " + dir + " (is DOTNET_EnableDiagnostics set to 0?)";
+                    why = MissingEndpoint(dir, pid, DiagnosticsSwitchedOff());
                     return null;
                 }
                 var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -322,6 +322,22 @@ namespace DlaAgent
                 got += n;
             }
             return buf;
+        }
+
+        /// <summary>True when the environment of this process turns the runtime's diagnostics (or its IPC endpoint) off.</summary>
+        internal static bool DiagnosticsSwitchedOff()
+        {
+            return Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics") == "0"
+                || Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC") == "0";
+        }
+
+        /// <summary>The reason given when no endpoint file of the process is found: the switch hint only when the environment sets it.</summary>
+        internal static string MissingEndpoint(string dir, int pid, bool switchedOff)
+        {
+            return "the runtime has no diagnostics endpoint in " + dir + " for process " + pid
+                + (switchedOff
+                    ? " (DOTNET_EnableDiagnostics or DOTNET_EnableDiagnostics_IPC is set to 0 in the environment of the process)"
+                    : " (the runtime may not have opened it yet, or the run was ending)");
         }
     }
 }

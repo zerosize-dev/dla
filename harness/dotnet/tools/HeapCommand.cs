@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Microsoft.Diagnostics.Runtime;
+using Microsoft.Diagnostics.Runtime.DataReaders.Implementation;
 
 namespace DlaDotnetTools
 {
@@ -234,7 +236,13 @@ namespace DlaDotnetTools
             }
             int staticSynCount = syns.Count;
 
-            summary.StackWalk = CheckStackWalk(rt);
+            var conservative = new List<(string Thread, ulong Address)>();
+            summary.StackWalk = CheckStackWalk(rt, target, a => Find(a) >= 0, conservative);
+            foreach (ScannedThread st in summary.StackWalk.Scanned)
+            {
+                summary.Notes.Add("conservative stack scan of " + st.Thread + " (" + st.Reason + "), leaf " + st.Leaf + ": " + st.RootsAdded + " root(s) added"
+                    + (st.Note != null ? "; " + st.Note : ""));
+            }
             var rootsByKind = new SortedDictionary<string, long>(StringComparer.Ordinal);
             var otherRoots = new List<(string Key, string Kind, string Owner, ulong Target, bool Thread)>();
             long gcRoots = 0;
@@ -258,6 +266,12 @@ namespace DlaDotnetTools
                     string cls = TypeNames.Normalize(root.Object.Type?.Name);
                     otherRoots.Add(("instance:" + kind + ">" + cls, "instance", cls, a, false));
                 }
+            }
+            foreach (var c in conservative)
+            {
+                gcRoots++;
+                rootsByKind["ConservativeStack"] = rootsByKind.GetValueOrDefault("ConservativeStack") + 1;
+                otherRoots.Add(("thread:" + c.Thread, "thread", c.Thread, c.Address, true));
             }
             summary.Stats.Pass2Ms = sw.ElapsedMilliseconds;
 
@@ -1002,13 +1016,25 @@ namespace DlaDotnetTools
         /// Walks the stack of every managed thread on its own and reports whether each walk reached the bottom of its
         /// stack. A complete walk ends at the entry of the thread: a managed method (Main for the main thread) or the
         /// runtime's catch-handler frame that sits under every other managed thread (measured on runtime 8 and 10). A
-        /// walk that fails, finds no frame or stops on any other frame leaves the locals of that thread out of the
-        /// roots, so a holder that only a local holds would be missing. A dump where no thread has a stack root
-        /// counts as incomplete too: that is what an unwalkable main thread looked like on runtime 10.
+        /// walk that fails, finds no frame, holds a managed frame without a method or stops on any other frame leaves
+        /// the locals of that thread out of the roots, so a holder that only a local holds would be missing. A dump
+        /// where no thread has a stack root counts as incomplete too: that is what an unwalkable main thread looked
+        /// like on runtime 10.
+        ///
+        /// A dump that the runtime writes while Main runs freezes a thread that is inside runtime code at any
+        /// instruction, and the walk of that thread then ends on an empty frame (measured: 11 of 18 dumps of a program
+        /// that adds to a list from Main; the address of the object held by a local of Main was in the stack memory
+        /// in every one of them and in no register). When <paramref name="target"/> is given, such a thread is read by
+        /// <see cref="StackScan"/>: its walk is unusable, or it runs in cooperative mode with its leaf instruction outside
+        /// managed code. Threads in preemptive mode with a usable walk keep their precise roots: they wait in native
+        /// code behind a transition frame, and a scan of their stale stack words would only keep dead objects alive.
+        /// The roots found are added to <paramref name="conservative"/>, the thread counts as walked, and the
+        /// summary lists it.
         /// </summary>
-        internal static StackWalkInfo CheckStackWalk(ClrRuntime rt)
+        internal static StackWalkInfo CheckStackWalk(ClrRuntime rt, DataTarget? target = null, Func<ulong, bool>? isObject = null, List<(string Thread, ulong Address)>? conservative = null)
         {
             var info = new StackWalkInfo();
+            List<MemoryRegion>? regions = null;
             foreach (ClrThread th in rt.Threads)
             {
                 if (!th.IsAlive)
@@ -1017,13 +1043,25 @@ namespace DlaDotnetTools
                 }
                 info.Threads++;
                 string name = "managed-" + th.ManagedThreadId;
+                string? problem = null;
+                var precise = new HashSet<ulong>();
+                ulong lowestSp = 0;
                 try
                 {
                     ClrStackFrame? last = null;
+                    bool emptyFrame = false;
                     var tail = new List<string>();
                     foreach (ClrStackFrame f in th.EnumerateStackTrace())
                     {
                         last = f;
+                        if (f.Kind == ClrStackFrameKind.ManagedMethod && f.Method == null)
+                        {
+                            emptyFrame = true;
+                        }
+                        if (f.StackPointer != 0 && (lowestSp == 0 || f.StackPointer < lowestSp))
+                        {
+                            lowestSp = f.StackPointer;
+                        }
                         tail.Add(f.Kind + ":" + f);
                         if (tail.Count > 4)
                         {
@@ -1033,22 +1071,73 @@ namespace DlaDotnetTools
                     foreach (ClrStackRoot r in th.EnumerateStackRoots())
                     {
                         info.StackRoots++;
+                        precise.Add(r.Object.Address);
                     }
                     if (last == null)
                     {
-                        info.Incomplete.Add(name + ": no frames");
+                        problem = "no frames";
+                    }
+                    else if (emptyFrame)
+                    {
+                        problem = "the walk holds a managed frame without a method [" + string.Join(" < ", tail) + "]";
                     }
                     else if (last.Kind != ClrStackFrameKind.ManagedMethod && !(last.ToString() ?? "").Contains("DebuggerU2MCatchHandlerFrame", StringComparison.Ordinal))
                     {
-                        info.Incomplete.Add(name + ": the walk stopped at " + last + " [" + string.Join(" < ", tail) + "]");
+                        problem = "the walk stopped at " + last + " [" + string.Join(" < ", tail) + "]";
                     }
                 }
                 catch (Exception e)
                 {
-                    info.Incomplete.Add(name + ": " + e.GetType().Name + ": " + e.Message);
+                    problem = e.GetType().Name + ": " + e.Message;
+                }
+
+                string? reason = problem != null ? "walk unusable" : null;
+                if (reason == null && target != null && th.GCMode == GCMode.Cooperative)
+                {
+                    // A cooperative thread with its leaf outside managed code has no transition frame to unwind from.
+                    StackScan.Context? ctx = StackScan.ReadContext(target, th.OSThreadId, out string why);
+                    if (ctx == null)
+                    {
+                        reason = "cooperative, register context unreadable";
+                    }
+                    else if (rt.GetMethodByInstructionPointer(ctx.Ip) == null)
+                    {
+                        reason = "cooperative, leaf outside managed code";
+                    }
+                }
+                bool recovered = false;
+                if (reason != null && target != null && isObject != null && conservative != null)
+                {
+                    var found = new List<ulong>();
+                    try
+                    {
+                        (ScannedThread st, bool scanned) = StackScan.Scan(rt, target, th, reason, lowestSp, isObject, precise, found, ref regions);
+                        if (problem != null)
+                        {
+                            st.Reason += ": " + problem;
+                        }
+                        info.Scanned.Add(st);
+                        recovered = scanned;
+                        if (scanned)
+                        {
+                            info.ConservativeRoots += found.Count;
+                            foreach (ulong a in found)
+                            {
+                                conservative.Add((name, a));
+                            }
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        problem = (problem == null ? "" : problem + "; ") + "the conservative scan failed: " + e.GetType().Name + ": " + e.Message;
+                    }
+                }
+                if (problem != null && !recovered)
+                {
+                    info.Incomplete.Add(name + ": " + problem);
                 }
             }
-            if (info.Threads > 0 && info.StackRoots == 0)
+            if (info.Threads > 0 && info.StackRoots == 0 && info.ConservativeRoots == 0)
             {
                 info.Incomplete.Add("no thread reported a stack root");
             }
@@ -1090,6 +1179,252 @@ namespace DlaDotnetTools
             throw new FileNotFoundException(
                 "Could not find matching DAC for " + info.Version + ": install the same runtime the target ran on, or pass --dac"
                 + (derived != null ? " (looked for " + derived + ")" : ""));
+        }
+    }
+
+    /// <summary>What the scan of one thread found: the thread, where it stood, why it was scanned and how many roots it added.</summary>
+    public sealed class ScannedThread
+    {
+        public string Thread { get; set; } = "";
+        public string Leaf { get; set; } = "";
+        public string Reason { get; set; } = "";
+        public int RootsAdded { get; set; }
+        public long StackBytes { get; set; }
+        public bool Registers { get; set; }
+        public string? Note { get; set; }
+    }
+
+    /// <summary>
+    /// A conservative scan of one thread, for a thread whose precise walk cannot be trusted. A dump that the
+    /// runtime writes while Main runs freezes a thread that executes runtime code (an allocation helper, an
+    /// array copy, a delegate combine) at any instruction, and the unwinder of the reader then finds no frame
+    /// or no frame of the program, so the locals of Main would be missing from the roots. SOS's
+    /// DumpStackObjects does the same thing for the same reason: it reads every pointer-aligned word of the
+    /// stack and keeps those that are the address of an object. Here the words from the stack pointer to the
+    /// stack base, and the integer registers, are read; a value that is the address of a valid heap object
+    /// and is not already a precise root of the thread becomes a root of the thread.
+    ///
+    /// Read through ClrMD 4.2 (its XML docs and the shipped assembly): IDataReader.GetThreadContext fills the
+    /// native context record of the target (the Windows record layout, which ClrMD also uses for Linux and
+    /// macOS dumps), IDataReader.Architecture names the layout, IThreadInfoReader gives the stack range when
+    /// the dump has it, and IMemoryRegionReader gives the mapped regions, one of which holds the stack.
+    /// </summary>
+    internal static class StackScan
+    {
+        /// <summary>The most stack the scan reads for one thread (the default stacks are 1.5 to 8 MB).</summary>
+        internal const long MaxStackBytes = 16L << 20;
+
+        /// <summary>Stack read when the dump has no stack range for the thread.</summary>
+        internal const long UnknownEndBytes = 1L << 20;
+
+        internal sealed class Context
+        {
+            internal ulong Ip;
+            internal ulong Sp;
+            internal List<ulong> Registers = new();
+        }
+
+        /// <summary>Reads the register context of a thread, or null with the reason.</summary>
+        internal static Context? ReadContext(DataTarget target, uint osThreadId, out string why)
+        {
+            why = "";
+            IDataReader reader = target.DataReader;
+            int size;
+            int ipAt, spAt, firstReg, lastReg;
+            switch (reader.Architecture)
+            {
+                case Architecture.X64:
+                    // CONTEXT of x64: Rax at 0x78 up to R15 at 0xF0 (the stack pointer is the fifth), Rip at 0xF8.
+                    size = 0x4D0;
+                    ipAt = 0xF8;
+                    spAt = 0x98;
+                    firstReg = 0x78;
+                    lastReg = 0xF0;
+                    break;
+                case Architecture.Arm64:
+                    // ARM64_NT_CONTEXT: X0 at 8 up to X28 at 0xE8, Fp 0xF0, Lr 0xF8, Sp 0x100, Pc 0x108.
+                    size = 0x390;
+                    ipAt = 0x108;
+                    spAt = 0x100;
+                    firstReg = 8;
+                    lastReg = 0xF8;
+                    break;
+                default:
+                    why = "no register layout for " + reader.Architecture;
+                    return null;
+            }
+            var buf = new byte[size];
+            try
+            {
+                reader.GetThreadContext(osThreadId, 0, buf);
+            }
+            catch (Exception e)
+            {
+                why = e.GetType().Name + ": " + e.Message;
+                return null;
+            }
+            var c = new Context
+            {
+                Ip = BitConverter.ToUInt64(buf, ipAt),
+                Sp = BitConverter.ToUInt64(buf, spAt),
+            };
+            for (int o = firstReg; o <= lastReg; o += 8)
+            {
+                if (o != spAt)
+                {
+                    c.Registers.Add(BitConverter.ToUInt64(buf, o));
+                }
+            }
+            // A context that does not read back as a thread's (a layout this code does not know) must not be trusted.
+            var probe = new byte[8];
+            if (c.Ip == 0 || c.Sp == 0 || reader.Read(c.Sp, probe) != 8)
+            {
+                why = "the register context does not hold a readable stack pointer";
+                return null;
+            }
+            return c;
+        }
+
+        /// <summary>The module an address falls in, by file name: the one with the highest base at or below it (module sizes are not always in the dump).</summary>
+        internal static string? ModuleOf(DataTarget target, ulong address)
+        {
+            try
+            {
+                ModuleInfo? best = null;
+                foreach (ModuleInfo m in target.DataReader.EnumerateModules())
+                {
+                    if (m.ImageBase <= address && (best == null || m.ImageBase > best.ImageBase))
+                    {
+                        best = m;
+                    }
+                }
+                if (best != null && address - best.ImageBase < (256UL << 20))
+                {
+                    return System.IO.Path.GetFileName(best.FileName);
+                }
+            }
+            catch (Exception)
+            {
+                // an unreadable module list leaves the leaf unnamed
+            }
+            return null;
+        }
+
+        /// <summary>Where the stack of a thread ends: the thread's own base, the dump's thread record, or the end of the mapped region that holds the stack pointer.</summary>
+        private static ulong StackEnd(DataTarget target, ClrThread th, ulong sp, ref List<MemoryRegion>? regions)
+        {
+            if (th.StackBase > sp)
+            {
+                return th.StackBase;
+            }
+            IDataReader reader = target.DataReader;
+            if (reader is IThreadInfoReader threads && threads.TryGetThreadInfo(th.OSThreadId, out ThreadInfo info) && info.StackBase > sp)
+            {
+                return info.StackBase;
+            }
+            if (reader is IMemoryRegionReader mem)
+            {
+                try
+                {
+                    regions ??= mem.EnumerateMemoryRegions().OrderBy(r => r.BaseAddress).ToList();
+                    int i = regions.FindIndex(r => sp >= r.BaseAddress && sp < r.BaseAddress + r.Size);
+                    if (i >= 0)
+                    {
+                        ulong end = regions[i].BaseAddress + regions[i].Size;
+                        for (int j = i + 1; j < regions.Count && regions[j].BaseAddress == end; j++)
+                        {
+                            end = regions[j].BaseAddress + regions[j].Size;
+                        }
+                        return end;
+                    }
+                }
+                catch (Exception)
+                {
+                    // no region list: the fixed length below is read
+                }
+            }
+            return 0;
+        }
+
+        /// <summary>
+        /// Scans one thread. <paramref name="fallbackSp"/> is the lowest stack pointer of the thread's frames, used when
+        /// the register context cannot be read. Returns what was found, with the roots added to
+        /// <paramref name="roots"/>; <c>Scanned</c> is false when no stack memory could be read at all.
+        /// </summary>
+        internal static (ScannedThread Info, bool Scanned) Scan(
+            ClrRuntime rt, DataTarget target, ClrThread th, string reason, ulong fallbackSp,
+            Func<ulong, bool> isObject, HashSet<ulong> precise, List<ulong> roots, ref List<MemoryRegion>? regions)
+        {
+            var info = new ScannedThread { Thread = "managed-" + th.ManagedThreadId, Reason = reason };
+            Context? ctx = ReadContext(target, th.OSThreadId, out string why);
+            ulong sp = fallbackSp;
+            if (ctx != null)
+            {
+                sp = ctx.Sp;
+                string? method = null;
+                try
+                {
+                    ClrMethod? m = rt.GetMethodByInstructionPointer(ctx.Ip);
+                    method = m == null ? null : (m.Type?.Name ?? "?") + "." + m.Name;
+                }
+                catch (Exception)
+                {
+                    // an instruction pointer the runtime cannot resolve is not managed code
+                }
+                info.Leaf = method ?? ("native " + (ModuleOf(target, ctx.Ip) ?? "unknown module") + " 0x" + ctx.Ip.ToString("x"));
+            }
+            else
+            {
+                info.Leaf = "unknown";
+                info.Note = "the register context could not be read (" + why + "): the stack memory only was scanned";
+            }
+            if (sp == 0)
+            {
+                info.Note = (info.Note == null ? "" : info.Note + "; ") + "no stack pointer: nothing was scanned";
+                return (info, false);
+            }
+            int ptr = Math.Max(4, target.DataReader.PointerSize);
+            ulong start = (sp + (ulong)(ptr - 1)) & ~(ulong)(ptr - 1);
+            ulong end = StackEnd(target, th, sp, ref regions);
+            long want;
+            if (end > start)
+            {
+                want = (long)Math.Min(end - start, (ulong)MaxStackBytes);
+                if (end - start > (ulong)MaxStackBytes)
+                {
+                    info.Note = (info.Note == null ? "" : info.Note + "; ") + "the stack is longer than " + (MaxStackBytes >> 20) + " MB: the first " + (MaxStackBytes >> 20) + " MB from the stack pointer were scanned";
+                }
+            }
+            else
+            {
+                want = UnknownEndBytes;
+                info.Note = (info.Note == null ? "" : info.Note + "; ") + "the end of the stack is not in the dump: " + (UnknownEndBytes >> 10) + " KB from the stack pointer were scanned";
+            }
+            var buf = new byte[want];
+            int got = target.DataReader.Read(start, buf);
+            info.StackBytes = Math.Max(0, got);
+            var seen = new HashSet<ulong>();
+            void Take(ulong v)
+            {
+                if (v != 0 && isObject(v) && !precise.Contains(v) && seen.Add(v))
+                {
+                    roots.Add(v);
+                }
+            }
+            for (int i = 0; i + ptr <= got; i += ptr)
+            {
+                Take(ptr == 8 ? BitConverter.ToUInt64(buf, i) : BitConverter.ToUInt32(buf, i));
+            }
+            if (ctx != null)
+            {
+                info.Registers = true;
+                foreach (ulong r in ctx.Registers)
+                {
+                    Take(r);
+                }
+            }
+            info.RootsAdded = seen.Count;
+            return (info, got > 0);
         }
     }
 }
