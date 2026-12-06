@@ -171,6 +171,7 @@ namespace DlaDotnet.Tests
         internal string V3 => Path.Combine(Root, "out", "v3", "Xunit3App.dll");
         internal string InRun => Path.Combine(Root, "out", "inrun", "inrun.dll");
         internal string Ticker => Path.Combine(Root, "out", "ticker", "ticker.dll");
+        internal string MainExit => Path.Combine(Root, "out", "mainexit", "mainexit.dll");
         internal string Stall => Path.Combine(Root, "out", "stall", "stall.dll");
         internal string Scanner => Path.Combine(Root, "out", "scanner", "scanner.dll");
         /// <summary>A tools directory whose dotnet-dump and dotnet-gcdump only record that they started, sleep and fail; the helper is the real one.</summary>
@@ -232,7 +233,7 @@ namespace DlaDotnet.Tests
             Proc.Build(Path.Combine(inrun, "InRun.csproj"), Path.Combine(Root, "out", "inrun"));
 
             // A command-mode app that adds an array per millisecond, and one whose finalizers are slow.
-            foreach (var (name, proj) in new[] { ("ticker", "Ticker.csproj"), ("stall", "Stall.csproj"), ("scanner", "Scanner.csproj") })
+            foreach (var (name, proj) in new[] { ("ticker", "Ticker.csproj"), ("mainexit", "MainExit.csproj"), ("stall", "Stall.csproj"), ("scanner", "Scanner.csproj") })
             {
                 string src = Path.Combine(Root, "src", name);
                 Proc.CopyTree(Path.Combine(harness, "tests", "apps", name), src);
@@ -562,10 +563,12 @@ namespace DlaDotnet.Tests
         [Fact]
         public void An_in_run_dump_through_the_runtime_records_the_bytes_allocated_when_it_froze_the_process()
         {
+            // The app adds one array per pass and sleeps 1 ms: it does not catch up with a burst of arrays after the freeze (the
+            // ticker does, which can look like allocation across the freeze when the witness is resumed late).
             string outFile = Temp("frozen.jsonl");
             string capDir = Temp("captures-frozen");
-            var r = Proc.Run("dotnet", new[] { apps.Ticker, "3000" },
-                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
                     ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", "500000"), ("DLA_CAPTURE_CAL_ALLOC", "1500000")), seconds: 120);
             Assert.True(r.Code == 0, r.Err);
@@ -580,6 +583,7 @@ namespace DlaDotnet.Tests
             long frozen = frozenAt.GetInt64();
             long own = rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64();
             Assert.True(atRequest <= frozen && frozen <= own, "at request " + atRequest + ", frozen " + frozen + ", record " + own);
+            Assert.False(heap.TryGetProperty("after_main", out _), heap.ToString());
             Assert.Equal(1500000, heap.GetProperty("alloc_cal").GetInt64());
             long start = heap.GetProperty("alloc_start").GetInt64();
             Assert.InRange(start, 1, atRequest);
@@ -630,9 +634,30 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("alloc_frozen", out _), heap.ToString());
             Assert.Equal(900000, heap.GetProperty("alloc_cal").GetInt64());
             Assert.True(heap.TryGetProperty("alloc_start", out _), heap.ToString());
-            string notSeen = Limit(rec, "the freeze of the in-run heap dump was not seen (the largest pause of the agent's clock while it was written was ");
-            Assert.EndsWith(" ms, under 100 ms); the dump series it belongs to is ordered by the points' n", notSeen);
+            // The stand-in tool does not freeze the process: the app keeps allocating about 1 KB per ms, so a stall of the
+            // witness shows allocation across it and is not taken for a freeze.
+            string notSeen = Limit(rec, "the freeze of the in-run heap dump was not seen (");
+            Assert.Matches(@"\((no pause of the agent's clock of 30 ms or more while it was written \(the largest was \d+ ms\)|every pause of the agent's clock of 30 ms or more had allocation across it \(the longest, \d+ ms, had \d+ bytes allocated across it, about \d+ at the rate outside it\), so the other threads ran and it was not the freeze)\); the dump series it belongs to is ordered by the points' n$", notSeen);
             Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("froze when the run had allocated"));
+        }
+
+        [Fact]
+        public void An_in_run_dump_frozen_after_Main_returned_is_marked_after_main()
+        {
+            // Main of the app returns at once and a foreground thread keeps the process alive: the dump asked for at 300 ms
+            // is frozen after Main returned, so its note says so.
+            string outFile = Temp("after-main.jsonl");
+            string capDir = Temp("captures-after-main");
+            var r = Proc.Run("dotnet", new[] { apps.MainExit, Temp("never-written-stop-file"), "3" },
+                env: Proc.HookEnv("command", "mainexit", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "300")), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Contains("frozen after Main returned", heap.GetProperty("role").GetString()!);
+            Assert.True(heap.TryGetProperty("after_main", out JsonElement am) && am.GetBoolean(), heap.ToString());
         }
 
         [Fact]

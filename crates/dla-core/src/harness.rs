@@ -2130,6 +2130,10 @@ pub struct DumpCapture {
     /// .NET heap capture: bytes the calibration run allocated (`DLA_CAPTURE_CAL_ALLOC`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alloc_cal: Option<u64>,
+    /// .NET heap capture: the dump was requested while `Main` ran but frozen after `Main`
+    /// returned (an exit dump). Written only when true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_main: Option<bool>,
 }
 
 impl HarnessDump {
