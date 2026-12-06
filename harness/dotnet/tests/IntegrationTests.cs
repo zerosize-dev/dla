@@ -575,7 +575,9 @@ namespace DlaDotnet.Tests
             Assert.Contains("taken in the run at", heap.GetProperty("role").GetString()!);
             string req = Limit(rec, "bytes allocated when it was requested");
             long atRequest = long.Parse(Regex.Match(req, @"(\d+) bytes allocated when it was requested").Groups[1].Value);
-            long frozen = heap.GetProperty("alloc_frozen").GetInt64();
+            // When the freeze was not seen, the limitations say why (with the largest pause of the agent's clock).
+            Assert.True(heap.TryGetProperty("alloc_frozen", out JsonElement frozenAt), string.Join(" | ", rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString())));
+            long frozen = frozenAt.GetInt64();
             long own = rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64();
             Assert.True(atRequest <= frozen && frozen <= own, "at request " + atRequest + ", frozen " + frozen + ", record " + own);
             Assert.Equal(1500000, heap.GetProperty("alloc_cal").GetInt64());
@@ -628,7 +630,8 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("alloc_frozen", out _), heap.ToString());
             Assert.Equal(900000, heap.GetProperty("alloc_cal").GetInt64());
             Assert.True(heap.TryGetProperty("alloc_start", out _), heap.ToString());
-            Limit(rec, "the freeze of the in-run heap dump was not seen (no pause of 100 ms or more in the agent's clock while it was written); its point is placed at its n");
+            string notSeen = Limit(rec, "the freeze of the in-run heap dump was not seen (the largest pause of the agent's clock while it was written was ");
+            Assert.EndsWith(" ms, under 100 ms); the dump series it belongs to is ordered by the points' n", notSeen);
             Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("froze when the run had allocated"));
         }
 
@@ -647,7 +650,8 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
             Assert.Equal(7654321, heap.GetProperty("alloc_cal").GetInt64());
             long frozen = heap.GetProperty("alloc_frozen").GetInt64();
-            Assert.InRange(frozen, 1, rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64());
+            // The record's readings are taken before the captures start, so the bytes read right before the exit dump are not fewer.
+            Assert.True(frozen >= rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64(), heap.ToString());
         }
 
         [Fact]

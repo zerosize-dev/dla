@@ -1,4 +1,4 @@
-C# support: static rules, census, a measured harness and six fixture pairs
+C# support: static rules, census, a measured harness and three fixture pairs
 
 DLA now diagnoses leaks in C# projects on .NET 8 and later, on Linux,
 macOS and Windows. .NET Framework, F# and Visual Basic are not covered.
@@ -17,9 +17,15 @@ macOS and Windows. .NET Framework, F# and Visual Basic are not covered.
   v3) runs in one process as the first step of a .NET queue.
 - Attach: `dla attach dotnet` takes histograms, runtime counters, heap
   dumps and allocation recordings of a running process (tiers 2 and 4).
-- Six fixture pairs (`dotnet-order-cache`, `dotnet-price-feed`,
+- Three fixture pairs, six fixtures (`dotnet-order-cache`, `dotnet-price-feed`,
   `dotnet-poller` and their fixed versions) pass static and dynamic
   acceptance; CI runs them on Linux, macOS and Windows.
+
+A command-mode heap dump series is ordered by the work each point had
+done when its dump froze the process, not by the point's n: a witness
+thread in the agent sees the freeze as a pause of its clock and reads the
+bytes allocated just before it. When a freeze is not seen, the record
+says why and the series falls back to n.
 
 A point killed at its time limit now says which step it was in: the agent
 writes its current step to a phase file that the harness reads when it

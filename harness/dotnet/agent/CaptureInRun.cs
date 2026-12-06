@@ -65,6 +65,8 @@ namespace DlaAgent
             /// <summary>How long the agent's clock stood still for the freeze, and when it began (ms into the run).</summary>
             internal double GapMs;
             internal double GapAt;
+            /// <summary>Why the freeze was not seen (empty when it was).</summary>
+            internal string FreezeWhy = "";
         }
 
         /// <summary>What a freeze witness saw: the pause of the agent's clock and the bytes allocated before it.</summary>
@@ -72,7 +74,15 @@ namespace DlaAgent
         {
             internal double GapMs;
             internal double GapAt;
-            internal long Bytes;
+            /// <summary>Bytes allocated just before the pause; -1 when the freeze was not seen.</summary>
+            internal long Bytes = -1;
+            /// <summary>Why the freeze was not seen (empty when it was).</summary>
+            internal string Why = "";
+
+            internal static Freeze NotSeen(string why)
+            {
+                return new Freeze { Why = why };
+            }
         }
 
         /// <summary>
@@ -93,6 +103,8 @@ namespace DlaAgent
             private double gap;
             private double gapAt;
             private long gapBytes = -1;
+            private bool limited;
+            private string? failed;
 
             /// <summary>Starts the witness and waits (about 100 ms at most) until it spins. Never throws.</summary>
             internal static FreezeWitness? Begin()
@@ -135,35 +147,49 @@ namespace DlaAgent
                         prevBytes = bytes;
                         if (now - first > LimitMs)
                         {
+                            limited = true;
                             break;
                         }
                     }
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    // A witness that fails sees nothing.
+                    // A witness that fails sees nothing; End says so.
+                    failed = e.GetType().Name;
                 }
             }
 
-            /// <summary>Ends the witness; the largest pause it saw, or null when it was under 100 ms. Never throws.</summary>
-            internal Freeze? End()
+            /// <summary>
+            /// Ends the witness: the largest pause it saw and the bytes before it, or why no freeze was seen (the
+            /// witness did not stop, failed, gave up at its time limit, or its largest pause was under 100 ms).
+            /// Never throws.
+            /// </summary>
+            internal Freeze End()
             {
                 try
                 {
                     stop = true;
                     if (thread != null && !thread.Join(JoinWaitMs))
                     {
-                        return null;
+                        return Freeze.NotSeen("the freeze witness did not stop within " + JoinWaitMs + " ms");
+                    }
+                    if (failed != null)
+                    {
+                        return Freeze.NotSeen("the freeze witness failed: " + failed);
+                    }
+                    if (limited)
+                    {
+                        return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned; the largest pause of the agent's clock until then was " + Ms0(gap) + " ms");
                     }
                     if (gap < MinGapMs || gapBytes < 0)
                     {
-                        return null;
+                        return Freeze.NotSeen("the largest pause of the agent's clock while it was written was " + Ms0(gap) + " ms, under " + Ms0(MinGapMs) + " ms");
                     }
                     return new Freeze { GapMs = gap, GapAt = gapAt, Bytes = gapBytes };
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    return null;
+                    return Freeze.NotSeen("the freeze witness failed: " + e.GetType().Name);
                 }
             }
         }
@@ -729,7 +755,7 @@ namespace DlaAgent
                             }
                             finally
                             {
-                                froze = witness?.End();
+                                froze = witness != null ? witness.End() : Freeze.NotSeen("the freeze witness did not start");
                             }
                         }
                         finally
@@ -785,7 +811,7 @@ namespace DlaAgent
                     }
                     finally
                     {
-                        froze = tw?.End();
+                        froze = tw != null ? tw.End() : Freeze.NotSeen("the freeze witness did not start");
                     }
                     if (InStopped())
                     {
@@ -804,11 +830,15 @@ namespace DlaAgent
                 heapFailures = 0;
                 heapRounds++;
                 var h2 = new HeldDump { Path = dump + ".keep", Ms = requested, WrittenMs = Dump.ElapsedMs, AllocAtRequest = allocAtRequest, Bytes = new FileInfo(dump).Length, Via = via };
-                if (froze != null)
+                if (froze != null && froze.Bytes >= 0)
                 {
                     h2.AllocFrozen = froze.Bytes;
                     h2.GapMs = froze.GapMs;
                     h2.GapAt = froze.GapAt;
+                }
+                else
+                {
+                    h2.FreezeWhy = froze?.Why ?? "no freeze witness ran";
                 }
                 // The ".tmp" name marks a half file for dla; a finished dump is renamed.
                 File.Move(dump, h2.Path, true);
@@ -1008,7 +1038,7 @@ namespace DlaAgent
             {
                 limitations.Add(k.AllocFrozen >= 0
                     ? "dotnet command mode: the in-run heap dump froze when the run had allocated " + k.AllocFrozen + " bytes (the agent's clock stood still for " + Ms0(k.GapMs) + " ms from " + Ms0(k.GapAt) + " ms)"
-                    : "dotnet command mode: the freeze of the in-run heap dump was not seen (no pause of 100 ms or more in the agent's clock while it was written); its point is placed at its n");
+                    : "dotnet command mode: the freeze of the in-run heap dump was not seen (" + k.FreezeWhy + "); the dump series it belongs to is ordered by the points' n");
             }
             long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
             if (atAlloc > 0)
