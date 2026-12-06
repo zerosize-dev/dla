@@ -74,6 +74,7 @@ mod tests {
             captured_at: String::new(),
             sha256: None,
             pruned: false,
+            x_work: None,
         }
     }
 

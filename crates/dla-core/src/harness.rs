@@ -82,6 +82,11 @@ pub const ENV_CAPTURE_AT_MS: &str = "DLA_CAPTURE_AT_MS";
 /// `CAPTURE_AT_FRACTION` of what the calibration run allocated, so the dump is set by work
 /// done and not by the clock. Without it the time in `DLA_CAPTURE_AT_MS` decides.
 pub const ENV_CAPTURE_AT_ALLOC: &str = "DLA_CAPTURE_AT_ALLOC";
+/// Environment variable with the number of bytes the calibration run of a .NET command-mode
+/// point allocated (`GC.GetTotalAllocatedBytes`). The agent writes it back in the note of
+/// its heap capture (`alloc_cal`), so a reader can tell how far into its work the process
+/// was when the dump froze it.
+pub const ENV_CAPTURE_CAL_ALLOC: &str = "DLA_CAPTURE_CAL_ALLOC";
 /// The part of a point's own run at which its in-run heap dump is taken. `dla harness run`
 /// first runs the point once without captures and reads the length of that run (`end_ms`
 /// of its exit record); the dump is requested at this fraction of it.
@@ -205,6 +210,11 @@ pub struct CaptureFile {
     /// Position on the axis (units completed or `n`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
+    /// For a .NET heap dump of a command-mode point: the iterations done when the process
+    /// froze, estimated as the point's `n` times `(alloc_frozen - alloc_start) /
+    /// (alloc_cal - alloc_start)`. Absent when any of the three numbers is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_work: Option<f64>,
     /// What this file is, in a few words (`threads.json`, `nmt summary`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -2109,6 +2119,17 @@ pub struct DumpCapture {
     /// Why it was not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// .NET heap capture: bytes the process had allocated when the dump froze it. For an
+    /// in-run dump this is read by the agent as it was frozen; for an exit capture it is read
+    /// right before the dump starts. Absent when the freeze was not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alloc_frozen: Option<u64>,
+    /// .NET heap capture: bytes the process had allocated before `Main` started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alloc_start: Option<u64>,
+    /// .NET heap capture: bytes the calibration run allocated (`DLA_CAPTURE_CAL_ALLOC`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alloc_cal: Option<u64>,
 }
 
 impl HarnessDump {

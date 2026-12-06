@@ -4553,3 +4553,6 @@ unattended run at a time and no builder beside it.
 - csharp-work: ... 01d8489 phase file, 8f05b00 Phase.cs embedded + test, 89328c1 no dotnet-gcdump at exit (Windows 300 s hang), 95204b9 trace removed.
 - CI run 47699566753 (snapshot 7e64d42): dotnet fixtures green on windows (dynamic 7 min, no hang) and macos; integration suites green.
 - Main commit message drafted: wip-notes/commit-message-56.txt. Next: snapshot with 95204b9 -> full green CI -> commit-snapshot-tree.sh -> push main + dev branch -> task 151 (csharp-real-1 run).
+- 9ba73c8 (local): phase write shares reading, retries; test watcher reads sharing writes (review finding, Windows race).
+- CI 47700816502 (snapshot 001dec5): macOS dotnet-price-feed FAIL (heap-graph: p6 dump held more than p9; p6 requested 28% past its byte target; Main lasts 40-100 ms on macOS). Windows dotnet fixtures green.
+- Fix in progress: workflow wa52x2a80, brief u195/freeze-brief.md (freeze witness -> alloc_frozen; captures.json x_work; per_point orders by work at the freeze).

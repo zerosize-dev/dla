@@ -1,6 +1,8 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Threading;
 
 namespace DlaAgent
 {
@@ -22,10 +24,25 @@ namespace DlaAgent
             }
             try
             {
-                string line = text + " (at " + ((long)Dump.ElapsedMs).ToString(CultureInfo.InvariantCulture) + " ms)\n";
+                byte[] line = Encoding.UTF8.GetBytes(text + " (at " + ((long)Dump.ElapsedMs).ToString(CultureInfo.InvariantCulture) + " ms)\n");
                 lock (Mu)
                 {
-                    File.WriteAllText(PhaseFile, line);
+                    // A reader that holds the file open (on Windows a read that shares only reading, or a virus scanner)
+                    // makes the open fail with a sharing violation for a moment: a few short tries, so that the last
+                    // step before a kill is not lost to one unlucky read.
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        try
+                        {
+                            using var f = new FileStream(PhaseFile, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                            f.Write(line, 0, line.Length);
+                            return;
+                        }
+                        catch (IOException e) when (attempt < 4 && e is not DirectoryNotFoundException)
+                        {
+                            Thread.Sleep(5);
+                        }
+                    }
                 }
             }
             catch (Exception)

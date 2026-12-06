@@ -554,6 +554,102 @@ namespace DlaDotnet.Tests
             Assert.True(double.Parse(role.Groups[1].Value) > 100, "requested at " + role.Groups[1].Value + " ms, the clock time was 100 ms");
         }
 
+        private static string Limit(JsonElement rec, string part)
+        {
+            return Assert.Single(rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!), l => l.Contains(part));
+        }
+
+        [Fact]
+        public void An_in_run_dump_through_the_runtime_records_the_bytes_allocated_when_it_froze_the_process()
+        {
+            string outFile = Temp("frozen.jsonl");
+            string capDir = Temp("captures-frozen");
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "3000" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", "500000"), ("DLA_CAPTURE_CAL_ALLOC", "1500000")), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Contains("taken in the run at", heap.GetProperty("role").GetString()!);
+            string req = Limit(rec, "bytes allocated when it was requested");
+            long atRequest = long.Parse(Regex.Match(req, @"(\d+) bytes allocated when it was requested").Groups[1].Value);
+            long frozen = heap.GetProperty("alloc_frozen").GetInt64();
+            long own = rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64();
+            Assert.True(atRequest <= frozen && frozen <= own, "at request " + atRequest + ", frozen " + frozen + ", record " + own);
+            Assert.Equal(1500000, heap.GetProperty("alloc_cal").GetInt64());
+            long start = heap.GetProperty("alloc_start").GetInt64();
+            Assert.InRange(start, 1, atRequest);
+            string line = Limit(rec, "froze when the run had allocated");
+            Assert.Contains(frozen + " bytes (the agent's clock stood still for ", line);
+            Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("freeze of the in-run heap dump was not seen"));
+        }
+
+        [Fact]
+        public void An_in_run_dump_that_does_not_freeze_the_process_has_no_bytes_at_the_freeze()
+        {
+            // A real dump of another process stands in for the one dotnet-dump would write; the stand-in tool
+            // copies it and does not freeze the process it was asked about.
+            string real = Temp("stand-in.dmp");
+            var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            psi.ArgumentList.Add(apps.Ticker);
+            psi.ArgumentList.Add("20000");
+            using Process other = Process.Start(psi)!;
+            try
+            {
+                Assert.StartsWith("T0=", other.StandardOutput.ReadLine());
+                Thread.Sleep(500);
+                var d = Proc.Run(Path.Combine(apps.Tools, "dotnet-dump"), new[] { "collect", "-p", other.Id.ToString(), "--type", "Heap", "-o", real },
+                    env: new Dictionary<string, string?> { ["DOTNET_ROLL_FORWARD"] = "LatestMajor" }, seconds: 120);
+                Assert.True(d.Code == 0 && File.Exists(real), d.Out + d.Err);
+            }
+            finally
+            {
+                if (!other.HasExited)
+                {
+                    other.Kill(true);
+                }
+                other.WaitForExit();
+            }
+            string outFile = Temp("not-frozen.jsonl");
+            string capDir = Temp("captures-not-frozen");
+            var r = Proc.Run("dotnet", new[] { apps.Ticker, "2000" },
+                env: Proc.HookEnv("command", "ticker", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "300"), ("DLA_CAPTURE_AT_ALLOC", "300000"), ("DLA_CAPTURE_CAL_ALLOC", "900000"),
+                    ("DOTNET_EnableDiagnostics", "0"), ("SLEEPER_MS", "20"), ("SLEEPER_COPY", real)), seconds: 120);
+            File.Delete(real);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Contains("taken in the run at", heap.GetProperty("role").GetString()!);
+            Assert.False(heap.TryGetProperty("alloc_frozen", out _), heap.ToString());
+            Assert.Equal(900000, heap.GetProperty("alloc_cal").GetInt64());
+            Assert.True(heap.TryGetProperty("alloc_start", out _), heap.ToString());
+            Limit(rec, "the freeze of the in-run heap dump was not seen (no pause of 100 ms or more in the agent's clock while it was written); its point is placed at its n");
+            Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("froze when the run had allocated"));
+        }
+
+        [Fact]
+        public void An_exit_heap_capture_records_the_bytes_allocated_before_the_dump_started_and_echoes_the_calibration_bytes()
+        {
+            string outFile = Temp("exit-frozen.jsonl");
+            string capDir = Temp("captures-exit-frozen");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "10" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.Tools), ("DLA_INRUN", "off"),
+                    ("DLA_CAPTURE_CAL_ALLOC", "7654321")));
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.Equal(7654321, heap.GetProperty("alloc_cal").GetInt64());
+            long frozen = heap.GetProperty("alloc_frozen").GetInt64();
+            Assert.InRange(frozen, 1, rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64());
+        }
+
         [Fact]
         public void With_DLA_CAPTURE_AT_ALLOC_a_small_target_is_requested_within_10_percent_of_it()
         {
@@ -896,7 +992,13 @@ namespace DlaDotnet.Tests
                 {
                     try
                     {
-                        string line = File.ReadAllText(phaseFile).Trim();
+                        // Read as a harness does: sharing writing, so that a read never makes the agent's write fail.
+                        string line;
+                        using (var f = new FileStream(phaseFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        using (var reader = new StreamReader(f))
+                        {
+                            line = reader.ReadToEnd().Trim();
+                        }
                         if (line.Length > 0 && (seen.Count == 0 || seen[^1] != line))
                         {
                             seen.Add(line);

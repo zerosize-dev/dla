@@ -323,6 +323,7 @@ mod tests {
             captured_at: String::new(),
             sha256: None,
             pruned: false,
+            x_work: None,
         };
         assert!(is_large(&f(CaptureKind::Heap, "a/heap-1.hprof")));
         assert!(is_large(&f(CaptureKind::Heap, "a/heap-1.heapsnapshot")));

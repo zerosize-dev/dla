@@ -320,6 +320,33 @@
       "description": "One file an agent wrote next to a dump record (`DLA_CAPTURE`).",
       "type": "object",
       "properties": {
+        "alloc_cal": {
+          "description": ".NET heap capture: bytes the calibration run allocated (`DLA_CAPTURE_CAL_ALLOC`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "alloc_frozen": {
+          "description": ".NET heap capture: bytes the process had allocated when the dump froze it. For an\nin-run dump this is read by the agent as it was frozen; for an exit capture it is read\nright before the dump starts. Absent when the freeze was not seen.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "alloc_start": {
+          "description": ".NET heap capture: bytes the process had allocated before `Main` started.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "bytes": {
           "description": "Size in bytes.",
           "type": [

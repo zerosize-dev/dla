@@ -335,6 +335,14 @@
             "null"
           ],
           "format": "double"
+        },
+        "x_work": {
+          "description": "For a .NET heap dump of a command-mode point: the iterations done when the process\nfroze, estimated as the point's `n` times `(alloc_frozen - alloc_start) /\n(alloc_cal - alloc_start)`. Absent when any of the three numbers is unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         }
       },
       "required": [

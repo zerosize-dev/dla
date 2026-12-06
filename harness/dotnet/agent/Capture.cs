@@ -249,6 +249,8 @@ namespace DlaAgent
                 {
                     return Failed("heap", file, sw, skip);
                 }
+                // An exit dump freezes a process that has ended its work: the bytes allocated now are the bytes at the freeze.
+                long frozen = checkpoint ? -1 : Allocated();
                 Exec c;
                 if (direct != null)
                 {
@@ -292,7 +294,7 @@ namespace DlaAgent
                 }
                 string final = Path.Combine(d, file);
                 File.Move(outTmp, final, true);
-                return new CaptureNote
+                var note = new CaptureNote
                 {
                     Kind = "heap",
                     File = file,
@@ -301,6 +303,8 @@ namespace DlaAgent
                     DumpBytes = dumpBytes,
                     Ms = sw.ElapsedMilliseconds,
                 };
+                Stamp(note, frozen);
+                return note;
             }
             catch (Exception e)
             {

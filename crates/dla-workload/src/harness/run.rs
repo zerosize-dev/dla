@@ -2372,6 +2372,14 @@ fn capture_env(run_ms: f64, allocated: Option<f64>) -> Vec<(&'static str, String
             dla_core::harness::ENV_CAPTURE_AT_ALLOC,
             at.max(1).to_string(),
         ));
+        // The calibration run's own bytes, so the agent's note says how far into its work the
+        // process was when the dump froze it.
+        if b.is_finite() && b >= 0.5 {
+            env.push((
+                dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+                (b.round() as u64).to_string(),
+            ));
+        }
     }
     env
 }
@@ -5963,11 +5971,21 @@ mod tests {
             env,
             vec![
                 ("DLA_CAPTURE_AT_MS", "60".to_owned()),
-                ("DLA_CAPTURE_AT_ALLOC", "2000000".to_owned())
+                ("DLA_CAPTURE_AT_ALLOC", "2000000".to_owned()),
+                ("DLA_CAPTURE_CAL_ALLOC", "4000000".to_owned())
             ]
         );
         let env = capture_env(120.0, None);
         assert_eq!(env, vec![("DLA_CAPTURE_AT_MS", "60".to_owned())]);
+        // The calibration run's own bytes go to the agent as they are, rounded.
+        let env = capture_env(120.0, Some(3_419_667.6));
+        assert_eq!(
+            env.last(),
+            Some(&(
+                dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+                "3419668".to_owned()
+            ))
+        );
     }
 
     #[test]

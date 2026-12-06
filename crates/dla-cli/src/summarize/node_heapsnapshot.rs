@@ -667,7 +667,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
             summary,
             views,
             internal,
-            x: per_point.as_ref().map(|xs| xs[k]),
+            x: per_point.as_ref().map(|p| p.xs[k]),
         });
         tc.require_time("dla summarize heap-graph")?;
     }

@@ -60,6 +60,112 @@ namespace DlaAgent
             internal double WrittenMs;
             /// <summary>Bytes the process had allocated when the request went out.</summary>
             internal long AllocAtRequest;
+            /// <summary>Bytes the process had allocated when the dump froze it (-1 when the freeze was not seen).</summary>
+            internal long AllocFrozen = -1;
+            /// <summary>How long the agent's clock stood still for the freeze, and when it began (ms into the run).</summary>
+            internal double GapMs;
+            internal double GapAt;
+        }
+
+        /// <summary>What a freeze witness saw: the pause of the agent's clock and the bytes allocated before it.</summary>
+        private sealed class Freeze
+        {
+            internal double GapMs;
+            internal double GapAt;
+            internal long Bytes;
+        }
+
+        /// <summary>
+        /// Sees when the runtime froze the process for a dump. While a dump is written every thread of the
+        /// process is suspended, this one too, so the largest gap between two readings of the agent's clock is
+        /// the freeze, and the bytes read just before the gap are the work done when the process froze. It
+        /// spins (never sleeps or yields) so that a gap is only a suspension, not its own wait.
+        /// </summary>
+        private sealed class FreezeWitness
+        {
+            internal const double MinGapMs = 100;
+            private const double LimitMs = 10000;
+            private const int StartWaitMs = 100;
+            private const int JoinWaitMs = 2000;
+            private readonly ManualResetEventSlim spinning = new ManualResetEventSlim(false);
+            private Thread? thread;
+            private volatile bool stop;
+            private double gap;
+            private double gapAt;
+            private long gapBytes = -1;
+
+            /// <summary>Starts the witness and waits (about 100 ms at most) until it spins. Never throws.</summary>
+            internal static FreezeWitness? Begin()
+            {
+                try
+                {
+                    var w = new FreezeWitness();
+                    var t = new Thread(w.Spin) { IsBackground = true, Name = "dla-freeze-witness" };
+                    w.thread = t;
+                    t.Start();
+                    w.spinning.Wait(StartWaitMs);
+                    return w;
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
+
+            private void Spin()
+            {
+                try
+                {
+                    double prev = Dump.ElapsedMs;
+                    long prevBytes = Allocated();
+                    double first = prev;
+                    spinning.Set();
+                    while (!stop)
+                    {
+                        Thread.SpinWait(50);
+                        double now = Dump.ElapsedMs;
+                        long bytes = Allocated();
+                        if (now - prev > gap)
+                        {
+                            gapAt = prev;
+                            gapBytes = prevBytes;
+                            gap = now - prev;
+                        }
+                        prev = now;
+                        prevBytes = bytes;
+                        if (now - first > LimitMs)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    // A witness that fails sees nothing.
+                }
+            }
+
+            /// <summary>Ends the witness; the largest pause it saw, or null when it was under 100 ms. Never throws.</summary>
+            internal Freeze? End()
+            {
+                try
+                {
+                    stop = true;
+                    if (thread != null && !thread.Join(JoinWaitMs))
+                    {
+                        return null;
+                    }
+                    if (gap < MinGapMs || gapBytes < 0)
+                    {
+                        return null;
+                    }
+                    return new Freeze { GapMs = gap, GapAt = gapAt, Bytes = gapBytes };
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
         }
 
         private static readonly object InMu = new object();
@@ -479,6 +585,28 @@ namespace DlaAgent
         private static long startBytes = -1;
 
         /// <summary>
+        /// Writes the bytes the process had allocated when its heap dump froze it (when known), the bytes at the
+        /// start of the run (when known) and the bytes of the calibration run (DLA_CAPTURE_CAL_ALLOC, when set)
+        /// into the note of a heap capture. A reader places the dump by them.
+        /// </summary>
+        private static void Stamp(CaptureNote note, long frozen)
+        {
+            if (frozen >= 0)
+            {
+                note.AllocFrozen = frozen;
+            }
+            if (startBytes >= 0)
+            {
+                note.AllocStart = startBytes;
+            }
+            long cal = Env.Long("DLA_CAPTURE_CAL_ALLOC", 0);
+            if (cal > 0)
+            {
+                note.AllocCal = cal;
+            }
+        }
+
+        /// <summary>
         /// The ms until the process reaches <paramref name="target"/> bytes at the peak rate of its recent readings: the
         /// highest rate of a reading, halved every PeakHalfLifeMs (infinity while it allocates nothing). A rate too high
         /// only makes the poll wake more often; one too low makes it wait past the target. The first 2 ms of a poll are
@@ -566,6 +694,7 @@ namespace DlaAgent
                 long allocAtRequest = Allocated();
                 string via = "";
                 bool written = false;
+                Freeze? froze = null;
                 if (viaRuntime)
                 {
                     string? why;
@@ -593,7 +722,15 @@ namespace DlaAgent
                         {
                             // The bytes are read when the request goes out, after the wait for the gate.
                             allocAtRequest = Allocated();
-                            why = DiagIpc.WriteHeapDump(dump, out requested);
+                            FreezeWitness? witness = FreezeWitness.Begin();
+                            try
+                            {
+                                why = DiagIpc.WriteHeapDump(dump, out requested);
+                            }
+                            finally
+                            {
+                                froze = witness?.End();
+                            }
                         }
                         finally
                         {
@@ -639,7 +776,17 @@ namespace DlaAgent
                         return false;
                     }
                     requested = Dump.ElapsedMs;
-                    Exec c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null, true);
+                    froze = null;
+                    FreezeWitness? tw = FreezeWitness.Begin();
+                    Exec c;
+                    try
+                    {
+                        c = Run(tool, new[] { "collect", "-p", Environment.ProcessId.ToString(), "--type", "Heap", "-o", dump }, null, true);
+                    }
+                    finally
+                    {
+                        froze = tw?.End();
+                    }
                     if (InStopped())
                     {
                         TryDelete(dump);
@@ -657,6 +804,12 @@ namespace DlaAgent
                 heapFailures = 0;
                 heapRounds++;
                 var h2 = new HeldDump { Path = dump + ".keep", Ms = requested, WrittenMs = Dump.ElapsedMs, AllocAtRequest = allocAtRequest, Bytes = new FileInfo(dump).Length, Via = via };
+                if (froze != null)
+                {
+                    h2.AllocFrozen = froze.Bytes;
+                    h2.GapMs = froze.GapMs;
+                    h2.GapAt = froze.GapAt;
+                }
                 // The ".tmp" name marks a half file for dla; a finished dump is renamed.
                 File.Move(dump, h2.Path, true);
                 string? drop = null;
@@ -851,6 +1004,12 @@ namespace DlaAgent
             long atMs = Env.Long("DLA_CAPTURE_AT_MS", 0);
             HeldDump newest = held[held.Count - 1];
             limitations.Add("dotnet command mode: in-run heap dump requested at " + Ms0(newest.Ms) + " ms" + (atMs > 0 ? " (DLA_CAPTURE_AT_MS " + atMs + ")" : "") + " through " + newest.Via + ", written by " + Ms0(newest.WrittenMs) + " ms");
+            foreach (HeldDump k in held)
+            {
+                limitations.Add(k.AllocFrozen >= 0
+                    ? "dotnet command mode: the in-run heap dump froze when the run had allocated " + k.AllocFrozen + " bytes (the agent's clock stood still for " + Ms0(k.GapMs) + " ms from " + Ms0(k.GapAt) + " ms)"
+                    : "dotnet command mode: the freeze of the in-run heap dump was not seen (no pause of 100 ms or more in the agent's clock while it was written); its point is placed at its n");
+            }
             long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
             if (atAlloc > 0)
             {
@@ -909,6 +1068,7 @@ namespace DlaAgent
                         DumpBytes = h.Bytes,
                         Ms = sw.ElapsedMilliseconds,
                     };
+                    Stamp(chosen, h.AllocFrozen);
                     chosenWhy = note;
                     chosenRank = rank;
                     chosenScanned = scanned;

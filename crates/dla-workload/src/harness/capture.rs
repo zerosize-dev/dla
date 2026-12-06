@@ -818,10 +818,30 @@ pub fn gather(
                 captured_at: rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
                 sha256: sha256_file(&e.path()),
                 pruned: false,
+                x_work: if kind == CaptureKind::Heap {
+                    let x = note.and_then(|(x, _)| x).or(x_default);
+                    note.and_then(|(_, c)| x_work(c, x))
+                } else {
+                    None
+                },
             });
         }
     }
     (out, left_out)
+}
+
+/// The iterations a .NET command-mode heap dump had done when it froze the process: the
+/// point's `x` times the share of the run's allocated bytes done by then, from the bytes
+/// allocated at the freeze (`alloc_frozen`), before `Main` (`alloc_start`) and by the
+/// calibration run (`alloc_cal`). `None` when a number is missing or out of range. One decimal.
+fn x_work(c: &DumpCapture, x: Option<f64>) -> Option<f64> {
+    let (frozen, start, cal) = (c.alloc_frozen?, c.alloc_start?, c.alloc_cal?);
+    if cal <= start || frozen < start {
+        return None;
+    }
+    let w = x? * (frozen - start) as f64 / (cal - start) as f64;
+    let w = (w * 10.0).round() / 10.0;
+    (w.is_finite() && w > 0.0).then_some(w)
 }
 
 /// The `dla summarize` commands that read `files`, most useful first. `pointer` turns a
@@ -1313,6 +1333,7 @@ mod tests {
             captured_at: "2026-01-01T00:00:00Z".to_owned(),
             sha256: None,
             pruned: false,
+            x_work: None,
         }
     }
 
@@ -1581,6 +1602,7 @@ mod tests {
             dump_bytes: None,
             ms: Some(42),
             error: error.map(str::to_owned),
+            ..DumpCapture::default()
         };
         let notes = AgentNotes {
             records: vec![(
@@ -1624,6 +1646,60 @@ mod tests {
         );
         assert_eq!((heap.ms, heap.x, heap.bytes), (Some(42), Some(2000.0), 5));
         assert!(!label_dir.join(DIR).join("200").exists());
+    }
+
+    #[test]
+    fn gather_places_a_dotnet_heap_dump_by_the_work_done_when_it_froze() {
+        let dir = tempfile::tempdir().unwrap();
+        let label_dir = dir.path().join("p6-native");
+        let d = label_dir.join(DIR).join("100");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("dotnet-1.heap.json"), b"{}").unwrap();
+        let note = |frozen, start, cal| DumpCapture {
+            kind: Some("heap".into()),
+            file: Some("dotnet-1.heap.json".into()),
+            bytes: Some(2),
+            alloc_frozen: frozen,
+            alloc_start: start,
+            alloc_cal: cal,
+            ..DumpCapture::default()
+        };
+        let x_work = |n: DumpCapture, x: Option<f64>| {
+            let notes = AgentNotes {
+                records: vec![(x, vec![n])],
+            };
+            let (files, _) = gather(
+                &label_dir,
+                "harness/H1/out/p6-native",
+                "p6-native",
+                Some(100),
+                &notes,
+                None,
+                false,
+            );
+            assert_eq!(files.len(), 1, "{files:?}");
+            files[0].x_work
+        };
+        // n * (frozen - start) / (cal - start), one decimal: 5340 * 3.5 / 6 = 3115.
+        let x = Some(5340.0);
+        assert_eq!(
+            x_work(note(Some(4_500_000), Some(500_000), Some(6_500_000)), x),
+            Some(3115.0)
+        );
+        // 1000 * 1 / 3 = 333.33..: one decimal.
+        assert_eq!(
+            x_work(note(Some(2_000), Some(1_000), Some(4_000)), Some(1000.0)),
+            Some(333.3)
+        );
+        // A number missing, or out of range, or the file without an x: no x_work.
+        assert_eq!(x_work(note(None, Some(1), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), None, Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(1), None), x), None);
+        assert_eq!(x_work(note(Some(5), Some(10), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(10), Some(8)), x), None);
+        assert_eq!(x_work(note(Some(4), Some(5), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(5), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(8), Some(1), Some(10)), None), None);
     }
 
     #[test]

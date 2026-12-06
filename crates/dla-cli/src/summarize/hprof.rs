@@ -129,8 +129,13 @@ struct Dump {
     summary: HeapSummary,
     /// `summaries/<name>.json` relative to the run directory.
     summary_file: String,
-    /// The iteration count `n` of the point, for a per-point series (separate processes).
+    /// Where the dump is placed in a per-point series (separate processes): the iterations
+    /// done when it froze (`work`), else the point's `n`.
     x: Option<f64>,
+    /// The iteration count `n` of the point, for a per-point series.
+    n: Option<f64>,
+    /// `x` is the iterations done when the dump froze, not `n`.
+    work: bool,
 }
 
 /// A dump the series did not use, and the plain reason.
@@ -520,7 +525,9 @@ pub(super) fn heap_graph(
             sha256: i.sha256.clone(),
             summary,
             summary_file,
-            x: per_point.as_ref().map(|xs| xs[k]),
+            x: per_point.as_ref().map(|p| p.xs[k]),
+            n: per_point.as_ref().map(|p| p.n[k]),
+            work: per_point.as_ref().is_some_and(|p| p.work),
         });
         tc.require_time("dla summarize heap-graph")?;
     }
@@ -1070,6 +1077,9 @@ fn series_part(
     let id = tc.next_series_id();
     let t0 = dumps[0].summary.header.timestamp_ms;
     let per_point: Option<Vec<f64>> = dumps.iter().map(|d| d.x).collect();
+    // The series is placed by the work done at each freeze: say so, with both numbers.
+    let at_freeze = per_point.is_some() && dumps.iter().all(|d| d.work);
+    let n_points: Vec<f64> = dumps.iter().filter_map(|d| d.n).collect();
     let mut columns = Vec::new();
     for key in &keys {
         let tie = tie_for(key);
@@ -1119,7 +1129,11 @@ fn series_part(
     source.harness = ctx.capture_harness().map(str::to_owned);
     let mut series_limits: Vec<String> = match &per_point {
         Some(xs) => vec![
-            format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs)),
+            if at_freeze {
+                format!("series: per-point; x is the iterations done when each dump froze, estimated from the bytes the process had allocated then against its calibration run (n of the points: {}; at the freeze: {}); every point is a separate process and heap dump", compat::n_list(&n_points), compat::n_list(xs))
+            } else {
+                format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs))
+            },
             "retained bytes are approximate (see the dump summaries); t_ms is not recorded".into(),
             "holders absent from a dump's 200 largest have no figure at that point".into(),
         ],
@@ -1229,6 +1243,10 @@ fn series_part(
     if let Some(xs) = &per_point {
         base["series_kind"] = json!("per-point");
         base["n_values"] = json!(xs);
+        if at_freeze {
+            base["n_values_are"] = json!("iterations done when each dump froze");
+            base["n_of_points"] = json!(n_points);
+        }
     }
     if !left_out_dumps.is_empty() {
         base["used"] = json!(dumps.iter().map(|d| short_path(&d.rel)).collect::<Vec<_>>());
@@ -1264,6 +1282,7 @@ fn series_part(
             rule::LAST_OVER_FIRST * 100.0
         ),
         match &per_point {
+            Some(xs) if at_freeze => format!("series: per-point; one process per point, placed by the iterations done when each dump froze: {} (n of the points: {}; estimated from allocated bytes against the calibration run; harness captures; checked: HPROF version, identifier size)", compat::n_list(xs), compat::n_list(&n_points)),
             Some(xs) => format!("series: per-point; one process per point at n = {} (harness captures; checked: HPROF version, identifier size)", compat::n_list(xs)),
             None => "the dumps are assumed to come from one process (checked: HPROF version, identifier size, timestamps, class set)".into(),
         },
@@ -1365,6 +1384,13 @@ fn series_part(
     if let Some(xs) = &per_point {
         out.insert("series_kind".into(), json!("per-point"));
         out.insert("n_values".into(), json!(xs));
+        if at_freeze {
+            out.insert(
+                "n_values_are".into(),
+                json!("iterations done when each dump froze"),
+            );
+            out.insert("n_of_points".into(), json!(n_points));
+        }
     }
     out.insert(
         "gate".into(),

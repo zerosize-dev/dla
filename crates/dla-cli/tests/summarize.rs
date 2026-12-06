@@ -754,6 +754,18 @@ impl Project {
     /// `captures.json` (kind heap, with `x`), the way `dla harness run H1 --capture heap`
     /// does. Returns the project-relative path.
     fn capture(&self, label: &str, pid: u32, x: Option<f64>, bytes: &[u8]) -> String {
+        self.capture_work(label, pid, x, None, bytes)
+    }
+
+    /// As `capture`, with the `x_work` of the file (the iterations done when the dump froze).
+    fn capture_work(
+        &self,
+        label: &str,
+        pid: u32,
+        x: Option<f64>,
+        x_work: Option<f64>,
+        bytes: &[u8],
+    ) -> String {
         let run_rel = format!("harness/H1/out/{label}/capture/{pid}/heap-1.hprof");
         let abs = self.run_dir.join(&run_rel);
         fs::create_dir_all(abs.parent().unwrap()).unwrap();
@@ -769,6 +781,9 @@ impl Project {
         });
         if let Some(x) = x {
             entry["x"] = serde_json::json!(x);
+        }
+        if let Some(w) = x_work {
+            entry["x_work"] = serde_json::json!(w);
         }
         v["files"].as_array_mut().unwrap().push(entry);
         fs::write(&list, serde_json::to_string_pretty(&v).unwrap()).unwrap();
@@ -842,6 +857,83 @@ fn per_point_harness_captures_form_a_series_over_n() {
     let v = ok(q.path(), &heap_graph_args(&flat));
     assert_eq!(v["gate"], "fail", "{v}");
     assert_eq!(v["series_kind"], "per-point");
+}
+
+#[test]
+fn per_point_dumps_are_ordered_by_the_work_done_when_each_froze() {
+    let dump = |items| model(8, T0, items, 5).dump;
+    // By n the holder falls from the point at n = 5000 to the one at n = 9000 (the later
+    // point froze early in its run); by the work done at the freeze it grows every time.
+    let p = Project::new();
+    let files = [
+        p.capture_work("p5-native", 2, Some(5000.0), Some(5200.5), &dump(600)),
+        p.capture_work("p9-native", 3, Some(9000.0), Some(4100.0), &dump(400)),
+        p.capture_work("p1-native", 1, Some(1000.0), Some(1000.0), &dump(200)),
+    ];
+    let v = ok(p.path(), &heap_graph_args(&files));
+    assert_eq!(v["gate"], "pass", "{v}");
+    assert_eq!(v["series_kind"], "per-point");
+    assert_eq!(v["n_values"], serde_json::json!([1000.0, 4100.0, 5200.5]));
+    assert_eq!(
+        v["n_of_points"],
+        serde_json::json!([1000.0, 9000.0, 5000.0])
+    );
+    let s: Value =
+        serde_json::from_str(&fs::read_to_string(p.run_dir.join("series/S1.json")).unwrap())
+            .unwrap();
+    let xs: Vec<f64> = s["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["x"].as_f64().unwrap())
+        .collect();
+    assert_eq!(xs, [1000.0, 4100.0, 5200.5]);
+    let lim = s["limitations"][0].as_str().unwrap();
+    assert!(
+        lim.contains("iterations done when each dump froze"),
+        "{lim}"
+    );
+    assert!(lim.contains("n of the points: 1000, 9000, 5000"), "{lim}");
+    assert!(lim.contains("at the freeze: 1000, 4100, 5200.5"), "{lim}");
+    let g = &p.evidence("growth-series")[0];
+    let lines = g["limitations"].as_array().unwrap();
+    assert!(
+        lines.iter().any(|l| l
+            .as_str()
+            .unwrap()
+            .contains("placed by the iterations done when each dump froze")),
+        "{g}"
+    );
+    // The same dumps placed by n do not grow: without the work, the gate fails.
+    let q = Project::new();
+    let by_n = [
+        q.capture("p5-native", 2, Some(5000.0), &dump(600)),
+        q.capture("p9-native", 3, Some(9000.0), &dump(400)),
+        q.capture("p1-native", 1, Some(1000.0), &dump(200)),
+    ];
+    let v = ok(q.path(), &heap_graph_args(&by_n));
+    assert_eq!(v["gate"], "fail", "{v}");
+    assert_eq!(v["n_values"], serde_json::json!([1000.0, 5000.0, 9000.0]));
+    assert!(v.get("n_of_points").is_none(), "{v}");
+    // One dump without its work: all three are placed by n.
+    let r = Project::new();
+    let mixed = [
+        r.capture_work("p5-native", 2, Some(5000.0), Some(5200.5), &dump(600)),
+        r.capture_work("p9-native", 3, Some(9000.0), None, &dump(400)),
+        r.capture_work("p1-native", 1, Some(1000.0), Some(1000.0), &dump(200)),
+    ];
+    let v = ok(r.path(), &heap_graph_args(&mixed));
+    assert_eq!(v["n_values"], serde_json::json!([1000.0, 5000.0, 9000.0]));
+    // Two dumps at the same work: placed by n.
+    let t = Project::new();
+    let same = [
+        t.capture_work("p1-native", 1, Some(1000.0), Some(3000.0), &dump(200)),
+        t.capture_work("p5-native", 2, Some(5000.0), Some(3000.0), &dump(400)),
+        t.capture_work("p9-native", 3, Some(9000.0), Some(8000.0), &dump(600)),
+    ];
+    let v = ok(t.path(), &heap_graph_args(&same));
+    assert_eq!(v["n_values"], serde_json::json!([1000.0, 5000.0, 9000.0]));
+    assert_eq!(v["gate"], "pass", "{v}");
 }
 
 #[test]
