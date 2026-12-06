@@ -4,6 +4,7 @@
 # Project keys: set A (development set): otel-python otel-go interceptors fastrace logstash
 #               set B (held out): mcp crypto jni micrometer        owner's list: jetty
 #               fresh held-out (blind): fresh-astroid fresh-azure-servicebus fresh-rclone fresh-connect-es fresh-kafka-python
+#               C# finish line (blind): csharp-real-1
 SP=/tmp/claude-0/-home-user-dla/f6814273-1d53-58fc-a01a-0b3a3a3915ac/scratchpad
 R=/root/dla-real
 key="$1"; name="$2"
@@ -27,6 +28,7 @@ case "$key" in
   fresh-azure-servicebus) args=("$R/src/fresh-azure-servicebus" "${common[@]}" --py-venv python3.12 --py-setup "cd sdk/servicebus/azure-servicebus && pip install -r dev_requirements.txt && pip install -e . pytest pytest-asyncio");;
   fresh-rclone) args=("$R/src/fresh-rclone" "${common[@]}");;
   fresh-connect-es) args=("$R/src/fresh-connect-es" "${common[@]}");;
+  csharp-real-1) args=("$R/src/csharp-real-1" "${common[@]}");;
   fresh-kafka-python) args=("$R/src/fresh-kafka-python" "${common[@]}" --py-venv python3.12 --py-setup "pip install -e . pytest pytest-mock pytest-timeout crc32c");;
   *) echo "unknown project key $key"; exit 2;;
 esac

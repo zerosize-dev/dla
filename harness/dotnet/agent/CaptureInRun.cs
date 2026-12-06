@@ -129,6 +129,7 @@ namespace DlaAgent
             {
                 return;
             }
+            startBytes = Allocated();
             try
             {
                 string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
@@ -452,11 +453,16 @@ namespace DlaAgent
             return GC.GetTotalAllocatedBytes(false);
         }
 
-        // The poll's last reading, when it was taken, and the bytes per ms the process allocated up to it.
+        // The poll's last reading, when it was taken, and the highest bytes per ms of its recent readings (see BytesDueMs).
         private static long pollBytes;
         private static double pollAt = -1;
-        private static double pollRate;
+        private static double pollPeak;
         private static double pollSpinUntil;
+
+        // The half-life of the peak rate in ms. An app that allocates in steps (an array, then a sleep of 1 ms) shows 0, one
+        // or two steps in a reading of 1 to 2 ms; a projection on the last reading alone once waited 6 ms for a target due
+        // in 2, and the request went out 28% past a target of 300 KB on a Linux CI machine.
+        private const double PeakHalfLifeMs = 10;
 
         // The most a timed wait of this process has run past the time it asked for, in ms (at most MaxOverrunMs). A wait
         // of 1 ms lasts up to 15 ms on Windows and 5 to 20 ms on the macOS CI machines, so that is where it starts there.
@@ -474,11 +480,16 @@ namespace DlaAgent
 
         // The ms into the run when the process had allocated the DLA_CAPTURE_AT_ALLOC bytes (-1 when it did not).
         private static double bytesReachedMs = -1;
+        // The bytes the process had allocated when the start-up hook made the request ready (-1 when it did not): the
+        // runtime's own start-up allocates them, 55 KB on Linux and 650 KB on Windows (measured), and a target below
+        // them is reached before Main starts.
+        private static long startBytes = -1;
 
         /// <summary>
-        /// The ms until the process reaches <paramref name="target"/> bytes at the rate it allocated over the last reading
-        /// (infinity while it allocates nothing). The first 2 ms of a poll are spun to measure the rate: a fast run can be
-        /// a few ms from the target when the request is ready.
+        /// The ms until the process reaches <paramref name="target"/> bytes at the peak rate of its recent readings: the
+        /// highest rate of a reading, halved every PeakHalfLifeMs (infinity while it allocates nothing). A rate too high
+        /// only makes the poll wake more often; one too low makes it wait past the target. The first 2 ms of a poll are
+        /// spun to measure the rate: a fast run can be a few ms from the target when the request is ready.
         /// </summary>
         private static double BytesDueMs(long seen, long target)
         {
@@ -491,7 +502,8 @@ namespace DlaAgent
             }
             else if (now - pollAt >= 1)
             {
-                pollRate = (seen - pollBytes) / (now - pollAt);
+                double span = now - pollAt;
+                pollPeak = Math.Max((seen - pollBytes) / span, pollPeak * Math.Pow(0.5, span / PeakHalfLifeMs));
                 pollAt = now;
                 pollBytes = seen;
             }
@@ -499,7 +511,7 @@ namespace DlaAgent
             {
                 return 0;
             }
-            return pollRate > 0 ? (target - seen) / pollRate : double.PositiveInfinity;
+            return pollPeak > 0 ? (target - seen) / pollPeak : double.PositiveInfinity;
         }
 
         /// <summary>
@@ -849,7 +861,7 @@ namespace DlaAgent
             long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
             if (atAlloc > 0)
             {
-                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest + " bytes allocated when it was requested" + (bytesReachedMs >= 0 ? ", the bytes reached at " + Ms0(bytesReachedMs) + " ms" : ""));
+                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest +  " bytes allocated when it was requested" + (bytesReachedMs >= 0 ? ", the bytes reached at " + Ms0(bytesReachedMs) + " ms" : "") + (startBytes >= 0 ? ", " + startBytes + " bytes allocated before Main started" + (startBytes >= atAlloc ? " (the target was reached then)" : "") : ""));
             }
             string file = "dotnet-" + seq + ".heap.json";
             string helper = HelperDll();

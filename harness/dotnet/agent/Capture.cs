@@ -257,7 +257,11 @@ namespace DlaAgent
                     bool allowed = AllowPtrace(true);
                     try
                     {
-                        c = Run(direct, new[] { "--withheap", "-f", dump, Environment.ProcessId.ToString() }, null);
+                        // On Windows the dump writer refuses a pid (since runtime 7) and dumps the process that started
+                        // it: this one, as it is started directly and not through a shell.
+                        c = Run(direct, OperatingSystem.IsWindows()
+                            ? new[] { "--withheap", "-f", dump }
+                            : new[] { "--withheap", "-f", dump, Environment.ProcessId.ToString() }, null);
                     }
                     finally
                     {

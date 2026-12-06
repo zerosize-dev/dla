@@ -556,31 +556,43 @@ namespace DlaDotnet.Tests
         [Fact]
         public void With_DLA_CAPTURE_AT_ALLOC_a_small_target_is_requested_within_10_percent_of_it()
         {
-            // The app adds 16 KB per millisecond, so 300 KB is reached about 20 ms after Main starts: before a request that
-            // is made ready in parallel with Main can go out (it was 435 KB to 625 KB when requested, 45 to 108% over).
-            // The start-up hook makes the request ready before Main runs, and the poll yields within 10% of the target.
-            const long target = 300_000;
+            // The app adds 16 KB per millisecond, so 300 KB past what the runtime's start-up allocated is reached about
+            // 20 ms after Main starts: before a request that is made ready in parallel with Main can go out (it was 435 KB to
+            // 625 KB when requested, 45 to 108% over). The start-up hook makes the request ready before Main runs, and the
+            // poll yields within 10% of the target. The start-up bytes differ by system (55 KB on Linux, 650 KB on the
+            // Windows CI machines), so a first run reads them from the record and the target is 300 KB past them.
             // The fixture has just built a dozen apps: the build servers and their nodes keep the machine busy for a few
             // seconds, and a busy machine delays the poll of the request by several milliseconds (a request that was 2 to 4 ms
             // late was 10 to 25% over the target). The test starts the app on a quiet machine.
             Thread.Sleep(8000);
-            string outFile = Temp("at-alloc-small.jsonl");
-            string capDir = Temp("captures-at-alloc-small");
-            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
-                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
-                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
-                    ("INRUN_FINE", "16"),
-                    ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
-            Assert.True(r.Code == 0, r.Err);
-            JsonElement rec = Assert.Single(Proc.Records(outFile));
-            string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
-            string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
-            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested");
+            long Run(string name, long target, out string line)
+            {
+                string outFile = Temp(name + ".jsonl");
+                string capDir = Temp("captures-" + name);
+                var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                    env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                        ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                        ("INRUN_FINE", "16"),
+                        ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
+                Assert.True(r.Code == 0, r.Err);
+                JsonElement rec = Assert.Single(Proc.Records(outFile));
+                string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+                line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
+                Match s = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated before Main started");
+                Assert.True(s.Success, line);
+                Assert.Equal(target, long.Parse(s.Groups[1].Value));
+                return long.Parse(s.Groups[2].Value);
+            }
+            long start = Run("at-alloc-start", 1, out string first);
+            Assert.Contains("(the target was reached then)", first);
+            long target = start + 300_000;
+            long startAgain = Run("at-alloc-small", target, out string line);
+            Assert.DoesNotContain("(the target was reached then)", line);
+            Match m = Regex.Match(line, @" (\d+) bytes allocated when it was requested");
             Assert.True(m.Success, line);
-            Assert.Equal(target, long.Parse(m.Groups[1].Value));
-            long at = long.Parse(m.Groups[2].Value);
+            long at = long.Parse(m.Groups[1].Value);
             Assert.True(at >= target, "requested after " + at + " bytes, asked for " + target);
-            Assert.True(at <= target + target / 10, "requested after " + at + " bytes, asked for " + target + ": more than 10% over");
+            Assert.True(at - startAgain <= 330_000, "requested after " + at + " bytes, asked for " + target + " (start-up " + startAgain + " bytes): more than 10% of the 300 KB over");
         }
 
         [Fact]
@@ -623,7 +635,7 @@ namespace DlaDotnet.Tests
             string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
             Assert.Contains(lines, l => l.Contains("the collection gate was still held"));
             string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
-            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested, the bytes reached at (\d+) ms$");
+            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested, the bytes reached at (\d+) ms, \d+ bytes allocated before Main started");
             Assert.True(m.Success, line);
             Assert.True(long.Parse(m.Groups[2].Value) >= target, line);
             string when = Assert.Single(lines, l => l.Contains("in-run heap dump requested at"));

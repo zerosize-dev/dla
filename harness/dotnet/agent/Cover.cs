@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics.Tracing;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace DlaAgent
 {
@@ -32,6 +34,16 @@ namespace DlaAgent
         private static int seenAssemblies = -1;
         private static bool noted;
         private static bool jitNoted;
+
+        // The runtime hands JIT events to a listener on a thread of its own, and late on a busy
+        // machine: a macOS runner listed none of a short driver's methods at its last record. Before
+        // a snapshot the agent compiles a method of its own and waits for its event, which comes
+        // after the events of the methods compiled before it.
+        private const int SettleMs = 2000;
+        private static readonly ManualResetEventSlim Settled = new ManualResetEventSlim(false);
+        private static string? settleName;
+        private static int settleSeq;
+        private static bool settleLate;
 
         private static readonly Regex StateMachine = new Regex(@"^<(?<name>.+)>d__\d+$", RegexOptions.Compiled);
         private static readonly Regex Compiler = new Regex(@"^<(?<name>[^>]*)>", RegexOptions.Compiled);
@@ -115,6 +127,7 @@ namespace DlaAgent
             {
                 return null;
             }
+            Settle(limitations);
             Resolve();
             var snap = new CoverageSnapshot();
             var types = new HashSet<string>(StringComparer.Ordinal);
@@ -131,6 +144,41 @@ namespace DlaAgent
                 limitations.Add("coverage lists only the methods the JIT compiled; ReadyToRun framework code is not listed, and a method inlined into an AggressiveOptimization caller is not listed");
             }
             return snap;
+        }
+
+        /// <summary>
+        /// Waits (at most <see cref="SettleMs"/>) until the listener has the event of a method compiled
+        /// now. After one wait in vain the agent stops waiting and says so.
+        /// </summary>
+        private static void Settle(ICollection<string> limitations)
+        {
+            if (listener == null || settleLate)
+            {
+                return;
+            }
+            string name = "DlaCoverSettle" + Interlocked.Increment(ref settleSeq).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Settled.Reset();
+            Volatile.Write(ref settleName, name);
+            try
+            {
+                var m = new DynamicMethod(name, typeof(int), Type.EmptyTypes, typeof(Cover).Module, true);
+                ILGenerator il = m.GetILGenerator();
+                il.Emit(OpCodes.Ldc_I4, settleSeq);
+                il.Emit(OpCodes.Ret);
+                ((Func<int>)m.CreateDelegate(typeof(Func<int>)))();
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            AgentTrace.Mark("settle-begin " + name);
+            bool got = Settled.Wait(SettleMs);
+            AgentTrace.Mark("settle-end got=" + got);
+            if (!got)
+            {
+                settleLate = true;
+                limitations.Add("coverage: the runtime did not hand the JIT event of a method compiled at a checkpoint to the listener within " + SettleMs + " ms; the coverage of this record and later ones may miss the methods compiled last");
+            }
         }
 
         private static void Resolve()
@@ -269,7 +317,14 @@ namespace DlaAgent
                 {
                     return;
                 }
-                Raw.Enqueue(new KeyValuePair<string, string>(e.Payload[ns]?.ToString() ?? "", e.Payload[mn]?.ToString() ?? ""));
+                string method = e.Payload[mn]?.ToString() ?? "";
+                string? settle = Volatile.Read(ref settleName);
+                if (settle != null && method == settle)
+                {
+                    Settled.Set();
+                    return;
+                }
+                Raw.Enqueue(new KeyValuePair<string, string>(e.Payload[ns]?.ToString() ?? "", method));
             }
         }
     }

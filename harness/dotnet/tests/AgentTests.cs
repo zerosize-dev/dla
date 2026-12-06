@@ -500,25 +500,31 @@ namespace DlaDotnet.Tests
             string off = DlaAgent.DiagIpc.MissingEndpoint("/tmp", 42, true);
             Assert.Contains("DOTNET_EnableDiagnostics or DOTNET_EnableDiagnostics_IPC is set to 0", off);
 
-            string? keep = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics");
-            string? keepIpc = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC");
+            string[] names = { "DOTNET_EnableDiagnostics", "DOTNET_EnableDiagnostics_IPC", "COMPlus_EnableDiagnostics", "COMPlus_EnableDiagnostics_IPC" };
+            string?[] kept = names.Select(Environment.GetEnvironmentVariable).ToArray();
             try
             {
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", null);
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", null);
+                foreach (string n in names)
+                {
+                    Environment.SetEnvironmentVariable(n, null);
+                }
                 Assert.False(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", "0");
-                Assert.True(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", null);
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "0");
-                Assert.True(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "1");
-                Assert.False(DlaAgent.DiagIpc.DiagnosticsSwitchedOff());
+                // Each switch, under either prefix the runtime reads, turns the endpoint off alone.
+                foreach (string n in names)
+                {
+                    Environment.SetEnvironmentVariable(n, "0");
+                    Assert.True(DlaAgent.DiagIpc.DiagnosticsSwitchedOff(), n);
+                    Environment.SetEnvironmentVariable(n, "1");
+                    Assert.False(DlaAgent.DiagIpc.DiagnosticsSwitchedOff(), n);
+                    Environment.SetEnvironmentVariable(n, null);
+                }
             }
             finally
             {
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", keep);
-                Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC", keepIpc);
+                for (int i = 0; i < names.Length; i++)
+                {
+                    Environment.SetEnvironmentVariable(names[i], kept[i]);
+                }
             }
         }
     }

@@ -189,7 +189,7 @@ namespace DlaAgent
                 }
                 // One real connection, closed at once: it compiles the connect path (5 ms or more the first time),
                 // so the connection opened ahead of the request is quick and the poll for the bytes starts on time.
-                Connect(out string? ignored)?.Dispose();
+                Connect(out string? ignored, WarmConnectMs)?.Dispose();
             }
             catch (Exception)
             {
@@ -244,7 +244,11 @@ namespace DlaAgent
             }
         }
 
-        private static Stream? Connect(out string? why)
+        // The warm-up's connection waits at most this long: on Windows a connection to a pipe that does not exist waits
+        // for the whole timeout, and the start-up hook waits for the warm-up before Main starts.
+        private const int WarmConnectMs = 500;
+
+        private static Stream? Connect(out string? why, int connectMs = 5000)
         {
             why = null;
             int pid = Environment.ProcessId;
@@ -253,10 +257,17 @@ namespace DlaAgent
             {
                 if (OperatingSystem.IsWindows())
                 {
+                    // With the switch off the runtime opens no pipe, and a connection would wait for one until its timeout
+                    // (5 s before Main started, seen on the Windows CI machines).
+                    if (DiagnosticsSwitchedOff())
+                    {
+                        why = MissingEndpoint(@"\\.\pipe", pid, true);
+                        return null;
+                    }
                     var pipe = new NamedPipeClientStream(".", "dotnet-diagnostic-" + pid, PipeDirection.InOut, PipeOptions.None);
                     try
                     {
-                        pipe.Connect(5000);
+                        pipe.Connect(connectMs);
                     }
                     catch (Exception)
                     {
@@ -358,7 +369,9 @@ namespace DlaAgent
         internal static bool DiagnosticsSwitchedOff()
         {
             return Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics") == "0"
-                || Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC") == "0";
+                || Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics_IPC") == "0"
+                || Environment.GetEnvironmentVariable("COMPlus_EnableDiagnostics") == "0"
+                || Environment.GetEnvironmentVariable("COMPlus_EnableDiagnostics_IPC") == "0";
         }
 
         /// <summary>The reason given when no endpoint file of the process is found: the switch hint only when the environment sets it.</summary>

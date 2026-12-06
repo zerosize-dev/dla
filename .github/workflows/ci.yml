@@ -292,7 +292,7 @@ jobs:
       - name: dla-bench static (dotnet fixtures)
         run: ./target/debug/dla-bench static --only dotnet-
       - name: dla-bench dynamic (dotnet fixtures)
-        run: ./target/debug/dla-bench dynamic --only dotnet- --json "$RUNNER_TEMP/dotnet-dynamic.json"
+        run: ./target/debug/dla-bench dynamic --only dotnet- --keep-work --json "$RUNNER_TEMP/dotnet-dynamic.json"
         env:
           DLA_AGENT_TRACE: ${{ runner.temp }}/dotnet-dynamic.logs/agent-trace
       # Artifacts cannot always be fetched, so a failure also prints the summaries and the request
@@ -306,6 +306,30 @@ jobs:
             [ -f "$f" ] || continue
             if head -1 "$f" | grep -q "at_ms=[0-9]"; then echo "== $f"; grep -v sampler-gc "$f" | head -60; fi
           done
+          # The notes of each capturing harness run (the bench kept its work directory): why a point
+          # has no capture is said there.
+          py=$(command -v python3 || command -v python)
+          "$py" - <<'EOF'
+          import glob, json, os, tempfile
+          words = ("capture", "not listed", "killed", "did not finish", "stopped before", "calibration", "heap dump")
+          for f in sorted(glob.glob(os.path.join(tempfile.gettempdir(), "dla-bench-dynamic-*", "*", ".dla", "*", "harness", "*", "run-S*.json"))):
+              try:
+                  doc = json.load(open(f, encoding="utf-8"))
+              except (OSError, ValueError):
+                  continue
+              if not doc.get("captures"):
+                  continue
+              print("== " + f)
+              for key in ("points", "processes", "partial", "hung_at_exit", "stopped_early", "timeout_secs", "exits"):
+                  if doc.get(key):
+                      print("  %s: %s" % (key, json.dumps(doc[key])[:600]))
+              for c in doc.get("captures", []):
+                  if isinstance(c, dict):
+                      print("  capture %s %s %s" % (c.get("kind"), c.get("path", "")[-70:], "pruned" if c.get("pruned") else ""))
+              for line in doc.get("limitations", []):
+                  if any(w in line for w in words) and "histogram capture failed" not in line:
+                      print("  " + line[:500])
+          EOF
       # Build servers and node reuse keep files of the work copies open on Windows.
       - name: Stop the .NET build servers
         if: always()
