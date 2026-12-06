@@ -77,6 +77,11 @@ pub const ENV_CAPTURE_DUMPS: &str = "DLA_CAPTURE_DUMPS";
 /// Environment variable with the time, in milliseconds on the agent's own clock, at which a
 /// .NET command-mode process takes its in-run heap dump.
 pub const ENV_CAPTURE_AT_MS: &str = "DLA_CAPTURE_AT_MS";
+/// Environment variable with the number of bytes a .NET command-mode process has allocated
+/// (`GC.GetTotalAllocatedBytes`) when it takes its in-run heap dump. It is the same
+/// `CAPTURE_AT_FRACTION` of what the calibration run allocated, so the dump is set by work
+/// done and not by the clock. Without it the time in `DLA_CAPTURE_AT_MS` decides.
+pub const ENV_CAPTURE_AT_ALLOC: &str = "DLA_CAPTURE_AT_ALLOC";
 /// The part of a point's own run at which its in-run heap dump is taken. `dla harness run`
 /// first runs the point once without captures and reads the length of that run (`end_ms`
 /// of its exit record); the dump is requested at this fraction of it.

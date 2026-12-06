@@ -16,7 +16,10 @@ namespace DlaAgent
     ///
     /// With DLA_CAPTURE_AT_MS (dla sets it to half of the run time that a calibration run measured)
     /// the thread takes ONE heap dump at that time of the agent clock, so every point of a series is
-    /// frozen at the same share of its own run. The dump is requested from the runtime itself over
+    /// frozen at the same share of its own run. With DLA_CAPTURE_AT_ALLOC as well (half of the bytes the
+    /// calibration run allocated) the time only readies the connection to the runtime, and the dump is
+    /// requested when the process has allocated that many bytes: a run that is slower or faster than its
+    /// calibration run is then frozen at the same share of its work. The dump is requested from the runtime itself over
     /// its diagnostics endpoint (DiagIpc), which needs no tool process and starts no start-up of a
     /// .NET tool (0.2 to 0.5 s with dotnet-dump); only when that fails, dotnet-dump collect is used.
     /// A histogram, if asked for, is taken right after the dump.
@@ -55,6 +58,8 @@ namespace DlaAgent
             internal long Bytes;
             internal string Via = "";
             internal double WrittenMs;
+            /// <summary>Bytes the process had allocated when the request went out.</summary>
+            internal long AllocAtRequest;
         }
 
         private static readonly object InMu = new object();
@@ -209,9 +214,10 @@ namespace DlaAgent
             {
                 string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
                 long at = Env.Long("DLA_CAPTURE_AT_MS", 0);
+                long alloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
                 if (at > 0)
                 {
-                    InRunAt(d, at);
+                    InRunAt(d, at, alloc);
                     return;
                 }
                 double next = FirstCaptureMs;
@@ -257,7 +263,7 @@ namespace DlaAgent
         }
 
         /// <summary>The one round at DLA_CAPTURE_AT_MS: the heap dump, then the histogram.</summary>
-        private static void InRunAt(string d, long at)
+        private static void InRunAt(string d, long at, long alloc)
         {
             if (Kinds.Contains("heap"))
             {
@@ -279,10 +285,29 @@ namespace DlaAgent
                 }
                 DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
             }
-            double wait = at - Dump.ElapsedMs;
-            if (wait > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+            if (alloc > 0)
             {
-                return;
+                // The dump is timed by work done: it is requested as soon as the process has allocated the bytes a
+                // calibration run of the same point allocated at the same share of its run, whatever the clock says.
+                // A run that is slower than its calibration run holds the connection opened above longer than
+                // PreconnectLeadMs; one that is faster may reach the bytes before the connection was opened, and
+                // then the request connects by itself. The poll waits on a flag and reads a counter: it allocates
+                // nothing, so it does not move the number it watches.
+                while (GC.GetTotalAllocatedBytes(false) < alloc)
+                {
+                    if (InDone.Wait(1) || Draining)
+                    {
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                double wait = at - Dump.ElapsedMs;
+                if (wait > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+                {
+                    return;
+                }
             }
             if (Draining)
             {
@@ -322,6 +347,7 @@ namespace DlaAgent
                 // The time of the request is the time the heap is frozen at (the runtime freezes it a few
                 // milliseconds after it got the request; a tool needs 0.2 to 0.5 s of its own start-up first).
                 double requested = Dump.ElapsedMs;
+                long allocAtRequest = GC.GetTotalAllocatedBytes(false);
                 string via = "";
                 bool written = false;
                 if (viaRuntime)
@@ -412,7 +438,7 @@ namespace DlaAgent
                 }
                 heapFailures = 0;
                 heapRounds++;
-                var h2 = new HeldDump { Path = dump + ".keep", Ms = requested, WrittenMs = Dump.ElapsedMs, Bytes = new FileInfo(dump).Length, Via = via };
+                var h2 = new HeldDump { Path = dump + ".keep", Ms = requested, WrittenMs = Dump.ElapsedMs, AllocAtRequest = allocAtRequest, Bytes = new FileInfo(dump).Length, Via = via };
                 // The ".tmp" name marks a half file for dla; a finished dump is renamed.
                 File.Move(dump, h2.Path, true);
                 string? drop = null;
@@ -603,6 +629,11 @@ namespace DlaAgent
             long atMs = Env.Long("DLA_CAPTURE_AT_MS", 0);
             HeldDump newest = held[held.Count - 1];
             limitations.Add("dotnet command mode: in-run heap dump requested at " + Ms0(newest.Ms) + " ms" + (atMs > 0 ? " (DLA_CAPTURE_AT_MS " + atMs + ")" : "") + " through " + newest.Via + ", written by " + Ms0(newest.WrittenMs) + " ms");
+            long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
+            if (atAlloc > 0)
+            {
+                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest + " bytes allocated when it was requested");
+            }
             string file = "dotnet-" + seq + ".heap.json";
             string helper = HelperDll();
             var sw = Stopwatch.StartNew();

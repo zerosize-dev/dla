@@ -2256,6 +2256,8 @@ struct Calibration {
     secs: f64,
     /// The length of the run in milliseconds on the agent's clock, when the run gave it.
     run_ms: Option<f64>,
+    /// The bytes the run allocated (`dotnet.allocated_bytes` of its exit record), when it gave them.
+    allocated: Option<f64>,
     /// Why there is no length.
     failure: Option<String>,
 }
@@ -2298,6 +2300,7 @@ fn calibrate(
     let failed = |why: String| Calibration {
         secs,
         run_ms: None,
+        allocated: None,
         failure: Some(format!("{why} (log {log})")),
     };
     if let Some(e) = &res.spawn_error {
@@ -2315,13 +2318,20 @@ fn calibrate(
         ));
     }
     let file = dumps::read_dumps(&dump);
-    let end = dumps::select_measured(&file, pe.manifest.runtime, Some(pe.n))
+    let chosen = dumps::select_measured(&file, pe.manifest.runtime, Some(pe.n));
+    let end = chosen
+        .as_ref()
         .and_then(|s| s.rec.dump.in_run.as_ref().and_then(|i| i.end_ms))
         .filter(|ms| ms.is_finite() && *ms > 0.0);
+    let allocated = chosen
+        .as_ref()
+        .and_then(|s| s.rec.value("dotnet.allocated_bytes"))
+        .filter(|b| b.is_finite() && *b > 0.0);
     Ok(match end {
         Some(ms) => Calibration {
             secs,
             run_ms: Some(ms),
+            allocated,
             failure: None,
         },
         None => failed("its exit record has no in-run end time".to_owned()),
@@ -2343,6 +2353,27 @@ fn calibrating_point(
 /// The `DLA_CAPTURE_AT_MS` of a point whose calibration run lasted `run_ms`.
 fn capture_at_ms(run_ms: f64) -> u64 {
     ((dla_core::harness::CAPTURE_AT_FRACTION * run_ms).round() as u64).max(1)
+}
+
+/// The environment that sets when a point's in-run heap dump is taken. The time
+/// (`DLA_CAPTURE_AT_MS`) always goes: it times the connection to the runtime, and it is the
+/// whole rule when the calibration run gave no allocated bytes. With the bytes, the dump is
+/// taken by work done: `DLA_CAPTURE_AT_ALLOC` is the same fraction of what the calibration
+/// run allocated, so a run that is slower or faster than its calibration run is still frozen
+/// at the same share of its work.
+fn capture_env(run_ms: f64, allocated: Option<f64>) -> Vec<(&'static str, String)> {
+    let mut env = vec![(
+        dla_core::harness::ENV_CAPTURE_AT_MS,
+        capture_at_ms(run_ms).to_string(),
+    )];
+    if let Some(b) = allocated {
+        let at = (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64;
+        env.push((
+            dla_core::harness::ENV_CAPTURE_AT_ALLOC,
+            at.max(1).to_string(),
+        ));
+    }
+    env
 }
 
 /// Seconds the calibration runs of the heavy points `ks` add, estimated as one more run of each.
@@ -2453,12 +2484,18 @@ fn run_command_mode(
             let (run_ms, failure, cal_secs) = (cal.run_ms, cal.failure, cal.secs);
             match (run_ms, failure) {
                 (Some(ms), _) => {
-                    let at = capture_at_ms(ms);
-                    env_extra.push((dla_core::harness::ENV_CAPTURE_AT_MS, at.to_string()));
-                    run.limitations.push(format!(
-                        "{label}: the in-run heap dump was set for {at} ms, {:.0}% of the {ms:.0} ms the calibration run of this point lasted",
-                        dla_core::harness::CAPTURE_AT_FRACTION * 100.0,
-                    ));
+                    env_extra.extend(capture_env(ms, cal.allocated));
+                    let pct = dla_core::harness::CAPTURE_AT_FRACTION * 100.0;
+                    run.limitations.push(match cal.allocated {
+                        Some(b) => format!(
+                            "{label}: the in-run heap dump was set for when the run had allocated {} bytes, {pct:.0}% of the {b:.0} bytes the calibration run of this point allocated",
+                            (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64,
+                        ),
+                        None => format!(
+                            "{label}: the in-run heap dump was set for {} ms, {pct:.0}% of the {ms:.0} ms the calibration run of this point lasted (its exit record had no allocated bytes)",
+                            capture_at_ms(ms),
+                        ),
+                    });
                 }
                 (None, why) => run.limitations.push(format!(
                     "{label}: the calibration run failed ({}); the in-run heap dump follows the agent's own schedule, which may fall after the run",
@@ -5915,8 +5952,23 @@ mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    use super::capture_env;
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn the_in_run_dump_is_set_by_allocated_bytes_when_the_calibration_run_gave_them() {
+        let env = capture_env(120.0, Some(4_000_000.0));
+        assert_eq!(
+            env,
+            vec![
+                ("DLA_CAPTURE_AT_MS", "60".to_owned()),
+                ("DLA_CAPTURE_AT_ALLOC", "2000000".to_owned())
+            ]
+        );
+        let env = capture_env(120.0, None);
+        assert_eq!(env, vec![("DLA_CAPTURE_AT_MS", "60".to_owned())]);
+    }
 
     #[test]
     fn the_remover_lines_asked_for_skip_an_adding_line_before_the_cap() {

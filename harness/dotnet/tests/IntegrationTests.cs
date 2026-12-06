@@ -524,6 +524,36 @@ namespace DlaDotnet.Tests
         }
 
         [Fact]
+        public void With_DLA_CAPTURE_AT_ALLOC_the_dump_is_requested_after_that_many_bytes_were_allocated_and_not_before()
+        {
+            // The app allocates about 200 KB every 10 ms. The clock time (100 ms) is far before the 4 MB asked for, so
+            // a dump that followed the clock would be requested with about 1 MB allocated.
+            const long target = 4_000_000;
+            string outFile = Temp("at-alloc.jsonl");
+            string capDir = Temp("captures-at-alloc");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"^heap graph .* taken in the run at (\d+) ms$");
+            Assert.True(role.Success, heap.GetProperty("role").GetString());
+            string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+            string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
+            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested");
+            Assert.True(m.Success, line);
+            Assert.Equal(target, long.Parse(m.Groups[1].Value));
+            long at = long.Parse(m.Groups[2].Value);
+            Assert.True(at >= target, "requested after " + at + " bytes, asked for " + target);
+            // Polled every millisecond, so the request is not far past the target (a pass adds 200 KB).
+            Assert.True(at < target + 3_000_000, "requested after " + at + " bytes, asked for " + target);
+            Assert.True(double.Parse(role.Groups[1].Value) > 100, "requested at " + role.Groups[1].Value + " ms, the clock time was 100 ms");
+        }
+
+        [Fact]
         public void With_DLA_CAPTURE_AT_MS_the_runtime_writes_the_heap_dump_at_that_time_and_no_tool_runs()
         {
             string outFile = Temp("at-runtime.jsonl");

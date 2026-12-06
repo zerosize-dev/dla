@@ -727,6 +727,12 @@ namespace DlaDotnetTools
                     }
                     // Stack and handle roots often name an object and the objects below it side by side (a local and a
                     // list in one of its fields). The seed that reaches the others goes first: reverse post-order.
+                    // Inside a cycle every seed reaches every other, so the order decided the name, and it was the
+                    // order the runtime listed its roots in. The seed that retains the most is the one that holds the
+                    // set; a member of the set (a session that the feed's event holds) must not name it. The sort is
+                    // stable: seeds that retain the same keep the order they had.
+                    seeds = seeds.Select((x, i) => (x, i)).OrderByDescending(p => retained[p.x.Target]).ThenBy(p => p.i)
+                        .Select(p => p.x).ToList();
                     var done = new bool[n];
                     var post = new List<int>();
                     var dfs = new Stack<(int Node, int Next)>();
