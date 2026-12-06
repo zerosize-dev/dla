@@ -554,6 +554,51 @@ namespace DlaDotnet.Tests
         }
 
         [Fact]
+        public void With_DLA_CAPTURE_AT_ALLOC_a_run_that_reaches_the_bytes_before_the_clock_time_requests_at_once()
+        {
+            // The clock time is 1500 ms; the 1 MB is reached within about 100 ms. The request must not wait for the clock.
+            const long target = 1_000_000;
+            string outFile = Temp("at-alloc-early.jsonl");
+            string capDir = Temp("captures-at-alloc-early");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "1500"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"^heap graph .* taken in the run at (\d+) ms$");
+            Assert.True(role.Success, heap.GetProperty("role").GetString());
+            Assert.True(double.Parse(role.Groups[1].Value) < 1000, "requested at " + role.Groups[1].Value + " ms, the clock time was 1500 ms");
+        }
+
+        [Fact]
+        public void With_DLA_CAPTURE_AT_ALLOC_the_gate_is_waited_for_from_the_time_the_bytes_were_reached()
+        {
+            // The clock time (100 ms) is long past when the 4 MB is reached, and the gate is held until 700 ms. The wait
+            // for the gate must run 50 ms from the time the bytes were reached, so the request goes out about 50 ms (about
+            // 1 MB of this app's allocation) after the target, not 5 ms after it.
+            const long target = 4_000_000;
+            string outFile = Temp("at-alloc-gate.jsonl");
+            string capDir = Temp("captures-at-alloc-gate");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("INRUN_HOLD_GATE", "20,700"),
+                    ("DLA_CAPTURE_AT_MS", "100"), ("DLA_CAPTURE_AT_ALLOC", target.ToString())), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+            Assert.Contains(lines, l => l.Contains("the collection gate was still held"));
+            string line = Assert.Single(lines, l => l.Contains("bytes allocated when it was requested"));
+            Match m = Regex.Match(line, @"set for when the run had allocated (\d+) bytes.* (\d+) bytes allocated when it was requested");
+            Assert.True(m.Success, line);
+            long at = long.Parse(m.Groups[2].Value);
+            Assert.True(at >= target + 600_000, "requested after " + at + " bytes, the target was " + target + ": the gate was not waited for 50 ms");
+        }
+
+        [Fact]
         public void With_DLA_CAPTURE_AT_MS_the_runtime_writes_the_heap_dump_at_that_time_and_no_tool_runs()
         {
             string outFile = Temp("at-runtime.jsonl");

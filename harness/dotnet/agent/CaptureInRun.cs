@@ -275,7 +275,21 @@ namespace DlaAgent
                 // only in the last PreconnectLeadMs before the request: a tool of the user is held up
                 // for no longer than that, not for the whole wait.
                 double lead = at - PreconnectLeadMs - Dump.ElapsedMs;
-                if (lead > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(lead))))
+                bool reached = false;
+                if (alloc > 0)
+                {
+                    // The lead wait also watches the counter: a run that is faster than its calibration run
+                    // may reach the bytes before the clock reaches the lead, and then it must not wait.
+                    while (lead > 0 && !(reached = GC.GetTotalAllocatedBytes(false) >= alloc))
+                    {
+                        if (InDone.Wait(1))
+                        {
+                            return;
+                        }
+                        lead = at - PreconnectLeadMs - Dump.ElapsedMs;
+                    }
+                }
+                else if (lead > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(lead))))
                 {
                     return;
                 }
@@ -283,16 +297,20 @@ namespace DlaAgent
                 {
                     return;
                 }
-                DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
+                if (!reached)
+                {
+                    DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
+                }
             }
+            double askedAt = at;
             if (alloc > 0)
             {
                 // The dump is timed by work done: it is requested as soon as the process has allocated the bytes a
                 // calibration run of the same point allocated at the same share of its run, whatever the clock says.
                 // A run that is slower than its calibration run holds the connection opened above longer than
-                // PreconnectLeadMs; one that is faster may reach the bytes before the connection was opened, and
-                // then the request connects by itself. The poll waits on a flag and reads a counter: it allocates
-                // nothing, so it does not move the number it watches.
+                // PreconnectLeadMs; one that is faster may reach the bytes during the lead wait, and then no
+                // connection is held ahead and the request connects by itself. The poll waits on a flag and reads
+                // a counter: it allocates nothing, so it does not move the number it watches.
                 while (GC.GetTotalAllocatedBytes(false) < alloc)
                 {
                     if (InDone.Wait(1) || Draining)
@@ -300,6 +318,8 @@ namespace DlaAgent
                         return;
                     }
                 }
+                // The collection gate is waited for from the time the bytes were reached, not from the clock time.
+                askedAt = Math.Max(at, Dump.ElapsedMs);
             }
             else
             {
@@ -315,7 +335,7 @@ namespace DlaAgent
             }
             if (Kinds.Contains("heap"))
             {
-                InRunHeap(d, true, at);
+                InRunHeap(d, true, (long)Math.Ceiling(askedAt));
             }
             if (Kinds.Contains("histogram") && !Draining && !InStopped())
             {
@@ -375,6 +395,8 @@ namespace DlaAgent
                         bool region = gate && QuietGc();
                         try
                         {
+                            // The bytes are read when the request goes out, after the wait for the gate.
+                            allocAtRequest = GC.GetTotalAllocatedBytes(false);
                             why = DiagIpc.WriteHeapDump(dump, out requested);
                         }
                         finally
