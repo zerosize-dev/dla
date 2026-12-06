@@ -1680,11 +1680,11 @@ mod tests {
             assert_eq!(files.len(), 1, "{files:?}");
             files[0].x_work
         };
-        // n * (frozen - start) / (cal - start), one decimal: 5340 * 3.5 / 6 = 3115.
+        // n * (frozen - start) / (cal - start), one decimal: 5340 * 4 / 6 = 3560.
         let x = Some(5340.0);
         assert_eq!(
             x_work(note(Some(4_500_000), Some(500_000), Some(6_500_000)), x),
-            Some(3115.0)
+            Some(3560.0)
         );
         // 1000 * 1 / 3 = 333.33..: one decimal.
         assert_eq!(
