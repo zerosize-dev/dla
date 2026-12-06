@@ -43,6 +43,8 @@ namespace DlaAgent
         internal long? AllocStart;
         /// <summary>Heap capture: bytes the calibration run allocated (DLA_CAPTURE_CAL_ALLOC).</summary>
         internal long? AllocCal;
+        /// <summary>Heap capture: the in-run dump was requested while Main ran but frozen after Main returned (an exit dump).</summary>
+        internal bool AfterMain;
     }
 
     /// <summary>One probe reading.</summary>
@@ -335,6 +337,7 @@ namespace DlaAgent
                         if (c.AllocFrozen != null) { w.WriteNumber("alloc_frozen", c.AllocFrozen.Value); }
                         if (c.AllocStart != null) { w.WriteNumber("alloc_start", c.AllocStart.Value); }
                         if (c.AllocCal != null) { w.WriteNumber("alloc_cal", c.AllocCal.Value); }
+                        if (c.AfterMain) { w.WriteBoolean("after_main", true); }
                         if (c.Error != null) { w.WriteString("error", c.Error); }
                         w.WriteEndObject();
                     }

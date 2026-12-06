@@ -85,24 +85,107 @@ namespace DlaAgent
             }
         }
 
+        /// <summary>One pause between two readings of the freeze witness: how long, when it began, the bytes read before and after it.</summary>
+        internal readonly struct Gap
+        {
+            internal readonly double Ms;
+            internal readonly double At;
+            internal readonly long Before;
+            internal readonly long After;
+
+            internal Gap(double ms, double at, long before, long after)
+            {
+                Ms = ms;
+                At = at;
+                Before = before;
+                After = after;
+            }
+        }
+
+        /// <summary>The shortest pause taken for a freeze, in ms.</summary>
+        internal const double MinFreezeGapMs = 30;
+
+        /// <summary>The bytes that may be allocated across a freeze, besides a share of the rate outside it (a thread's allocation context counts when it is handed out).</summary>
+        internal const long FreezeSlackBytes = 16384;
+
+        /// <summary>
+        /// Picks the freeze among the pauses a witness saw: the longest one that is at least 30 ms and has no allocation
+        /// progress across it. A real freeze stops every thread, so the bytes do not move across it (at most 16 KB
+        /// and a quarter of what the rate outside it would add); a stall of the witness thread alone lets the other
+        /// threads allocate. Returns the index in <paramref name="gaps"/>, or -1 and the reason in <paramref name="why"/>.
+        /// </summary>
+        internal static int PickFreeze(ReadOnlySpan<Gap> gaps, double windowMs, long windowBytes, out string why)
+        {
+            int best = -1;
+            double largest = 0;
+            int longestAny = -1;
+            double longestAnyExpected = 0;
+            for (int i = 0; i < gaps.Length; i++)
+            {
+                Gap g = gaps[i];
+                if (g.Ms > largest)
+                {
+                    largest = g.Ms;
+                }
+                if (g.Ms < MinFreezeGapMs || g.Before < 0 || g.After < 0)
+                {
+                    continue;
+                }
+                long across = g.After - g.Before;
+                double outside = windowMs - g.Ms;
+                double rateOut = outside > 0 ? Math.Max(0, windowBytes - across) / outside : 0;
+                double expected = rateOut * g.Ms;
+                if (across <= FreezeSlackBytes + 0.25 * expected)
+                {
+                    if (best < 0 || g.Ms > gaps[best].Ms)
+                    {
+                        best = i;
+                    }
+                }
+                else if (longestAny < 0 || g.Ms > gaps[longestAny].Ms)
+                {
+                    longestAny = i;
+                    longestAnyExpected = expected;
+                }
+            }
+            if (best >= 0)
+            {
+                why = "";
+                return best;
+            }
+            if (longestAny < 0)
+            {
+                why = "no pause of the agent's clock of " + Ms0(MinFreezeGapMs) + " ms or more while it was written (the largest was " + Ms0(largest) + " ms)";
+                return -1;
+            }
+            Gap l = gaps[longestAny];
+            why = "every pause of the agent's clock of " + Ms0(MinFreezeGapMs) + " ms or more had allocation across it (the longest, " + Ms0(l.Ms) + " ms, had " + (l.After - l.Before) + " bytes allocated across it, about " + Ms0(longestAnyExpected) + " at the rate outside it), so the other threads ran and it was not the freeze";
+            return -1;
+        }
+
         /// <summary>
         /// Sees when the runtime froze the process for a dump. While a dump is written every thread of the
-        /// process is suspended, this one too, so the largest gap between two readings of the agent's clock is
-        /// the freeze, and the bytes read just before the gap are the work done when the process froze. It
-        /// spins (never sleeps or yields) so that a gap is only a suspension, not its own wait.
+        /// process is suspended, this one too, so a long gap between two readings of the agent's clock across which
+        /// no bytes were allocated is the freeze, and the bytes read just before the gap are the work done when
+        /// the process froze (see PickFreeze). It spins (never sleeps or yields) so that a gap is only a suspension,
+        /// not its own wait. It keeps the 8 longest gaps in a fixed array: no allocation in the loop.
         /// </summary>
         private sealed class FreezeWitness
         {
-            internal const double MinGapMs = 100;
             private const double LimitMs = 10000;
             private const int StartWaitMs = 100;
             private const int JoinWaitMs = 2000;
+            private const int Keep = 8;
             private readonly ManualResetEventSlim spinning = new ManualResetEventSlim(false);
+            private readonly Gap[] gaps = new Gap[Keep];
+            private int kept;
+            private int smallest;
+            private double firstMs;
+            private long firstBytes;
+            private double lastMs;
+            private long lastBytes;
             private Thread? thread;
             private volatile bool stop;
-            private double gap;
-            private double gapAt;
-            private long gapBytes = -1;
             private bool limited;
             private string? failed;
 
@@ -124,28 +207,62 @@ namespace DlaAgent
                 }
             }
 
+            private void Keeps(double ms, double at, long before, long after)
+            {
+                if (kept < Keep)
+                {
+                    gaps[kept++] = new Gap(ms, at, before, after);
+                    if (kept == Keep)
+                    {
+                        FindSmallest();
+                    }
+                    return;
+                }
+                if (ms > gaps[smallest].Ms)
+                {
+                    gaps[smallest] = new Gap(ms, at, before, after);
+                    FindSmallest();
+                }
+            }
+
+            private void FindSmallest()
+            {
+                int s = 0;
+                for (int i = 1; i < Keep; i++)
+                {
+                    if (gaps[i].Ms < gaps[s].Ms)
+                    {
+                        s = i;
+                    }
+                }
+                smallest = s;
+            }
+
             private void Spin()
             {
                 try
                 {
                     double prev = Dump.ElapsedMs;
                     long prevBytes = Allocated();
-                    double first = prev;
+                    firstMs = prev;
+                    firstBytes = prevBytes;
+                    lastMs = prev;
+                    lastBytes = prevBytes;
                     spinning.Set();
                     while (!stop)
                     {
                         Thread.SpinWait(50);
                         double now = Dump.ElapsedMs;
                         long bytes = Allocated();
-                        if (now - prev > gap)
+                        if (kept < Keep || now - prev > gaps[smallest].Ms)
                         {
-                            gapAt = prev;
-                            gapBytes = prevBytes;
-                            gap = now - prev;
+                            Keeps(now - prev, prev, prevBytes, bytes);
                         }
                         prev = now;
                         prevBytes = bytes;
-                        if (now - first > LimitMs)
+                        lastMs = now;
+                        lastBytes = bytes;
+                        if (now - firstMs > LimitMs)
                         {
                             limited = true;
                             break;
@@ -160,9 +277,8 @@ namespace DlaAgent
             }
 
             /// <summary>
-            /// Ends the witness: the largest pause it saw and the bytes before it, or why no freeze was seen (the
-            /// witness did not stop, failed, gave up at its time limit, or its largest pause was under 100 ms).
-            /// Never throws.
+            /// Ends the witness: the freeze it picked (see PickFreeze) and the bytes before it, or why no freeze was seen (the
+            /// witness did not stop, failed, gave up at its time limit, or no pause qualified). Never throws.
             /// </summary>
             internal Freeze End()
             {
@@ -177,17 +293,24 @@ namespace DlaAgent
                     {
                         return Freeze.NotSeen("the freeze witness failed: " + failed);
                     }
+                    double largest = 0;
+                    for (int i = 0; i < kept; i++)
+                    {
+                        largest = Math.Max(largest, gaps[i].Ms);
+                    }
                     if (limited)
                     {
                         // The request ran past the limit, so the freeze may have come after the witness
                         // stopped; a pause seen before is not taken for it.
-                        return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned, so the freeze may have come later; the largest pause of the agent's clock until then, " + Ms0(gap) + " ms, is not used");
+                        return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned, so the freeze may have come later; the largest pause of the agent's clock until then, " + Ms0(largest) + " ms, is not used");
                     }
-                    if (gap < MinGapMs || gapBytes < 0)
+                    int pick = PickFreeze(new ReadOnlySpan<Gap>(gaps, 0, kept), lastMs - firstMs, lastBytes - firstBytes, out string why);
+                    if (pick < 0)
                     {
-                        return Freeze.NotSeen("the largest pause of the agent's clock while it was written was " + Ms0(gap) + " ms, under " + Ms0(MinGapMs) + " ms");
+                        return Freeze.NotSeen(why);
                     }
-                    return new Freeze { GapMs = gap, GapAt = gapAt, Bytes = gapBytes };
+                    Gap g = gaps[pick];
+                    return new Freeze { GapMs = g.Ms, GapAt = g.At, Bytes = g.Before };
                 }
                 catch (Exception e)
                 {
@@ -1101,6 +1224,7 @@ namespace DlaAgent
                         Ms = sw.ElapsedMilliseconds,
                     };
                     Stamp(chosen, h.AllocFrozen);
+                    chosen.AfterMain = afterMain;
                     chosenWhy = note;
                     chosenRank = rank;
                     chosenScanned = scanned;

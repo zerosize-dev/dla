@@ -4559,3 +4559,6 @@ unattended run at a time and no builder beside it.
 
 - 2026-12-06 late: the target sweeper (u195/sweep-target.py) is disabled: it deleted live build units (a crate can have two live variants) and broke a test build. Do not run any sweeper during builds; if disk is short, cargo clean when no build runs.
 - FW review fixes done (b56f663 on csharp-work): End() says why no freeze was seen, with the largest pause; tests (a)/(b) updated; README/VERIFY say so. 100 ms bar kept: Linux 160-181 ms; macOS writes 0.5-1.7 s; Windows measured by test (a) in CI. dotnet test 136/136. Snapshot 7cd7972, CI run 47709713865.
+- CI 47710062959 (snapshot 5a6dbcc = 10aad7f): macOS dotnet fixtures PASS; Windows dotnet fixtures FAIL (price-feed): Windows freezes 62-88 ms (< 100 ms bar) and 2 of 4 price-feed points froze after Main returned (p1 at 31 ms; p4 poll reached target only at 150 ms). Log: u196/win-dotnet.log.
+- FW2 builder running (workflow wf_0cb88122-cf1, brief u196/brief.md): PickFreeze (30 ms + no allocation across the pause), after_main note, one retry of a point whose dump froze after Main (request at 10% of the work).
+- Local full Rust tests on 10aad7f: all pass (139 binaries); dotnet test 136/136.
