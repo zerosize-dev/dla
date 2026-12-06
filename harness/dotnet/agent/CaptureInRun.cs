@@ -320,7 +320,6 @@ namespace DlaAgent
         private static void InRunAt(string d, long at, long alloc)
         {
             bool heapRound = Kinds.Contains("heap");
-            Thread? preconnect = null;
             if (heapRound)
             {
                 // The runtime serves one diagnostics connection at a time, so the connection is opened
@@ -352,15 +351,7 @@ namespace DlaAgent
                 }
                 if (!reached)
                 {
-                    // Finding the endpoint takes 10 ms or more where the temp directory is large, so it runs beside
-                    // the poll: a poll that waited for it would read the counter only after the run had passed the
-                    // bytes it was set for.
-                    preconnect = new Thread(() => DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining))
-                    {
-                        IsBackground = true,
-                        Name = "dla-preconnect",
-                    };
-                    preconnect.Start();
+                    DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
                 }
             }
             if (heapRound && !Draining)
@@ -410,10 +401,6 @@ namespace DlaAgent
             {
                 return;
             }
-            // The runtime serves one connection at a time: the request waits for the one being opened.
-            double zj0 = Dump.ElapsedMs; long zj0a = GC.GetTotalAllocatedBytes(true);
-            preconnect?.Join(2000);
-            System.IO.File.AppendAllText("/tmp/zq7/zz.txt", "join " + zj0 + "->" + Dump.ElapsedMs + " bytes " + zj0a + " conn=" + DiagIpc.ZConn + "\n");
             if (heapRound)
             {
                 InRunHeap(d, true, (long)Math.Ceiling(askedAt), true);
@@ -501,7 +488,7 @@ namespace DlaAgent
                         try
                         {
                             // The bytes are read when the request goes out, after the wait for the gate.
-                            allocAtRequest = GC.GetTotalAllocatedBytes(false);
+                            allocAtRequest = GC.GetTotalAllocatedBytes(true);
                             why = DiagIpc.WriteHeapDump(dump, out requested);
                         }
                         finally

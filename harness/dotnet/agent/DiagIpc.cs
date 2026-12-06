@@ -139,16 +139,13 @@ namespace DlaAgent
         /// until <paramref name="untilMs"/> on the agent clock or until <paramref name="cancelled"/>.
         /// Without a connection the request connects by itself, as before.
         /// </summary>
-        internal static string ZConn = "";
         internal static void Preconnect(double untilMs, Func<bool> cancelled)
         {
             try
             {
                 while (!cancelled())
                 {
-                    double zc0 = Dump.ElapsedMs;
                     Stream? s = Connect(out string? why);
-                    ZConn = zc0 + "->" + Dump.ElapsedMs;
                     if (s != null)
                     {
                         lock (Mu)
@@ -186,6 +183,9 @@ namespace DlaAgent
                     new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified).Dispose();
                     var unused = new UnixDomainSocketEndPoint("/tmp/dla-warm");
                 }
+                // One real connection, closed at once: it compiles the connect path (5 ms or more the first time),
+                // so the connection opened ahead of the request is quick and the poll for the bytes starts on time.
+                Connect(out string? ignored)?.Dispose();
             }
             catch (Exception)
             {
@@ -229,8 +229,8 @@ namespace DlaAgent
                     return null;
                 }
                 string stat = File.ReadAllText("/proc/self/stat");
+                // The start time is field 22; the fields after the process name start at field 3.
                 string[] rest = stat.Substring(stat.LastIndexOf(')') + 2).Split(' ');
-                // The start time is field 22; the fields after the name start at field 3.
                 string path = Path.Combine(dir, "dotnet-diagnostic-" + pid + "-" + rest[19] + "-socket");
                 return File.Exists(path) ? path : null;
             }
@@ -266,11 +266,7 @@ namespace DlaAgent
                 DateTime bestTime = DateTime.MinValue;
                 // Where the temp directory is large, listing it takes 10 ms or more: on Linux the name is built from the
                 // start time of the process (the runtime does the same), and the listing is the fallback.
-                string? named = NamedEndpoint(dir, pid);
-                if (named != null)
-                {
-                    best = named;
-                }
+                best = NamedEndpoint(dir, pid);
                 foreach (string f in best != null ? Array.Empty<string>() : Directory.GetFiles(dir, "dotnet-diagnostic-" + pid + "-*-socket"))
                 {
                     DateTime t = File.GetLastWriteTimeUtc(f);
