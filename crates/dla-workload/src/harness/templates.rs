@@ -79,6 +79,8 @@ pub const DOTNET_AGENT_CAPTURE_IN_RUN: &str =
     include_str!("../../../../harness/dotnet/agent/CaptureInRun.cs");
 /// .NET agent request for a heap dump to the runtime's own diagnostics endpoint.
 pub const DOTNET_AGENT_DIAG_IPC: &str = include_str!("../../../../harness/dotnet/agent/DiagIpc.cs");
+/// .NET agent phase file: the step the process is in, for the note of a point killed at its timeout.
+pub const DOTNET_AGENT_PHASE: &str = include_str!("../../../../harness/dotnet/agent/Phase.cs");
 /// .NET agent phase stamps of the in-run dump request (off unless DLA_AGENT_TRACE is set).
 pub const DOTNET_AGENT_TRACE: &str = include_str!("../../../../harness/dotnet/agent/AgentTrace.cs");
 /// .NET agent test-loop code (xUnit v3).
@@ -97,6 +99,7 @@ pub const DOTNET_AGENT_FILES: &[(&str, &str)] = &[
     ("CaptureInRun.cs", DOTNET_AGENT_CAPTURE_IN_RUN),
     ("Sampler.cs", DOTNET_AGENT_SAMPLER),
     ("DiagIpc.cs", DOTNET_AGENT_DIAG_IPC),
+    ("Phase.cs", DOTNET_AGENT_PHASE),
     ("AgentTrace.cs", DOTNET_AGENT_TRACE),
     ("LoopHook.cs", DOTNET_AGENT_LOOP),
 ];
@@ -188,6 +191,34 @@ mod tests {
             assert!(
                 !l.contains("DLA-HOOK") && !l.contains("has not been filled in"),
                 "{l}"
+            );
+        }
+    }
+
+    // A source file of the agent that is not embedded builds in the repository and fails in every
+    // generated harness ("the name ... does not exist").
+    #[test]
+    fn every_dotnet_agent_source_is_embedded() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/dotnet/agent");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".cs"))
+            .collect();
+        on_disk.sort();
+        let mut embedded: Vec<String> = DOTNET_AGENT_FILES
+            .iter()
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        embedded.sort();
+        assert_eq!(embedded, on_disk);
+        for (name, text) in DOTNET_AGENT_FILES {
+            assert_eq!(
+                *text,
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                "{name}"
             );
         }
     }
