@@ -94,6 +94,12 @@ public static class @@DLA_NAME@@
             runner.OnExecutionComplete = info => finished.Set();
             runner.Start();
             finished.Wait();
+            // The runner calls OnExecutionComplete a moment before it marks itself idle, and
+            // disposing a runner that is not idle throws.
+            while (runner.Status != AssemblyRunnerStatus.Idle)
+            {
+                Thread.Sleep(1);
+            }
         }
         return t;
     }

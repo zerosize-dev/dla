@@ -53,7 +53,7 @@ namespace DlaDotnet.Tests
                 psi.ArgumentList.Add(a);
             }
             // The test process may carry DLA variables of its own: the child gets only what the test names.
-            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal) || k == "DOTNET_STARTUP_HOOKS" || k == "DOTNET_ROLL_FORWARD").ToList())
+            foreach (string key in psi.Environment.Keys.Where(k => (k.StartsWith("DLA_", StringComparison.Ordinal) && k != "DLA_AGENT_TRACE") || k == "DOTNET_STARTUP_HOOKS" || k == "DOTNET_ROLL_FORWARD").ToList())
             {
                 psi.Environment.Remove(key);
             }
@@ -758,7 +758,7 @@ namespace DlaDotnet.Tests
             var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
             psi.ArgumentList.Add(apps.Ticker);
             psi.ArgumentList.Add("7000");
-            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal)).ToList())
+            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal) && k != "DLA_AGENT_TRACE").ToList())
             {
                 psi.Environment.Remove(key);
             }
@@ -996,7 +996,7 @@ namespace DlaDotnet.Tests
             string outFile = Temp("v2.jsonl");
             var r = Proc.Run("dotnet", new[] { apps.Loop2 },
                 env: Proc.HookEnv("driver", "DlaDriver", outFile, ("DLA_TEST_ASSEMBLY", apps.Loop2Tests), ("DLA_ROUNDS", "3"), ("DLA_WARMUP", "1")));
-            Assert.Equal(0, r.Code);
+            Assert.True(r.Code == 0, "exit " + r.Code + ": " + r.Err);
             List<JsonElement> recs = Proc.Records(outFile);
             Assert.Equal(4, recs.Count);
             Assert.All(recs, x => Assert.True(x.GetProperty("gc_forced").GetBoolean()));

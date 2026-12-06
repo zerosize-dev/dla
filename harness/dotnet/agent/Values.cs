@@ -55,7 +55,12 @@ namespace DlaAgent
             }
             lock (gate)
             {
+                double t0 = Dump.ElapsedMs;
                 GC.Collect(2, GCCollectionMode.Forced, true, true);
+                if (Dump.ElapsedMs - t0 > 2)
+                {
+                    AgentTrace.Mark("sampler-gc-slow began=" + t0.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
+                }
             }
         }
 

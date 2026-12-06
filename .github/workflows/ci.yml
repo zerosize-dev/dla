@@ -67,6 +67,15 @@ jobs:
           DLA_EXPECT_DOTNET: "1"
       - name: .NET harness tests
         run: dotnet test harness/dotnet/tests
+        env:
+          DLA_AGENT_TRACE: ${{ runner.temp }}/agent-trace
+      - name: Upload the agent trace of the .NET harness tests
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: agent-trace-${{ matrix.os }}
+          path: ${{ runner.temp }}/agent-trace
+          if-no-files-found: ignore
 
   schema:
     name: schemas are up to date
@@ -273,11 +282,24 @@ jobs:
       - name: dla-bench static (dotnet fixtures)
         run: ./target/debug/dla-bench static --only dotnet-
       - name: dla-bench dynamic (dotnet fixtures)
-        run: ./target/debug/dla-bench dynamic --only dotnet-
+        run: ./target/debug/dla-bench dynamic --only dotnet- --json "$RUNNER_TEMP/dotnet-dynamic.json"
+        env:
+          DLA_AGENT_TRACE: ${{ runner.temp }}/dotnet-dynamic.logs/agent-trace
       # Build servers and node reuse keep files of the work copies open on Windows.
       - name: Stop the .NET build servers
         if: always()
         run: dotnet build-server shutdown
+      # The ledgers and harness records of each fixture: a failure on this system can be read
+      # only from them.
+      - name: Upload the dotnet results and logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: dotnet-fixtures-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/dotnet-dynamic.json
+            ${{ runner.temp }}/dotnet-dynamic.logs
+          if-no-files-found: ignore
 
   plugin:
     name: plugin validation

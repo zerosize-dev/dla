@@ -84,9 +84,11 @@ namespace DlaAgent
                         s = pre;
                         pre = null;
                     }
+                    AgentTrace.Mark("ipc pre=" + (s != null));
                     if (s == null)
                     {
                         s = Connect(out why);
+                        AgentTrace.Mark("ipc connected=" + (s != null));
                     }
                     if (s == null)
                     {
@@ -104,7 +106,9 @@ namespace DlaAgent
                             sentMs = Dump.ElapsedMs;
                             s.Write(msg, 0, msg.Length);
                             s.Flush();
+                            AgentTrace.Mark("ipc sent");
                             string? error = ReadAnswer(s, out uint hr);
+                            AgentTrace.Mark("ipc answered");
                             if (error == null)
                             {
                                 return null;

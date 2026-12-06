@@ -156,10 +156,16 @@ fn install_then_attach_histogram_and_heap_dump_name_the_holder() {
         );
         return;
     }
-    // A short path: the runtime's diagnostic socket needs one.
+    // A short path: the runtime's diagnostic socket needs one on Unix. Windows has no /tmp and
+    // uses a named pipe, so the system temp directory serves there.
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
     let tmp = tempfile::Builder::new()
         .prefix("da")
-        .tempdir_in("/tmp")
+        .tempdir_in(&base)
         .unwrap();
     let t = tmp.path();
     let data = t.join("data");
