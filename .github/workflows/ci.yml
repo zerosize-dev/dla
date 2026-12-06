@@ -67,25 +67,6 @@ jobs:
           DLA_EXPECT_DOTNET: "1"
       - name: .NET harness tests
         run: dotnet test harness/dotnet/tests
-        env:
-          DLA_AGENT_TRACE: ${{ runner.temp }}/agent-trace
-      - name: Upload the agent trace of the .NET harness tests
-        if: failure()
-        uses: actions/upload-artifact@v5
-        with:
-          name: agent-trace-${{ matrix.os }}
-          path: ${{ runner.temp }}/agent-trace
-          if-no-files-found: ignore
-      # Artifacts cannot always be fetched, so a failure also prints the request phases of the apps
-      # that asked for an in-run dump.
-      - name: Print the agent trace of the .NET harness tests
-        if: failure()
-        shell: bash
-        run: |
-          for f in "$RUNNER_TEMP"/agent-trace/*.txt; do
-            [ -f "$f" ] || continue
-            if head -1 "$f" | grep -q "at_ms=[0-9]"; then echo "== $f"; grep -v sampler-gc "$f" | head -60; fi
-          done
 
   schema:
     name: schemas are up to date
@@ -293,19 +274,13 @@ jobs:
         run: ./target/debug/dla-bench static --only dotnet-
       - name: dla-bench dynamic (dotnet fixtures)
         run: ./target/debug/dla-bench dynamic --only dotnet- --keep-work --json "$RUNNER_TEMP/dotnet-dynamic.json"
-        env:
-          DLA_AGENT_TRACE: ${{ runner.temp }}/dotnet-dynamic.logs/agent-trace
-      # Artifacts cannot always be fetched, so a failure also prints the summaries and the request
-      # phases of the points that asked for an in-run dump.
-      - name: Print the dotnet summaries and agent traces
+      # Artifacts cannot always be fetched, so a failure also prints the summaries and the capture
+      # notes.
+      - name: Print the dotnet summaries and capture notes
         if: failure()
         run: |
           d="$RUNNER_TEMP/dotnet-dynamic.logs"
           for f in "$d"/*/*-summarize-*.log; do [ -f "$f" ] && { echo "== $f"; cat "$f"; echo; }; done
-          for f in "$d"/agent-trace/*.txt; do
-            [ -f "$f" ] || continue
-            if head -1 "$f" | grep -q "at_ms=[0-9]"; then echo "== $f"; grep -v sampler-gc "$f" | head -60; fi
-          done
           # The notes of each capturing harness run (the bench kept its work directory): why a point
           # has no capture is said there.
           py=$(command -v python3 || command -v python)

@@ -1,0 +1,31 @@
+C# support: static rules, census, a measured harness and six fixture pairs
+
+DLA now diagnoses leaks in C# projects on .NET 8 and later, on Linux,
+macOS and Windows. .NET Framework, F# and Visual Basic are not covered.
+
+- Static: three DLA rules (an unbounded collection held for the process
+  lifetime, an event subscription with no unsubscribe, a timer that is never
+  disposed), the probe of a .NET project and a census of C# holders that
+  reads a collection of timers as a registration table.
+- Dynamic: `dla harness gen --lang dotnet` writes a command-mode harness or
+  a driver; an in-process agent loaded by a startup hook measures every
+  point. `--capture histogram,heap,alloc` takes histograms
+  (`dotnet-gcdump`), heap dumps (`dotnet-dump`, or the runtime's own dump
+  writer at exit) and allocation stacks. A ClrMD helper reads a dump and
+  names the holder of the growing set and its retention path.
+- A loop over the project's own xUnit tests (`--dotnet-test`, xUnit v2 and
+  v3) runs in one process as the first step of a .NET queue.
+- Attach: `dla attach dotnet` takes histograms, runtime counters, heap
+  dumps and allocation recordings of a running process (tiers 2 and 4).
+- Six fixture pairs (`dotnet-order-cache`, `dotnet-price-feed`,
+  `dotnet-poller` and their fixed versions) pass static and dynamic
+  acceptance; CI runs them on Linux, macOS and Windows.
+
+A point killed at its time limit now says which step it was in: the agent
+writes its current step to a phase file that the harness reads when it
+kills the process.
+
+docs/VERIFY.md records where the plan was wrong and what was changed. One
+example: the exit record no longer starts `dotnet-gcdump`, because the
+runtime closes its diagnostics port before the exit handlers run. On
+Windows the exit attempt hung a point for 300 s.

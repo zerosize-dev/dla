@@ -81,8 +81,6 @@ pub const DOTNET_AGENT_CAPTURE_IN_RUN: &str =
 pub const DOTNET_AGENT_DIAG_IPC: &str = include_str!("../../../../harness/dotnet/agent/DiagIpc.cs");
 /// .NET agent phase file: the step the process is in, for the note of a point killed at its timeout.
 pub const DOTNET_AGENT_PHASE: &str = include_str!("../../../../harness/dotnet/agent/Phase.cs");
-/// .NET agent phase stamps of the in-run dump request (off unless DLA_AGENT_TRACE is set).
-pub const DOTNET_AGENT_TRACE: &str = include_str!("../../../../harness/dotnet/agent/AgentTrace.cs");
 /// .NET agent test-loop code (xUnit v3).
 pub const DOTNET_AGENT_LOOP: &str = include_str!("../../../../harness/dotnet/agent/LoopHook.cs");
 /// .NET agent project file.
@@ -100,7 +98,6 @@ pub const DOTNET_AGENT_FILES: &[(&str, &str)] = &[
     ("Sampler.cs", DOTNET_AGENT_SAMPLER),
     ("DiagIpc.cs", DOTNET_AGENT_DIAG_IPC),
     ("Phase.cs", DOTNET_AGENT_PHASE),
-    ("AgentTrace.cs", DOTNET_AGENT_TRACE),
     ("LoopHook.cs", DOTNET_AGENT_LOOP),
 ];
 /// .NET helper project file (reads dumps and traces).

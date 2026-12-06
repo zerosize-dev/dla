@@ -4548,3 +4548,8 @@ unattended run at a time and no builder beside it.
 - Spec corrections C-10..C-19 in u195/spec.md (lead decisions after P3, P6 follow-ups).
 - Build env now CARGO_PROFILE_*_DEBUG=0 (disk); sweep stale units with python3 u195/sweep-target.py; /tmp bulk cleanup was refused by the classifier (do not retry).
 - Next: workflow u195/wf-p4p5p6a.js (lane A P4 -> P5, lane B P6a fixtures), then P6b (docs, CI matrix, marker removal), local dla-bench dynamic --only dotnet-, CI, main.
+
+## C# progress (2026-12-06)
+- csharp-work: ... 01d8489 phase file, 8f05b00 Phase.cs embedded + test, 89328c1 no dotnet-gcdump at exit (Windows 300 s hang), 95204b9 trace removed.
+- CI run 47699566753 (snapshot 7e64d42): dotnet fixtures green on windows (dynamic 7 min, no hang) and macos; integration suites green.
+- Main commit message drafted: wip-notes/commit-message-56.txt. Next: snapshot with 95204b9 -> full green CI -> commit-snapshot-tree.sh -> push main + dev branch -> task 151 (csharp-real-1 run).

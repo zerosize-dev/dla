@@ -54,7 +54,7 @@ namespace DlaDotnet.Tests
                 psi.ArgumentList.Add(a);
             }
             // The test process may carry DLA variables of its own: the child gets only what the test names.
-            foreach (string key in psi.Environment.Keys.Where(k => (k.StartsWith("DLA_", StringComparison.Ordinal) && k != "DLA_AGENT_TRACE") || k == "DOTNET_STARTUP_HOOKS" || k == "DOTNET_ROLL_FORWARD").ToList())
+            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal) || k == "DOTNET_STARTUP_HOOKS" || k == "DOTNET_ROLL_FORWARD").ToList())
             {
                 psi.Environment.Remove(key);
             }
@@ -782,7 +782,7 @@ namespace DlaDotnet.Tests
             var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
             psi.ArgumentList.Add(apps.Ticker);
             psi.ArgumentList.Add("7000");
-            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal) && k != "DLA_AGENT_TRACE").ToList())
+            foreach (string key in psi.Environment.Keys.Where(k => k.StartsWith("DLA_", StringComparison.Ordinal)).ToList())
             {
                 psi.Environment.Remove(key);
             }

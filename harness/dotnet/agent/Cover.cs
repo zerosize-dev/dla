@@ -172,9 +172,7 @@ namespace DlaAgent
             {
                 return;
             }
-            AgentTrace.Mark("settle-begin " + name);
             bool got = Settled.Wait(SettleMs);
-            AgentTrace.Mark("settle-end got=" + got);
             // A heap dump of the in-run thread ends the listener (Suspend) without the gate this record holds: a
             // listener ended or replaced during the wait drops the marker's event, and that says nothing about how
             // late the runtime hands events over.

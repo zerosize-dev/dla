@@ -153,10 +153,8 @@ namespace DlaAgent
                     IsBackground = true,
                     Name = "dla-capture-ready",
                 };
-                AgentTrace.Mark("ready-begin");
                 ready.Start();
                 ready.Join(5000);
-                AgentTrace.Mark("ready-end");
             }
             catch (Exception)
             {
@@ -187,8 +185,6 @@ namespace DlaAgent
             }
             // No new round starts.
             InDone.Set();
-            AgentTrace.Mark("stop-in-run");
-            AgentTrace.Flush();
             Thread? t = inThread;
             if (t == null)
             {
@@ -368,7 +364,6 @@ namespace DlaAgent
                         }
                     }
                 }
-                AgentTrace.Mark("lead-end reached=" + reached);
                 if (Draining)
                 {
                     return;
@@ -376,7 +371,6 @@ namespace DlaAgent
                 if (!reached)
                 {
                     DiagIpc.Preconnect(at - 2, () => InDone.IsSet || Draining);
-                    AgentTrace.Mark("preconnect-end");
                 }
             }
             if (heapRound && !Draining)
@@ -385,7 +379,6 @@ namespace DlaAgent
                 // run is still short of the bytes, not after they were reached. Nothing is held yet in the first round, so
                 // it is the check the request itself would make.
                 string? diskSkip = DiskSkip(d, 0);
-                AgentTrace.Mark("disk-end skip=" + (diskSkip != null));
                 if (diskSkip != null)
                 {
                     heapFailures++;
@@ -414,7 +407,6 @@ namespace DlaAgent
                 // The collection gate is waited for from the time the bytes were reached, not from the clock time.
                 bytesReachedMs = Dump.ElapsedMs;
                 askedAt = Math.Max(at, bytesReachedMs);
-                AgentTrace.Mark("bytes-reached");
             }
             else
             {
@@ -428,7 +420,6 @@ namespace DlaAgent
                         return;
                     }
                 }
-                AgentTrace.Mark("clock-reached");
             }
             if (Draining)
             {
@@ -437,8 +428,6 @@ namespace DlaAgent
             if (heapRound)
             {
                 InRunHeap(d, true, (long)Math.Ceiling(askedAt), true);
-                AgentTrace.Mark("heap-done");
-                AgentTrace.Flush();
             }
             if (Kinds.Contains("histogram") && !Draining && !InStopped())
             {
@@ -585,9 +574,7 @@ namespace DlaAgent
                     // gate only around a collection, so the wait is short; it is bounded all the same: when
                     // the gate is not free by GateWaitMs after the asked time, or the exit began, the request
                     // is sent without it (a request that is late costs more than a dump that may be unreadable).
-                    AgentTrace.Mark("gate-wait asked=" + askedAtMs);
                     bool gate = EnterGate(askedAtMs + GateWaitMs);
-                    AgentTrace.Mark("gate=" + gate);
                     if (!gate && (Draining || InStopped()))
                     {
                         return false;
@@ -602,13 +589,11 @@ namespace DlaAgent
                     try
                     {
                         bool region = gate && QuietGc();
-                        AgentTrace.Mark("quiet=" + region);
                         try
                         {
                             // The bytes are read when the request goes out, after the wait for the gate.
                             allocAtRequest = Allocated();
                             why = DiagIpc.WriteHeapDump(dump, out requested);
-                            AgentTrace.Mark("written requested=" + requested.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) + " why=" + (why ?? "-"));
                         }
                         finally
                         {
