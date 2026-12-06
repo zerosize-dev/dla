@@ -2384,6 +2384,70 @@ fn capture_env(run_ms: f64, allocated: Option<f64>) -> Vec<(&'static str, String
     env
 }
 
+/// The part of the calibration run's work and time at which the rerun of a point asks for its
+/// in-run heap dump, when the first dump was frozen after `Main` returned.
+const RETRY_AT_FRACTION: f64 = 0.1;
+
+/// What the capture note of a point whose in-run heap dump froze after `Main` returned says
+/// about the dump.
+#[derive(Debug, PartialEq)]
+struct AfterMain {
+    /// The time the dump was requested at (ms into the run), when the note's role says it.
+    requested_ms: Option<u64>,
+    /// Bytes the process had allocated before `Main` started.
+    alloc_start: Option<u64>,
+}
+
+/// Reads the heap capture note of the measured record of `file`: `Some` when the agent marked
+/// the in-run dump as frozen after `Main` returned (`after_main`).
+fn retry_after_main(
+    file: &dumps::DumpFile,
+    runtime: dla_core::runtime::Runtime,
+    n: u64,
+) -> Option<AfterMain> {
+    let sel = dumps::select_measured(file, runtime, Some(n))?;
+    let note = sel
+        .rec
+        .dump
+        .captures
+        .as_ref()?
+        .iter()
+        .find(|c| c.kind.as_deref() == Some("heap") && c.after_main == Some(true))?;
+    let requested_ms = note.role.as_deref().and_then(|r| {
+        let rest = r.split("requested in the run at ").nth(1)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    });
+    Some(AfterMain {
+        requested_ms,
+        alloc_start: note.alloc_start,
+    })
+}
+
+/// The environment of the rerun of a point whose in-run heap dump froze after `Main` returned:
+/// the dump is asked for at a tenth of the calibration run's work (counted from the bytes
+/// allocated before `Main` started, when the note has them) and of its time.
+fn retry_env(run_ms: f64, allocated: f64, alloc_start: Option<u64>) -> Vec<(&'static str, String)> {
+    let at_ms = ((RETRY_AT_FRACTION * run_ms).round() as u64).max(1);
+    let mut env = vec![(dla_core::harness::ENV_CAPTURE_AT_MS, at_ms.to_string())];
+    let start = alloc_start.map(|s| s as f64).filter(|s| allocated > *s);
+    let at = match start {
+        Some(s) => s + RETRY_AT_FRACTION * (allocated - s),
+        None => RETRY_AT_FRACTION * allocated,
+    };
+    env.push((
+        dla_core::harness::ENV_CAPTURE_AT_ALLOC,
+        (at.round() as u64).max(1).to_string(),
+    ));
+    if allocated.is_finite() && allocated >= 0.5 {
+        env.push((
+            dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+            (allocated.round() as u64).to_string(),
+        ));
+    }
+    env
+}
+
 /// Seconds the calibration runs of the heavy points `ks` add, estimated as one more run of each.
 fn calibration_extra(
     manifest: &HarnessManifest,
@@ -2487,9 +2551,15 @@ fn run_command_mode(
         let mut env_extra: Vec<(&str, String)> = Vec::new();
         let mut timeout = timeout;
         let mut capped = capped;
+        // The calibration run's length and allocated bytes, for the rerun of a point whose
+        // dump froze after Main returned.
+        let mut cal_run: Option<(f64, f64)> = None;
         if pe.calibrates() {
             let cal = calibrate(ctx, &pe, paths, timeout)?;
             let (run_ms, failure, cal_secs) = (cal.run_ms, cal.failure, cal.secs);
+            if let (Some(ms), Some(b)) = (run_ms, cal.allocated) {
+                cal_run = Some((ms, b));
+            }
             match (run_ms, failure) {
                 (Some(ms), _) => {
                     env_extra.extend(capture_env(ms, cal.allocated));
@@ -2515,14 +2585,51 @@ fn run_command_mode(
                 (timeout, capped) = a.cap(base_timeout);
             }
         }
-        let spec = pe.exec_spec(timeout, &command, &env_extra);
-        let res = exec(ctx, &spec)?;
+        let mut spec = pe.exec_spec(timeout, &command, &env_extra);
+        let mut res = exec(ctx, &spec)?;
         run.processes += 1;
+        let mut early_file = dumps::read_dumps(&dump);
+        // A heap dump that was requested while Main ran but frozen after it returned cannot
+        // see what Main's locals held: run the point once more with the dump asked for earlier.
+        if res.code == Some(0)
+            && !res.timed_out
+            && res.spawn_error.is_none()
+            && let Some((cal_ms, cal_bytes)) = cal_run
+            && let Some(am) = retry_after_main(&early_file, manifest.runtime, n)
+        {
+            // The first run's log is kept apart: the rerun writes the log of the same label.
+            let first_log = spec.log.with_file_name(format!("{label}-first.log"));
+            if fs::rename(&spec.log, &first_log).is_ok() {
+                run.logs.push(paths.rel(ctx, &first_log));
+                run.scan_logs.push((label.clone(), first_log));
+            } else {
+                run.logs.push(paths.rel(ctx, &spec.log));
+                run.scan_logs.push((label.clone(), spec.log.clone()));
+            }
+            if let Some(a) = allow {
+                spent += res.wall_ms as f64 / 1000.0;
+                (timeout, capped) = a.cap(base_timeout);
+            }
+            let at = am
+                .requested_ms
+                .map_or_else(|| capture_at_ms(cal_ms).to_string(), |ms| ms.to_string());
+            run.limitations.push(format!(
+                "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point ran again with the dump requested at {:.0}% of its work",
+                RETRY_AT_FRACTION * 100.0
+            ));
+            let retry = retry_env(cal_ms, cal_bytes, am.alloc_start);
+            let _ = fs::remove_file(&dump);
+            clear_phase(&dump);
+            clear_stale_capture_files(paths, &label, capturing);
+            spec = pe.exec_spec(timeout, &command, &retry);
+            res = exec(ctx, &spec)?;
+            run.processes += 1;
+            early_file = dumps::read_dumps(&dump);
+        }
         let log_rel = paths.rel(ctx, &spec.log);
         run.logs.push(log_rel.clone());
         run.scan_logs.push((label.clone(), spec.log.clone()));
         run.exits.push((label.clone(), res.code));
-        let early_file = dumps::read_dumps(&dump);
         if capturing {
             let pid =
                 dumps::select_measured(&early_file, manifest.runtime, Some(n)).and_then(|s| s.pid);
@@ -5985,6 +6092,83 @@ mod tests {
                 dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
                 "3419668".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn the_retry_asks_for_the_dump_at_a_tenth_of_the_work_past_the_start_bytes() {
+        let env = super::retry_env(400.0, 5_000_000.0, Some(1_000_000));
+        assert_eq!(
+            env,
+            vec![
+                ("DLA_CAPTURE_AT_MS", "40".to_owned()),
+                ("DLA_CAPTURE_AT_ALLOC", "1400000".to_owned()),
+                ("DLA_CAPTURE_CAL_ALLOC", "5000000".to_owned())
+            ]
+        );
+        // No start bytes in the note: a tenth of the whole.
+        let env = super::retry_env(400.0, 5_000_000.0, None);
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        // Start bytes at or past the calibration bytes: a tenth of the whole too.
+        let env = super::retry_env(400.0, 5_000_000.0, Some(5_000_000));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        let env = super::retry_env(400.0, 5_000_000.0, Some(9_000_000));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        // The time is at least 1 ms.
+        let env = super::retry_env(3.0, 5_000_000.0, None);
+        assert_eq!(env[0], ("DLA_CAPTURE_AT_MS", "1".to_owned()));
+    }
+
+    fn heap_note_file(note: serde_json::Value) -> crate::harness::dumps::DumpFile {
+        let rec = serde_json::json!({
+            "dla_harness": 1, "phase": "exit", "runtime": "dotnet", "pid": 7,
+            "captures": [{"kind": "heap", "file": "dotnet-1.heap.json", "ms": 30}],
+        });
+        let mut rec = rec;
+        rec["captures"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(note.as_object().unwrap().clone());
+        let mut file = crate::harness::dumps::DumpFile::default();
+        file.records
+            .push(parse_record(&rec.to_string()).expect("a record"));
+        file
+    }
+
+    #[test]
+    fn a_point_is_run_again_only_when_its_heap_note_says_the_dump_froze_after_main() {
+        use dla_core::runtime::Runtime;
+        let file = heap_note_file(serde_json::json!({
+            "role": "heap graph, requested in the run at 31 ms but frozen after Main returned (an exit dump)",
+            "after_main": true, "alloc_start": 650000, "alloc_cal": 4000000,
+        }));
+        assert_eq!(
+            super::retry_after_main(&file, Runtime::Dotnet, 100),
+            Some(super::AfterMain {
+                requested_ms: Some(31),
+                alloc_start: Some(650_000)
+            })
+        );
+        let file = heap_note_file(serde_json::json!({"after_main": true}));
+        assert_eq!(
+            super::retry_after_main(&file, Runtime::Dotnet, 100),
+            Some(super::AfterMain {
+                requested_ms: None,
+                alloc_start: None
+            })
+        );
+        let file =
+            heap_note_file(serde_json::json!({"role": "heap graph, taken in the run at 31 ms"}));
+        assert_eq!(super::retry_after_main(&file, Runtime::Dotnet, 100), None);
+        let file = heap_note_file(serde_json::json!({"after_main": false}));
+        assert_eq!(super::retry_after_main(&file, Runtime::Dotnet, 100), None);
+        assert_eq!(
+            super::retry_after_main(
+                &crate::harness::dumps::DumpFile::default(),
+                Runtime::Dotnet,
+                100
+            ),
+            None
         );
     }
 

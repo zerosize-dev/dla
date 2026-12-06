@@ -320,6 +320,13 @@
       "description": "One file an agent wrote next to a dump record (`DLA_CAPTURE`).",
       "type": "object",
       "properties": {
+        "after_main": {
+          "description": ".NET heap capture: the dump was requested while `Main` ran but frozen after `Main`\nreturned (an exit dump). Written only when true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "alloc_cal": {
           "description": ".NET heap capture: bytes the calibration run allocated (`DLA_CAPTURE_CAL_ALLOC`).",
           "type": [

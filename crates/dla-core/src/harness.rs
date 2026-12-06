@@ -2161,6 +2161,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_heap_capture_note_reads_after_main_and_leaves_it_out_when_absent() {
+        let c: DumpCapture =
+            serde_json::from_value(json!({"kind": "heap", "after_main": true})).unwrap();
+        assert_eq!(c.after_main, Some(true));
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            json!({"kind": "heap", "after_main": true})
+        );
+        let c: DumpCapture = serde_json::from_value(json!({"kind": "heap"})).unwrap();
+        assert_eq!(c.after_main, None);
+        assert_eq!(serde_json::to_value(&c).unwrap(), json!({"kind": "heap"}));
+    }
+
+    #[test]
     fn the_python_no_instance_cause_is_a_driver_fix_that_never_names_dla_track() {
         let go = ProbeTarget::GoField {
             package_dir: "pkg".into(),
