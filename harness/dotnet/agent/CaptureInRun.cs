@@ -399,10 +399,16 @@ namespace DlaAgent
             }
             else
             {
-                double wait = at - Dump.ElapsedMs;
-                if (wait > 0 && InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+                // A timed wait is measured on the runtime's coarse tick count (4 ms steps on Linux), so it can end a few
+                // milliseconds before the time asked for; the request is made ready before Main and goes out at once, so
+                // it would go out early. What is left is waited for again.
+                double wait;
+                while ((wait = at - Dump.ElapsedMs) > 0)
                 {
-                    return;
+                    if (InDone.Wait((int)Math.Min(int.MaxValue, Math.Ceiling(wait))))
+                    {
+                        return;
+                    }
                 }
             }
             if (Draining)
