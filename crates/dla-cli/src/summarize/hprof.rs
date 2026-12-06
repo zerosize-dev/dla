@@ -96,6 +96,9 @@ pub(super) struct Reader {
     pub runtime: Runtime,
     /// Reads one input.
     pub load: fn(&Input, &Options) -> Res<HeapSummary>,
+    /// Whether dumps that record how they were taken are compared only with dumps taken the
+    /// same way (see [`leave_exit_dumps_out`]). Only the ClrMD reader sets it.
+    pub same_way: bool,
 }
 
 fn load_hprof(i: &Input, opts: &Options) -> Res<HeapSummary> {
@@ -106,6 +109,7 @@ const HPROF_READER: Reader = Reader {
     tool: "dla-hprof",
     runtime: Runtime::Jvm,
     load: load_hprof,
+    same_way: false,
 };
 
 const SUPPORTED_SHORT: &str =
@@ -127,6 +131,56 @@ struct Dump {
     summary_file: String,
     /// The iteration count `n` of the point, for a per-point series (separate processes).
     x: Option<f64>,
+}
+
+/// A dump the series did not use, and the plain reason.
+struct LeftOut {
+    file: String,
+    sha256: String,
+    line: String,
+}
+
+/// Leaves the exit dumps out of a series that holds at least `rule::MIN_DUMPS` dumps taken in
+/// the run. An exit dump is taken after Main returned, so it cannot see what Main's locals
+/// held; comparing it with dumps taken while Main ran tests the capture method, not the
+/// program. Leaving dumps out can only remove evidence: it cannot make a holder grow that does
+/// not grow across the dumps taken in the run. A dump with no record of how it was taken is
+/// kept, and so is every dump when fewer than `rule::MIN_DUMPS` were taken in the run.
+fn leave_exit_dumps_out(dumps: &mut Vec<Dump>) -> Vec<LeftOut> {
+    let in_run = |d: &Dump| {
+        d.summary
+            .header
+            .taken
+            .as_deref()
+            .is_some_and(|t| t.starts_with("in-run"))
+    };
+    let is_exit = |d: &Dump| d.summary.header.taken.as_deref() == Some("exit");
+    let n_in_run = dumps.iter().filter(|d| in_run(d)).count();
+    if n_in_run < rule::MIN_DUMPS || !dumps.iter().any(is_exit) {
+        return Vec::new();
+    }
+    let mut left = Vec::new();
+    let mut kept = Vec::new();
+    for (i, d) in std::mem::take(dumps).into_iter().enumerate() {
+        if is_exit(&d) {
+            let x = match d.x {
+                Some(x) => format!("{x}"),
+                None => (i + 1).to_string(),
+            };
+            left.push(LeftOut {
+                line: format!(
+                    "{} (x={x}) left out: an exit dump cannot see objects held by Main's locals, and {n_in_run} dumps of this series were taken while Main ran",
+                    short_path(&d.rel)
+                ),
+                file: short_path(&d.rel),
+                sha256: d.sha256,
+            });
+        } else {
+            kept.push(d);
+        }
+    }
+    *dumps = kept;
+    left
 }
 
 fn fail(code: &str, message: String, missing: &str, fix: &str) -> Failure {
@@ -509,6 +563,11 @@ pub(super) fn heap_graph(
             )
         })?;
     }
+    let left_out_dumps = if reader.same_way {
+        leave_exit_dumps_out(&mut dumps)
+    } else {
+        Vec::new()
+    };
     let mut ledger_ref = ctx.ledger()?;
     let ledger: &mut Ledger = &mut ledger_ref;
     // The finding the discriminator binds to, resolved before anything is written.
@@ -603,6 +662,12 @@ pub(super) fn heap_graph(
     out.insert("summaries".into(), json!(tc.pointer("summaries/")));
     out.insert("dumps".into(), json!(dump_json));
     out.insert("redaction".into(), json!(ctx.redactor.mode()));
+    if !left_out_dumps.is_empty() {
+        out.insert(
+            "dumps_left_out".into(),
+            json!(left_out_dumps.iter().map(|l| &l.line).collect::<Vec<_>>()),
+        );
+    }
     let via = dumps
         .last()
         .map(|d| via_json(&d.summary, OUTPUT_VIA))
@@ -636,6 +701,7 @@ pub(super) fn heap_graph(
         &mut out,
         &mut recorded,
         &mut cands,
+        &left_out_dumps,
     )?;
     Ok(AdapterOut {
         evidence: recorded,
@@ -782,6 +848,7 @@ fn series_part(
     out: &mut Map<String, Value>,
     recorded: &mut Vec<Recorded>,
     cands: &mut Vec<CandidateRow>,
+    left_out_dumps: &[LeftOut],
 ) -> Res<emit::RawRef> {
     let tc = ctx.tc;
     let n = dumps.len();
@@ -1009,6 +1076,19 @@ fn series_part(
     let mut source = SeriesSource::new(SeriesSourceKind::Dump);
     source.command = Some("dla summarize heap-graph".into());
     source.harness = ctx.capture_harness().map(str::to_owned);
+    let mut series_limits: Vec<String> = match &per_point {
+        Some(xs) => vec![
+            format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs)),
+            "retained bytes are approximate (see the dump summaries); t_ms is not recorded".into(),
+            "holders absent from a dump's 200 largest have no figure at that point".into(),
+        ],
+        None => vec![
+            "x is the dump number in header-timestamp order; t_ms is the header timestamp difference from the first dump".into(),
+            "each point comes from a separate heap dump of one process; retained bytes are approximate (see the dump summaries)".into(),
+            "holders absent from a dump's 200 largest have no figure at that point".into(),
+        ],
+    };
+    series_limits.extend(left_out_dumps.iter().map(|l| l.line.clone()));
     let series = SeriesFile {
         schema_version: 1,
         id: id.clone(),
@@ -1022,18 +1102,7 @@ fn series_part(
         columns,
         points,
         events: Vec::new(),
-        limitations: match &per_point {
-            Some(xs) => vec![
-                format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs)),
-                "retained bytes are approximate (see the dump summaries); t_ms is not recorded".into(),
-                "holders absent from a dump's 200 largest have no figure at that point".into(),
-            ],
-            None => vec![
-                "x is the dump number in header-timestamp order; t_ms is the header timestamp difference from the first dump".into(),
-                "each point comes from a separate heap dump of one process; retained bytes are approximate (see the dump summaries)".into(),
-                "holders absent from a dump's 200 largest have no figure at that point".into(),
-            ],
-        },
+        limitations: series_limits,
     };
     series.save(&tc.run_dir)?;
 
@@ -1120,6 +1189,16 @@ fn series_part(
         base["series_kind"] = json!("per-point");
         base["n_values"] = json!(xs);
     }
+    if !left_out_dumps.is_empty() {
+        base["used"] = json!(dumps.iter().map(|d| short_path(&d.rel)).collect::<Vec<_>>());
+        base["left_out_dumps"] = json!(left_out_dumps.iter().map(|l| &l.line).collect::<Vec<_>>());
+        base["left_out_digests"] = json!(
+            left_out_dumps
+                .iter()
+                .map(|l| json!({"file": l.file, "sha256": l.sha256}))
+                .collect::<Vec<_>>()
+        );
+    }
     let (result, kept) = growth::fit_passed(base, rows, passed.len());
     let shown: Vec<usize> = order.iter().take(kept).copied().collect();
     let series_rel = format!("series/{id}.json");
@@ -1148,7 +1227,14 @@ fn series_part(
             None => "the dumps are assumed to come from one process (checked: HPROF version, identifier size, timestamps, class set)".into(),
         },
     ];
-    let dump_shas: Vec<&str> = dumps.iter().map(|d| d.sha256.as_str()).collect();
+    spec.limitations
+        .extend(left_out_dumps.iter().map(|l| l.line.clone()));
+    // The record names the digest of every input it read, the dumps left out included.
+    let dump_shas: Vec<&str> = dumps
+        .iter()
+        .map(|d| d.sha256.as_str())
+        .chain(left_out_dumps.iter().map(|l| l.sha256.as_str()))
+        .collect();
     let signal = Signal::new(
         reader.tool,
         tool_class::DUMP_PARSER,

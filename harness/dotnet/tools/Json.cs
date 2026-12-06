@@ -32,6 +32,10 @@ namespace DlaDotnetTools
         public string Version { get; set; } = "dotnet-clrmd";
         public int IdSize { get; set; } = 8;
         public long TimestampMs { get; set; }
+        /// <summary>How the dump was taken: "in-run:&lt;ms&gt;" (requested while Main ran, at that time on the agent's
+        /// clock), "exit" (the agent's exit capture) or "attach" (a running process). Absent when the caller said
+        /// nothing.</summary>
+        public string? Taken { get; set; }
     }
 
     public sealed class Counts

@@ -471,7 +471,13 @@ pub(crate) fn run(
             let t1 = Instant::now();
             let h = call(
                 host,
-                &[&helper.display().to_string(), "heap", &d],
+                &[
+                    &helper.display().to_string(),
+                    "heap",
+                    &d,
+                    "--taken",
+                    "attach",
+                ],
                 Duration::from_secs(900),
                 "helper heap",
             );

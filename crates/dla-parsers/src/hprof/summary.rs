@@ -20,6 +20,11 @@ pub struct HeaderInfo {
     pub id_size: u32,
     /// Dump time, milliseconds since the epoch.
     pub timestamp_ms: u64,
+    /// How a .NET dump was taken: `in-run:<ms>` (requested while Main ran, at that time on the
+    /// agent's clock), `exit` (the agent's exit capture) or `attach` (a running process). Absent
+    /// for other runtimes and for summaries of an older helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<String>,
 }
 
 /// Object and structure counts.

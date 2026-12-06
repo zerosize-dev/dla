@@ -403,6 +403,7 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
             string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
             Assert.Contains("\"holders\"", File.ReadAllText(file));
+            Assert.Contains("\"taken\":\"exit\"", File.ReadAllText(file));
             Assert.Empty(Directory.GetFiles(capDir, "*.tmp", SearchOption.AllDirectories));
         }
 
@@ -481,6 +482,7 @@ namespace DlaDotnet.Tests
             // The list is held by a local of Main: only the via holder of the in-run dump names its field.
             string file = Directory.GetFiles(capDir, "dotnet-1.heap.json", SearchOption.AllDirectories).Single();
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
+            Assert.Matches(new Regex(@"^in-run:\d+$"), doc.RootElement.GetProperty("header").GetProperty("taken").GetString()!);
             JsonElement via = doc.RootElement.GetProperty("via_holders").EnumerateArray().Single(v => v.GetProperty("key").GetString() == "field:Bag.Items");
             Assert.True(via.GetProperty("retained").GetInt64() > 1_000_000, via.ToString());
             Assert.Contains("Bag.Items", string.Join(" | ", via.GetProperty("path").EnumerateArray().Select(x => x.GetString())));

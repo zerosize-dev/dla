@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -278,7 +279,9 @@ namespace DlaAgent
                 {
                     return Failed("heap", file, sw, (direct != null ? "createdump " : "dotnet-dump collect ") + Describe(c), dumpBytes);
                 }
-                Exec h = Run("dotnet", new[] { helper, "heap", dump }, outTmp);
+                // A checkpoint dump is taken of the running process; the exit capture after Main returned.
+                string taken = checkpoint ? "in-run:" + Math.Round(Dump.ElapsedMs).ToString(CultureInfo.InvariantCulture) : "exit";
+                Exec h = Run("dotnet", new[] { helper, "heap", dump, "--taken", taken }, outTmp);
                 if (h.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
                 {
                     return Failed("heap", file, sw, "helper heap " + Describe(h), dumpBytes);

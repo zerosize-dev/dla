@@ -623,7 +623,7 @@ namespace DlaAgent
                 {
                     HeldDump h = held[i];
                     string outTmp = Path.Combine(d, file + ".tmp" + i);
-                    Exec r = Run("dotnet", new[] { helper, "heap", h.Path }, outTmp);
+                    Exec r = Run("dotnet", new[] { helper, "heap", h.Path, "--taken", "in-run:" + Ms0(h.Ms) }, outTmp);
                     if (r.Code != 0 || !File.Exists(outTmp) || new FileInfo(outTmp).Length == 0)
                     {
                         chosenWhy ??= "helper heap " + Describe(r);

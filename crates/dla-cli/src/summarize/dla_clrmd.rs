@@ -56,6 +56,7 @@ const READER: Reader = Reader {
     tool: "dla-clrmd",
     runtime: Runtime::Dotnet,
     load,
+    same_way: true,
 };
 
 fn bad(i: &Input, why: String) -> Failure {

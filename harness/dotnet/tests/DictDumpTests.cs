@@ -67,12 +67,13 @@ namespace DlaDotnet.Tests
 
                 var stdout = new MemoryStream();
                 var stderr = new StringWriter();
-                int code = Program.Run(new[] { "heap", dump }, stdout, stderr);
+                int code = Program.Run(new[] { "heap", dump, "--taken", "in-run:42" }, stdout, stderr);
                 Assert.True(code == 0, "heap failed: " + stderr);
                 File.Delete(dump);
                 File.WriteAllText(stopFile, "stop");
 
                 using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(stdout.ToArray()));
+                Assert.Equal("in-run:42", doc.RootElement.GetProperty("header").GetProperty("taken").GetString());
                 var counts = doc.RootElement.GetProperty("counts");
                 long reachable = counts.GetProperty("reachable").GetInt64();
                 // 20000 keys and 20000 values hang off the dictionary, so at least 40000 objects.

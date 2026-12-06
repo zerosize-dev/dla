@@ -42,8 +42,25 @@ namespace DlaDotnetTools
         /// <summary>A type of the runtime's own libraries.</summary>
         private static bool IsRuntimeType(string owner) => Within(owner, "System") || Within(owner, "Microsoft") || Within(owner, "Internal") || Within(owner, "Interop");
 
+        /// <summary>Checks the value of --taken: "exit", "attach" or "in-run:" and the request time in whole ms.</summary>
+        public static string? ParseTaken(string? taken)
+        {
+            if (taken == null || taken == "exit" || taken == "attach")
+            {
+                return taken;
+            }
+            const string prefix = "in-run:";
+            if (taken.StartsWith(prefix, StringComparison.Ordinal)
+                && long.TryParse(taken.AsSpan(prefix.Length), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+            {
+                return taken;
+            }
+            throw new UsageException("--taken needs exit, attach or in-run:<ms>");
+        }
+
         public static byte[] Run(Options o)
         {
+            string? taken = ParseTaken(o.Get("--taken"));
             int topClasses = o.GetInt("--top", TopClasses, 1);
             int maxObjects = o.GetInt("--max-objects", DefaultMaxObjects, 1);
             string dump = o.File;
@@ -54,6 +71,7 @@ namespace DlaDotnetTools
             var total = Stopwatch.StartNew();
             var summary = new HeapSummary();
             summary.Header.TimestampMs = new DateTimeOffset(File.GetLastWriteTimeUtc(dump)).ToUnixTimeMilliseconds();
+            summary.Header.Taken = taken;
             summary.Stats.FileBytes = new FileInfo(dump).Length;
 
             using DataTarget target = DataTarget.LoadDump(dump);

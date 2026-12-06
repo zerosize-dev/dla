@@ -123,6 +123,38 @@ namespace DlaDotnet.Tests
             Assert.Equal(expected, AllocCommand.FunctionOf(full));
         }
 
+        [Theory]
+        [InlineData("exit")]
+        [InlineData("attach")]
+        [InlineData("in-run:0")]
+        [InlineData("in-run:85")]
+        public void The_taken_record_is_kept_as_given(string taken)
+        {
+            Assert.Equal(taken, HeapCommand.ParseTaken(taken));
+            var summary = new HeapSummary();
+            summary.Header.Taken = HeapCommand.ParseTaken(taken);
+            using var doc = JsonDocument.Parse(Json.Write(summary));
+            Assert.Equal(taken, doc.RootElement.GetProperty("header").GetProperty("taken").GetString());
+        }
+
+        [Theory]
+        [InlineData("in-run:")]
+        [InlineData("in-run:x")]
+        [InlineData("in-run:-5")]
+        [InlineData("sometimes")]
+        public void A_taken_record_of_another_shape_is_a_usage_error(string taken)
+        {
+            Assert.Throws<UsageException>(() => HeapCommand.ParseTaken(taken));
+        }
+
+        [Fact]
+        public void No_taken_record_writes_no_taken_field()
+        {
+            Assert.Null(HeapCommand.ParseTaken(null));
+            using var doc = JsonDocument.Parse(Json.Write(new HeapSummary()));
+            Assert.False(doc.RootElement.GetProperty("header").TryGetProperty("taken", out _));
+        }
+
         [Fact]
         public void Heap_json_has_every_field_of_the_rust_struct()
         {

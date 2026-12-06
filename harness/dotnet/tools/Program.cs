@@ -8,7 +8,7 @@ namespace DlaDotnetTools
     public static class Program
     {
         public const string Usage =
-            "usage: DlaDotnetTools heap <dump> [--dac <path>] [--top N] [--max-objects M]\n"
+            "usage: DlaDotnetTools heap <dump> [--dac <path>] [--top N] [--max-objects M] [--taken exit|attach|in-run:<ms>]\n"
             + "       DlaDotnetTools alloc <nettrace> [--pdb-dir <dir>] [--top N]";
 
         public static int Main(string[] args)
@@ -40,7 +40,7 @@ namespace DlaDotnetTools
                 switch (args[0])
                 {
                     case "heap":
-                        json = HeapCommand.Run(Options.Parse(args, "--dac", "--top", "--max-objects"));
+                        json = HeapCommand.Run(Options.Parse(args, "--dac", "--top", "--max-objects", "--taken"));
                         break;
                     case "alloc":
                         json = AllocCommand.Run(Options.Parse(args, "--pdb-dir", "--top"));
