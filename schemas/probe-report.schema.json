@@ -19,6 +19,17 @@
         "$ref": "#/$defs/BuildProbe"
       }
     },
+    "dotnet": {
+      "description": "The .NET SDKs, runtimes, `global.json` and diagnostic tools (C# projects only).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DotnetProbe"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "go": {
       "description": "The Go toolchain and its goroutineleak capability (Go projects only).",
       "anyOf": [
@@ -218,6 +229,55 @@
         }
       ]
     },
+    "DotnetProbe": {
+      "description": "What the project's .NET toolchain offers DLA.",
+      "type": "object",
+      "properties": {
+        "global_json": {
+          "description": "The `global.json` that applies to the project, when there is one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GlobalJson"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notes": {
+          "description": "Facts the reader must know: a missing `dotnet`, a pin that nothing satisfies, a\n`.slnx` file an SDK 8 cannot read.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "runtimes": {
+          "description": "Installed runtimes (`dotnet --list-runtimes`: `Microsoft.NETCore.App 8.0.34`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sdks": {
+          "description": "Installed SDK versions (`dotnet --list-sdks`: `8.0.134`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools": {
+          "description": "The diagnostic tools DLA uses (`dotnet-gcdump`, `dotnet-counters`, `dotnet-dump`,\n`dotnet-trace`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToolStatus"
+          }
+        }
+      }
+    },
     "EmptiedRuntime": {
       "description": "A runtime whose whole code base is left out.",
       "type": "object",
@@ -302,6 +362,38 @@
         "kind",
         "managed",
         "native"
+      ]
+    },
+    "GlobalJson": {
+      "description": "What a `global.json` file asks of the .NET SDK, and whether an installed SDK answers it.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Project-relative path of the file (an absolute path when it lies above the project).",
+          "type": "string"
+        },
+        "resolves": {
+          "description": "False when no installed SDK satisfies the pin: every `dotnet` command then exits 155.",
+          "type": "boolean"
+        },
+        "roll_forward": {
+          "description": "The `sdk.rollForward` policy, when set (the default with a pin is `latestPatch`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sdk_version": {
+          "description": "The `sdk.version` it pins, when it pins one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "resolves"
       ]
     },
     "GoProbe": {
@@ -531,6 +623,11 @@
           "description": "C and C++.",
           "type": "string",
           "const": "native"
+        },
+        {
+          "description": "C# on .NET.",
+          "type": "string",
+          "const": "dotnet"
         }
       ]
     },
@@ -648,6 +745,38 @@
       "required": [
         "name",
         "runtime",
+        "available"
+      ]
+    },
+    "ToolStatus": {
+      "description": "One tool and whether it can be used.",
+      "type": "object",
+      "properties": {
+        "available": {
+          "description": "True when found.",
+          "type": "boolean"
+        },
+        "install_hint": {
+          "description": "The command that installs it, when missing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Tool name (`dotnet-gcdump`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "Full path, when found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
         "available"
       ]
     },

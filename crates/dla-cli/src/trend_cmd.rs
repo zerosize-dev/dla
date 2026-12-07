@@ -485,13 +485,23 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: TrendArgs) -> R
                 .any(|r| r.residual > r.threshold && r.open_item.is_none());
             !rows.is_empty() && (open_item || !orphan)
         });
-    let pytest_loop = main
+    // The language of a test loop that measured this series (a loop re-runs every test per
+    // alloc-test run, so a driver of its own for the line comes first).
+    let loop_lang = main
         .series
         .source
         .harness
         .as_deref()
         .and_then(|h| dla_core::HarnessManifest::load(&ctx.run_dir, h).ok())
-        .is_some_and(|m| m.is_pytest_loop());
+        .and_then(|m| {
+            if m.is_pytest_loop() {
+                Some("python")
+            } else if m.is_dotnet_loop() {
+                Some("dotnet")
+            } else {
+                None
+            }
+        });
     let next = suggestions(
         &ledger,
         has_gap_row,
@@ -501,7 +511,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: TrendArgs) -> R
         keys.as_ref(),
         a.finding.as_ref(),
         &declared,
-        pytest_loop,
+        loop_lang,
     );
     let mut next = next;
     if let Some(entry) = missed_targets_entry(ctx, &main.series, &target_verdicts) {
@@ -825,6 +835,17 @@ fn detector_entry(
 fn test_loop_entry(ctx: &Ctx, series: &dla_core::SeriesFile) -> Option<String> {
     let h = series.source.run_harness()?;
     let m = dla_core::HarnessManifest::load(&ctx.run_dir, h).ok()?;
+    if m.runtime == dla_core::runtime::Runtime::Dotnet {
+        // The C# test loop is one step, not batches: named while it has not run.
+        let view = dla_core::RunView::load_for(&ctx.run_dir, ctx.worker.as_deref()).ok()?;
+        let step = dla_core::queue::queues(&view, ctx.worker.as_deref())
+            .into_iter()
+            .find(|q| q.runtime == "dotnet" && q.open())?
+            .dotnet_loop?;
+        return Some(format!(
+            "the project's own xUnit tests have not run in a loop: {step} (nothing to write)"
+        ));
+    }
     if m.runtime != dla_core::runtime::Runtime::Jvm {
         return None;
     }
@@ -1183,7 +1204,7 @@ fn suggestions(
     keys: Option<&Keys>,
     bound: Option<&FindingId>,
     declared: &[FindingId],
-    pytest_loop: bool,
+    loop_lang: Option<&str>,
 ) -> Vec<String> {
     let mut next: Vec<String> = Vec::new();
     let mut seen_roots: Vec<FindingId> = Vec::new();
@@ -1226,10 +1247,10 @@ fn suggestions(
                     next.push(format!("dla ledger test {root} --evidence {harness}"));
                 }
                 if let Some(h) = series.source.run_harness() {
-                    if pytest_loop {
+                    if let Some(lang) = loop_lang {
                         // An alloc-test on the loop re-runs the whole test suite per run.
                         next.push(format!(
-                            "dla harness gen --lang python --driver --probe {root}   # a small driver of its own for the line: a unit that calls the function of that line; a run takes seconds, where an alloc-test on {h} re-runs the whole test suite per run (minutes)"
+                            "dla harness gen --lang {lang} --driver --probe {root}   # a small driver of its own for the line: a unit that calls the function of that line; a run takes seconds, where an alloc-test on {h} re-runs the whole test suite per run (minutes)"
                         ));
                         next.push(format!(
                             "dla harness run <H>, dla trend <S>, then dla alloc-test <H> --finding {root}   # on the harness just made"

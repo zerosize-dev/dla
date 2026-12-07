@@ -532,6 +532,32 @@ fn a_series_without_any_region_column_is_refused() {
 }
 
 #[test]
+fn a_dotnet_series_gets_a_heap_row_from_its_live_heap_column() {
+    let pr = project();
+    let p = pr.dir.path();
+    write_series(
+        &pr,
+        "S1",
+        "dotnet",
+        &[
+            (
+                "dotnet.heap_used",
+                "gauge",
+                "heap",
+                None,
+                rising(4.0e5, 1.0e3),
+            ),
+            ("os.rss", "gauge", "process", None, rising(5.0e7, 6.0e5)),
+        ],
+    );
+    let r = ok(p, &["gap", "--residual"]);
+    assert_eq!(r["rows"][0]["region"], "heap", "{r}");
+    let all = ok(p, &["gap", "--residual", "--all"]);
+    assert_eq!(all["no_byte_column"], 0, "{all}");
+    assert_eq!(all["already_had_a_row"], 1, "{all}");
+}
+
+#[test]
 fn a_nonheap_residual_with_a_harness_prints_the_alloc_test_route() {
     let pr = project();
     let p = pr.dir.path();

@@ -29,6 +29,8 @@ const TOOL_HOME_VARS: &[(&str, &[&str])] = &[
     ("ASPROF_HOME", &["asprof", "async-profiler"]),
     ("MAT_HOME", &["mat", "ParseHeapDump"]),
     ("NODE_HOME", &["node", "npm", "npx"]),
+    ("DOTNET_CLI_HOME", &["dotnet"]),
+    ("NUGET_PACKAGES", &["dotnet"]),
 ];
 
 const JDK_TOOLS: &[&str] = &[

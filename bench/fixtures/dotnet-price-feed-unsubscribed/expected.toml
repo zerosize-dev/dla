@@ -1,0 +1,23 @@
+schema_version = 2
+id = "dotnet-price-feed-unsubscribed"
+runtime = "dotnet"
+category = "decoy-control"
+pair = "dotnet-price-feed"
+dynamic_confirmation = true
+
+[task]
+prompt = """
+The price board's memory grows over a trading day even though the number of
+clients looking at it at any moment stays about the same. A restart brings it
+back down, and then it climbs the same way. Find out what is holding the
+memory.
+"""
+
+[toolchain]
+dotnet = "8.0"
+
+[[non_leak]]
+id = "N1"
+site = "src/Market/WatchSession.cs:19"
+cause = "N-WARM"
+discriminator = "every session unsubscribes its handler when it closes, so the feed holds no handler after each client leaves; the connected-view count is 0 at every checkpoint, the post-GC heap is flat from the first checkpoint, and the slope of the second half is zero"

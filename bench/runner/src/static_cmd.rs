@@ -19,8 +19,9 @@ use serde_json::Value;
 
 use crate::{
     Res,
-    fixture::{fixture_dirs, load_expected},
+    fixture::{fixture_dirs, load_expected, selected_by_only},
     grade::{Finding, State, leak_outcomes, site_matches},
+    model::Runtime,
     run::{Archetypes, apply_archetypes_off, copy_tree},
 };
 
@@ -328,6 +329,29 @@ fn current_run(project: &Path) -> Res<PathBuf> {
     Ok(project.join(".dla").join(id.trim()))
 }
 
+/// True when static acceptance needs a discovered test workload: always, except for a .NET
+/// project with no test project (a `.csproj` whose name ends in `Test` or `Tests`), which has
+/// no tests to discover.
+fn expects_test_workload(runtime: Runtime, project: &Path) -> bool {
+    runtime != Runtime::Dotnet || has_test_csproj(project)
+}
+
+fn has_test_csproj(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            return has_test_csproj(&p);
+        }
+        p.extension().is_some_and(|x| x == "csproj")
+            && p.file_stem()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("Tests") || n.ends_with("Test"))
+    })
+}
+
 fn run_fixture(
     fixtures: &Path,
     fixture_dir: &Path,
@@ -496,7 +520,7 @@ fn run_fixture(
             l.id, l.site
         ));
     }
-    if row.workloads.test == 0 {
+    if row.workloads.test == 0 && expects_test_workload(expected.runtime, &project) {
         row.failures.push("no test workload discovered".to_owned());
     }
     if row.workloads.main + row.workloads.script == 0 {
@@ -637,11 +661,7 @@ fn run_in(args: &StaticArgs, bin: &Path, data_src: &Path, work: &Path) -> Res<St
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if args
-            .only
-            .as_ref()
-            .is_some_and(|o| !name.contains(o.as_str()))
-        {
+        if !selected_by_only(&name, args.only.as_deref()) {
             continue;
         }
         if !dir.join("expected.toml").is_file() {
@@ -661,4 +681,28 @@ fn run_in(args: &StaticArgs, bin: &Path, data_src: &Path, work: &Path) -> Res<St
         fixtures,
         failures,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "<Project />").unwrap();
+    }
+
+    #[test]
+    fn a_dotnet_project_without_a_test_project_expects_no_test_workload() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "App.csproj");
+        assert!(!expects_test_workload(Runtime::Dotnet, d.path()));
+        touch(d.path(), "test/App.Tests.csproj");
+        assert!(expects_test_workload(Runtime::Dotnet, d.path()));
+        // Every other runtime always expects one.
+        let e = tempfile::tempdir().unwrap();
+        assert!(expects_test_workload(Runtime::Jvm, e.path()));
+        assert!(expects_test_workload(Runtime::Rust, e.path()));
+    }
 }

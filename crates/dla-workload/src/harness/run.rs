@@ -332,6 +332,11 @@ fn harness_failed_fix(manifest: &HarnessManifest, logs: &str) -> String {
             "read the tail of the logs ({logs}); the pytest loop has no hooks to fill. The reason is the DLA-PYTEST line of the log. If the tests import the project from outside it, build or install the project in place (python3 -m pip install -e . , or python3 setup.py build_ext --inplace for extension modules) and run dla harness gen --lang python --pytest again (the scratch copy is made at generation); if they need a service that is not running (a database, a broker, a cache), start it and dla harness run {id}; if it cannot be started, record dla ledger resolve intake.workload --status unresolved --reason env_unavailable --remedy \"<what {id} needs>\" --runtime {rt} (that closes the queue of {rt} only). The other way on is a driver with hooks: dla harness gen --lang python --driver --next"
         );
     }
+    if manifest.is_dotnet_loop() {
+        return format!(
+            "read the tail of the logs ({logs}); the .NET test loop has no hooks to fill. The reason is the DLA-DOTNET line of the log. If the tests need a service that is not running (a database, a broker, a cache), start it and dla harness run {id}; if it cannot be started, record dla ledger resolve intake.workload --status unresolved --reason env_unavailable --remedy \"<what {id} needs>\" --runtime {rt} (that closes the queue of {rt} only). The other way on is a driver with hooks: dla harness gen --lang dotnet --driver --next"
+        );
+    }
     if manifest
         .tools
         .iter()
@@ -364,6 +369,17 @@ fn pytest_reason(logs: &[(String, PathBuf)]) -> Option<String> {
                     && !l.starts_with("DLA-PYTEST the test loop cut its rounds")
                     && !l.starts_with("DLA-PYTEST the time limit is short for a capture")
             })
+            .map(|l| clip(l, 600))
+    })
+}
+
+/// The reason line of a .NET test loop that stopped: the first `DLA-DOTNET` line of its log
+/// that is not the summary.
+fn dotnet_reason(logs: &[(String, PathBuf)]) -> Option<String> {
+    logs.iter().find_map(|(_, path)| {
+        let text = fs::read_to_string(path).ok()?;
+        text.lines()
+            .find(|l| l.starts_with("DLA-DOTNET ") && !l.starts_with("DLA-DOTNET summary"))
             .map(|l| clip(l, 600))
     })
 }
@@ -1048,12 +1064,29 @@ struct Paths {
     source: Option<String>,
     /// The run's consent allows raw values in captures (`DLA_RAW_VALUES` for a Python agent).
     raw_values: bool,
+    /// C#: the installed diagnostic tools (`DLA_DOTNET_TOOLS`) and the major version of the
+    /// newest installed runtime (which allocation keywords the trace asks for).
+    tools_dir: Option<PathBuf>,
+    dotnet_runtime_major: Option<u32>,
     /// Python: the lines whose executions the agent counts (`DLA_LINES`): the sites of the
     /// harness's targets, and what the run adds.
     lines: Vec<String>,
     /// The shared lock on `work/`, held for as long as the run reads or runs in it; `None` in
     /// tests that build a `Paths` by hand.
     _work_lock: Option<scratch::WorkGuard>,
+}
+
+/// The major version of the newest installed .NET runtime (`dotnet --list-runtimes`).
+fn newest_dotnet_runtime_major() -> Option<u32> {
+    let out = std::process::Command::new("dotnet")
+        .arg("--list-runtimes")
+        .output()
+        .ok()?;
+    dla_probe::dotnet_toolchain::parse_runtimes(&String::from_utf8_lossy(&out.stdout))
+        .iter()
+        .filter(|r| r.starts_with("Microsoft.NETCore.App "))
+        .filter_map(|r| r.split(' ').nth(1)?.split('.').next()?.parse::<u32>().ok())
+        .max()
 }
 
 impl Paths {
@@ -1099,10 +1132,13 @@ impl Paths {
         } else {
             Vec::new()
         };
+        let dotnet = manifest.runtime == dla_core::runtime::Runtime::Dotnet;
         Ok(Self {
             packages,
             source,
             raw_values,
+            tools_dir: dotnet.then(|| ctx.tools_dir()).flatten(),
+            dotnet_runtime_major: dotnet.then(newest_dotnet_runtime_major).flatten(),
             lines,
             out: hdir.join(OUT),
             logs: hdir.join(LOGS),
@@ -1577,6 +1613,13 @@ struct PointEnv<'a> {
 }
 
 impl PointEnv<'_> {
+    /// Whether this point is a .NET point that takes the in-run heap dump: it first runs once
+    /// without captures to learn how long its run is (see [`calibrate`]).
+    fn calibrates(&self) -> bool {
+        self.manifest.runtime == dla_core::runtime::Runtime::Dotnet
+            && self.capture.is_some_and(|(kinds, full)| full && kinds.heap)
+    }
+
     fn dump_path(&self) -> PathBuf {
         self.paths.out.join(&self.label).join("dump.jsonl")
     }
@@ -1654,6 +1697,25 @@ impl PointEnv<'_> {
                     self.capture_dir().to_string_lossy().into_owned(),
                 );
                 set(dla_core::harness::ENV_CAPTURE_DUMPS, self.dumps.to_string());
+                if m.runtime == dla_core::runtime::Runtime::Dotnet {
+                    // The agent runs the diagnostic tools from here; the runtime writes the
+                    // allocation trace itself when asked.
+                    if let Some(t) = &self.paths.tools_dir
+                        && let Ok(vars) = capture::dotnet_tools_env(t)
+                    {
+                        for (k, v) in vars {
+                            set(&k, v);
+                        }
+                    }
+                    if kinds.alloc {
+                        for (k, v) in capture::dotnet_eventpipe_env(
+                            &self.capture_dir(),
+                            self.paths.dotnet_runtime_major,
+                        ) {
+                            set(&k, v);
+                        }
+                    }
+                }
                 // The Python agent writes dict keys into its holder chains only with this switch.
                 if self.paths.raw_values && m.runtime == dla_core::runtime::Runtime::Python && heap
                 {
@@ -2188,6 +2250,225 @@ fn exit_note(label: &str, res: &ExecResult) -> Option<String> {
     }
 }
 
+/// What the calibration run of a .NET heap point found.
+struct Calibration {
+    /// Seconds the calibration process took.
+    secs: f64,
+    /// The length of the run in milliseconds on the agent's clock, when the run gave it.
+    run_ms: Option<f64>,
+    /// The bytes the run allocated (`dotnet.allocated_bytes` of its exit record), when it gave them.
+    allocated: Option<f64>,
+    /// Why there is no length.
+    failure: Option<String>,
+}
+
+/// Runs the point of `pe` once more with no capture: the same command and environment, its own
+/// dump file and log (label `<label>-cal`), never a point of the series. The length of that run
+/// (`in_run.end_ms` of its exit record) says when the capture run takes its in-run heap dump.
+fn calibrate(
+    ctx: &ToolCtx,
+    pe: &PointEnv<'_>,
+    paths: &Paths,
+    timeout: Duration,
+) -> Result<Calibration, Refusal> {
+    let label = format!("{}-cal", pe.label);
+    let cal = PointEnv {
+        manifest: pe.manifest,
+        paths,
+        label: label.clone(),
+        mode: pe.mode,
+        n: pe.n,
+        purge: None,
+        rounds: 0,
+        capture: None,
+        dumps: pe.dumps,
+    };
+    let dump = cal.dump_path();
+    if let Some(d) = dump.parent() {
+        fs::create_dir_all(d).map_err(|e| io_refusal(d, e))?;
+    }
+    let _ = fs::remove_file(&dump);
+    clear_phase(&dump);
+    let command = subst(
+        &pe.manifest.run.argv.join(" "),
+        &[("n", pe.n.to_string()), ("label", label.clone())],
+    );
+    let spec = cal.exec_spec(timeout, &command, &[]);
+    let res = exec(ctx, &spec)?;
+    let secs = res.wall_ms as f64 / 1000.0;
+    let log = paths.rel(ctx, &spec.log);
+    let failed = |why: String| Calibration {
+        secs,
+        run_ms: None,
+        allocated: None,
+        failure: Some(format!("{why} (log {log})")),
+    };
+    if let Some(e) = &res.spawn_error {
+        return Ok(failed(e.clone()));
+    }
+    if res.timed_out {
+        return Ok(failed(format!(
+            "it did not finish in {} s and was killed",
+            timeout.as_secs()
+        )));
+    }
+    if res.code != Some(0) {
+        return Ok(failed(
+            exit_note(&label, &res).unwrap_or_else(|| format!("{label} did not exit cleanly")),
+        ));
+    }
+    let file = dumps::read_dumps(&dump);
+    let chosen = dumps::select_measured(&file, pe.manifest.runtime, Some(pe.n));
+    let end = chosen
+        .as_ref()
+        .and_then(|s| s.rec.dump.in_run.as_ref().and_then(|i| i.end_ms))
+        .filter(|ms| ms.is_finite() && *ms > 0.0);
+    let allocated = chosen
+        .as_ref()
+        .and_then(|s| s.rec.value("dotnet.allocated_bytes"))
+        .filter(|b| b.is_finite() && *b > 0.0);
+    Ok(match end {
+        Some(ms) => Calibration {
+            secs,
+            run_ms: Some(ms),
+            allocated,
+            failure: None,
+        },
+        None => failed("its exit record has no in-run end time".to_owned()),
+    })
+}
+
+/// Whether point `k` of a command-mode series runs a calibration run first.
+fn calibrating_point(
+    manifest: &HarnessManifest,
+    opts: &RunOptions,
+    heavy: &std::collections::BTreeSet<u32>,
+    k: u32,
+) -> bool {
+    manifest.runtime == dla_core::runtime::Runtime::Dotnet
+        && opts.capture.heap
+        && heavy.contains(&k)
+}
+
+/// The `DLA_CAPTURE_AT_MS` of a point whose calibration run lasted `run_ms`.
+fn capture_at_ms(run_ms: f64) -> u64 {
+    ((dla_core::harness::CAPTURE_AT_FRACTION * run_ms).round() as u64).max(1)
+}
+
+/// The environment that sets when a point's in-run heap dump is taken. The time
+/// (`DLA_CAPTURE_AT_MS`) always goes: it times the connection to the runtime, and it is the
+/// whole rule when the calibration run gave no allocated bytes. With the bytes, the dump is
+/// taken by work done: `DLA_CAPTURE_AT_ALLOC` is the same fraction of what the calibration
+/// run allocated, so a run that is slower or faster than its calibration run is still frozen
+/// at the same share of its work.
+fn capture_env(run_ms: f64, allocated: Option<f64>) -> Vec<(&'static str, String)> {
+    let mut env = vec![(
+        dla_core::harness::ENV_CAPTURE_AT_MS,
+        capture_at_ms(run_ms).to_string(),
+    )];
+    if let Some(b) = allocated {
+        let at = (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64;
+        env.push((
+            dla_core::harness::ENV_CAPTURE_AT_ALLOC,
+            at.max(1).to_string(),
+        ));
+        // The calibration run's own bytes, so the agent's note says how far into its work the
+        // process was when the dump froze it.
+        if b.is_finite() && b >= 0.5 {
+            env.push((
+                dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+                (b.round() as u64).to_string(),
+            ));
+        }
+    }
+    env
+}
+
+/// The part of the calibration run's work and time at which the rerun of a point asks for its
+/// in-run heap dump, when the first dump was frozen after `Main` returned.
+const RETRY_AT_FRACTION: f64 = 0.1;
+
+/// What the capture note of a point whose in-run heap dump froze after `Main` returned says
+/// about the dump.
+#[derive(Debug, PartialEq)]
+struct AfterMain {
+    /// The time the dump was requested at (ms into the run), when the note's role says it.
+    requested_ms: Option<u64>,
+    /// Bytes the process had allocated before `Main` started.
+    alloc_start: Option<u64>,
+}
+
+/// Reads the heap capture note of the measured record of `file`: `Some` when the agent marked
+/// the in-run dump as frozen after `Main` returned (`after_main`).
+fn retry_after_main(
+    file: &dumps::DumpFile,
+    runtime: dla_core::runtime::Runtime,
+    n: u64,
+) -> Option<AfterMain> {
+    let sel = dumps::select_measured(file, runtime, Some(n))?;
+    let note = sel
+        .rec
+        .dump
+        .captures
+        .as_ref()?
+        .iter()
+        .find(|c| c.kind.as_deref() == Some("heap") && c.after_main == Some(true))?;
+    let requested_ms = note.role.as_deref().and_then(|r| {
+        let rest = r.split("requested in the run at ").nth(1)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    });
+    Some(AfterMain {
+        requested_ms,
+        alloc_start: note.alloc_start,
+    })
+}
+
+/// Whether the rerun of a point whose in-run heap dump froze after `Main` returned may run:
+/// at least twice the first run's length must be left before the deadline. `usable_secs` is
+/// read after the first run, so the clock has already counted it. With no deadline (`None`)
+/// it always may.
+fn retry_has_time(usable_secs: Option<f64>, first_run_secs: f64) -> bool {
+    usable_secs.is_none_or(|u| u >= 2.0 * first_run_secs)
+}
+
+/// The environment of the rerun of a point whose in-run heap dump froze after `Main` returned:
+/// the dump is asked for at a tenth of the calibration run's work (counted from the bytes
+/// allocated before `Main` started, when the note has them) and of its time.
+fn retry_env(run_ms: f64, allocated: f64, alloc_start: Option<u64>) -> Vec<(&'static str, String)> {
+    let at_ms = ((RETRY_AT_FRACTION * run_ms).round() as u64).max(1);
+    let mut env = vec![(dla_core::harness::ENV_CAPTURE_AT_MS, at_ms.to_string())];
+    let start = alloc_start.map(|s| s as f64).filter(|s| allocated > *s);
+    let at = match start {
+        Some(s) => s + RETRY_AT_FRACTION * (allocated - s),
+        None => RETRY_AT_FRACTION * allocated,
+    };
+    env.push((
+        dla_core::harness::ENV_CAPTURE_AT_ALLOC,
+        (at.round() as u64).max(1).to_string(),
+    ));
+    if allocated.is_finite() && allocated >= 0.5 {
+        env.push((
+            dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+            (allocated.round() as u64).to_string(),
+        ));
+    }
+    env
+}
+
+/// Seconds the calibration runs of the heavy points `ks` add, estimated as one more run of each.
+fn calibration_extra(
+    manifest: &HarnessManifest,
+    opts: &RunOptions,
+    heavy: &std::collections::BTreeSet<u32>,
+    pace: &Pace,
+    ks: impl Iterator<Item = u32>,
+) -> f64 {
+    ks.filter(|k| calibrating_point(manifest, opts, heavy, *k))
+        .map(|k| pace.predict(manifest.step.saturating_mul(u64::from(k)) as f64))
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_command_mode(
     ctx: &ToolCtx,
@@ -2207,18 +2488,20 @@ fn run_command_mode(
     let size = |k: u32| manifest.step.saturating_mul(u64::from(k)) as f64;
     // Known pace (an earlier series of this harness): refuse before the first point.
     let mut decided = !pace.is_empty();
+    let dumps = opts.capture_dumps.unwrap_or(capture::DEFAULT_DUMPS);
+    let heavy = capture::select_points(total, manifest.warmup, dumps);
     if let Some(a) = allow
         && !pace.is_empty()
     {
-        let estimate = pace.total((first..=total).map(size));
+        let estimate = pace.total((first..=total).map(size))
+            + calibration_extra(manifest, opts, &heavy, pace, first..=total);
         if estimate > a.usable() {
             return Err(too_long(ctx, manifest, opts, a, pace, 0.0, estimate, first));
         }
     }
     let mut kept_warm = 0;
     let capturing = capture_active(manifest, opts);
-    let dumps = opts.capture_dumps.unwrap_or(capture::DEFAULT_DUMPS);
-    let heavy = capture::select_points(total, manifest.warmup, dumps);
+    let base_timeout = timeout;
     for k in first..=total {
         let n = manifest.step.saturating_mul(u64::from(k));
         let label = format!("p{k}-{}", mode.as_str());
@@ -2226,7 +2509,13 @@ fn run_command_mode(
         let (timeout, capped) = match allow {
             Some(a) => {
                 let usable = a.usable();
-                let predicted = pace.predict(n as f64);
+                // A heavy .NET point runs twice: the calibration run, then the capture run.
+                let predicted = pace.predict(n as f64)
+                    * if calibrating_point(manifest, opts, &heavy, k) {
+                        2.0
+                    } else {
+                        1.0
+                    };
                 if usable < 1.0 || (!pace.is_empty() && predicted > usable) {
                     if run.processes == 0 {
                         return Err(a_nothing_left(ctx, manifest, a, predicted));
@@ -2265,14 +2554,99 @@ fn run_command_mode(
             &manifest.run.argv.join(" "),
             &[("n", n.to_string()), ("label", label.clone())],
         );
-        let spec = pe.exec_spec(timeout, &command, &[]);
-        let res = exec(ctx, &spec)?;
+        // A .NET heap point learns the length of its run first and takes its in-run heap dump
+        // at a fixed part of it (the harness's `DLA_CAPTURE_AT_MS`).
+        let mut env_extra: Vec<(&str, String)> = Vec::new();
+        let mut timeout = timeout;
+        let mut capped = capped;
+        // The calibration run's length and allocated bytes, for the rerun of a point whose
+        // dump froze after Main returned.
+        let mut cal_run: Option<(f64, f64)> = None;
+        if pe.calibrates() {
+            let cal = calibrate(ctx, &pe, paths, timeout)?;
+            let (run_ms, failure, cal_secs) = (cal.run_ms, cal.failure, cal.secs);
+            if let (Some(ms), Some(b)) = (run_ms, cal.allocated) {
+                cal_run = Some((ms, b));
+            }
+            match (run_ms, failure) {
+                (Some(ms), _) => {
+                    env_extra.extend(capture_env(ms, cal.allocated));
+                    let pct = dla_core::harness::CAPTURE_AT_FRACTION * 100.0;
+                    run.limitations.push(match cal.allocated {
+                        Some(b) => format!(
+                            "{label}: the in-run heap dump was set for when the run had allocated {} bytes, {pct:.0}% of the {b:.0} bytes the calibration run of this point allocated",
+                            (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64,
+                        ),
+                        None => format!(
+                            "{label}: the in-run heap dump was set for {} ms, {pct:.0}% of the {ms:.0} ms the calibration run of this point lasted (its exit record had no allocated bytes)",
+                            capture_at_ms(ms),
+                        ),
+                    });
+                }
+                (None, why) => run.limitations.push(format!(
+                    "{label}: the calibration run failed ({}); the in-run heap dump follows the agent's own schedule, which may fall after the run",
+                    why.unwrap_or_default()
+                )),
+            }
+            if let Some(a) = allow {
+                spent += cal_secs;
+                (timeout, capped) = a.cap(base_timeout);
+            }
+        }
+        let mut spec = pe.exec_spec(timeout, &command, &env_extra);
+        let mut res = exec(ctx, &spec)?;
         run.processes += 1;
+        let mut early_file = dumps::read_dumps(&dump);
+        // A heap dump that was requested while Main ran but frozen after it returned cannot
+        // see what Main's locals held: run the point once more with the dump asked for earlier.
+        if res.code == Some(0)
+            && !res.timed_out
+            && res.spawn_error.is_none()
+            && let Some((cal_ms, cal_bytes)) = cal_run
+            && let Some(am) = retry_after_main(&early_file, manifest.runtime, n)
+        {
+            let first_secs = res.wall_ms as f64 / 1000.0;
+            let at = am
+                .requested_ms
+                .map_or_else(|| capture_at_ms(cal_ms).to_string(), |ms| ms.to_string());
+            if !retry_has_time(allow.map(Allowance::usable), first_secs) {
+                // Not enough time for another run: the first run's point stands as it is.
+                run.limitations.push(format!(
+                    "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point was not run again: one run of it took {first_secs:.1} s and {:.1} s remain before the {}",
+                    allow.map_or(0.0, Allowance::usable),
+                    allow.map_or("run deadline", |a| a.deadline.as_str())
+                ));
+            } else {
+                // The first run's log is kept apart: the rerun writes the log of the same label.
+                let first_log = spec.log.with_file_name(format!("{label}-first.log"));
+                // When the rename fails the rerun writes over the first log, which is then
+                // listed once, as the rerun's, below.
+                if fs::rename(&spec.log, &first_log).is_ok() {
+                    run.logs.push(paths.rel(ctx, &first_log));
+                    run.scan_logs.push((label.clone(), first_log));
+                }
+                if let Some(a) = allow {
+                    spent += first_secs;
+                    (timeout, capped) = a.cap(base_timeout);
+                }
+                run.limitations.push(format!(
+                    "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point ran again with the dump requested at {:.0}% of its work",
+                    RETRY_AT_FRACTION * 100.0
+                ));
+                let retry = retry_env(cal_ms, cal_bytes, am.alloc_start);
+                let _ = fs::remove_file(&dump);
+                clear_phase(&dump);
+                clear_stale_capture_files(paths, &label, capturing);
+                spec = pe.exec_spec(timeout, &command, &retry);
+                res = exec(ctx, &spec)?;
+                run.processes += 1;
+                early_file = dumps::read_dumps(&dump);
+            }
+        }
         let log_rel = paths.rel(ctx, &spec.log);
         run.logs.push(log_rel.clone());
         run.scan_logs.push((label.clone(), spec.log.clone()));
         run.exits.push((label.clone(), res.code));
-        let early_file = dumps::read_dumps(&dump);
         if capturing {
             let pid =
                 dumps::select_measured(&early_file, manifest.runtime, Some(n)).and_then(|s| s.pid);
@@ -2314,11 +2688,13 @@ fn run_command_mode(
         {
             let secs = res.wall_ms as f64 / 1000.0;
             spent += secs;
+            // The pace is of one run; the calibration runs are added to the estimates apart.
             pace.push(n as f64, secs);
             // No earlier series: decide once two points (or the last) are measured.
             if !decided && (pace.has_slope() || k == total) {
                 decided = true;
-                let estimate = pace.total(((k + 1)..=total).map(size));
+                let estimate = pace.total(((k + 1)..=total).map(size))
+                    + calibration_extra(manifest, opts, &heavy, pace, (k + 1)..=total);
                 if estimate > a.usable() {
                     return Err(too_long(
                         ctx,
@@ -2423,7 +2799,7 @@ fn run_command_mode(
 /// files), so `predicted`, which counts every planned run of the tests, overstates it: the
 /// process cannot outlast the timeout.
 fn driver_estimate(manifest: &HarnessManifest, predicted: f64, timeout: Duration) -> f64 {
-    if manifest.is_pytest_loop() {
+    if manifest.is_pytest_loop() || manifest.is_dotnet_loop() {
         predicted.min(timeout.as_secs_f64())
     } else {
         predicted
@@ -4459,6 +4835,8 @@ pub fn run_points(
             ));
             let reason = if manifest.is_pytest_loop() {
                 pytest_reason(&run.scan_logs)
+            } else if manifest.is_dotnet_loop() {
+                dotnet_reason(&run.scan_logs)
             } else {
                 None
             };
@@ -5706,8 +6084,119 @@ mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    use super::capture_env;
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn the_in_run_dump_is_set_by_allocated_bytes_when_the_calibration_run_gave_them() {
+        let env = capture_env(120.0, Some(4_000_000.0));
+        assert_eq!(
+            env,
+            vec![
+                ("DLA_CAPTURE_AT_MS", "60".to_owned()),
+                ("DLA_CAPTURE_AT_ALLOC", "2000000".to_owned()),
+                ("DLA_CAPTURE_CAL_ALLOC", "4000000".to_owned())
+            ]
+        );
+        let env = capture_env(120.0, None);
+        assert_eq!(env, vec![("DLA_CAPTURE_AT_MS", "60".to_owned())]);
+        // The calibration run's own bytes go to the agent as they are, rounded.
+        let env = capture_env(120.0, Some(3_419_667.6));
+        assert_eq!(
+            env.last(),
+            Some(&(
+                dla_core::harness::ENV_CAPTURE_CAL_ALLOC,
+                "3419668".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_retry_runs_only_when_twice_the_first_run_is_left() {
+        assert!(super::retry_has_time(Some(20.0), 10.0));
+        assert!(super::retry_has_time(Some(25.0), 10.0));
+        assert!(!super::retry_has_time(Some(19.9), 10.0));
+        assert!(!super::retry_has_time(Some(0.0), 10.0));
+        assert!(super::retry_has_time(None, 10_000.0));
+    }
+
+    #[test]
+    fn the_retry_asks_for_the_dump_at_a_tenth_of_the_work_past_the_start_bytes() {
+        let env = super::retry_env(400.0, 5_000_000.0, Some(1_000_000));
+        assert_eq!(
+            env,
+            vec![
+                ("DLA_CAPTURE_AT_MS", "40".to_owned()),
+                ("DLA_CAPTURE_AT_ALLOC", "1400000".to_owned()),
+                ("DLA_CAPTURE_CAL_ALLOC", "5000000".to_owned())
+            ]
+        );
+        // No start bytes in the note: a tenth of the whole.
+        let env = super::retry_env(400.0, 5_000_000.0, None);
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        // Start bytes at or past the calibration bytes: a tenth of the whole too.
+        let env = super::retry_env(400.0, 5_000_000.0, Some(5_000_000));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        let env = super::retry_env(400.0, 5_000_000.0, Some(9_000_000));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        // The time is at least 1 ms.
+        let env = super::retry_env(3.0, 5_000_000.0, None);
+        assert_eq!(env[0], ("DLA_CAPTURE_AT_MS", "1".to_owned()));
+    }
+
+    fn heap_note_file(note: serde_json::Value) -> crate::harness::dumps::DumpFile {
+        let rec = serde_json::json!({
+            "dla_harness": 1, "phase": "exit", "runtime": "dotnet", "pid": 7,
+            "captures": [{"kind": "heap", "file": "dotnet-1.heap.json", "ms": 30}],
+        });
+        let mut rec = rec;
+        rec["captures"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(note.as_object().unwrap().clone());
+        let mut file = crate::harness::dumps::DumpFile::default();
+        file.records
+            .push(parse_record(&rec.to_string()).expect("a record"));
+        file
+    }
+
+    #[test]
+    fn a_point_is_run_again_only_when_its_heap_note_says_the_dump_froze_after_main() {
+        use dla_core::runtime::Runtime;
+        let file = heap_note_file(serde_json::json!({
+            "role": "heap graph, requested in the run at 31 ms but frozen after Main returned (an exit dump)",
+            "after_main": true, "alloc_start": 650000, "alloc_cal": 4000000,
+        }));
+        assert_eq!(
+            super::retry_after_main(&file, Runtime::Dotnet, 100),
+            Some(super::AfterMain {
+                requested_ms: Some(31),
+                alloc_start: Some(650_000)
+            })
+        );
+        let file = heap_note_file(serde_json::json!({"after_main": true}));
+        assert_eq!(
+            super::retry_after_main(&file, Runtime::Dotnet, 100),
+            Some(super::AfterMain {
+                requested_ms: None,
+                alloc_start: None
+            })
+        );
+        let file =
+            heap_note_file(serde_json::json!({"role": "heap graph, taken in the run at 31 ms"}));
+        assert_eq!(super::retry_after_main(&file, Runtime::Dotnet, 100), None);
+        let file = heap_note_file(serde_json::json!({"after_main": false}));
+        assert_eq!(super::retry_after_main(&file, Runtime::Dotnet, 100), None);
+        assert_eq!(
+            super::retry_after_main(
+                &crate::harness::dumps::DumpFile::default(),
+                Runtime::Dotnet,
+                100
+            ),
+            None
+        );
+    }
 
     #[test]
     fn the_remover_lines_asked_for_skip_an_adding_line_before_the_cap() {
@@ -7050,6 +7539,8 @@ mod tests {
             packages: None,
             source: None,
             raw_values: false,
+            tools_dir: None,
+            dotnet_runtime_major: None,
             lines: Vec::new(),
             _work_lock: None,
         }

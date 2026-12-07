@@ -42,6 +42,25 @@ re!(
     jvm_lockish_name,
     r"(?i)^(lock|mutex|monitor|log|logger|serialversionuid|random|rng|gson|mapper)$"
 );
+// C#. Types are matched on the unqualified name, with or without type arguments.
+re!(
+    cs_container,
+    r"\b(?:List|LinkedList|HashSet|SortedSet|SortedList|SortedDictionary|Dictionary|Queue|Stack|PriorityQueue|ConcurrentDictionary|ConcurrentBag|ConcurrentQueue|ConcurrentStack|BlockingCollection|Collection|ObservableCollection|KeyedCollection|IList|ICollection|IDictionary|ISet|IProducerConsumerCollection|ConditionalWeakTable|MemoryCache|Hashtable|ArrayList|StringBuilder|Channel)\b|\[\]|\w*(?:Cache|Registry|Pool|Queue|Store|Chain|Buffer|Holder|Table|Index|Memo|Bus)$"
+);
+re!(
+    cs_scalar,
+    r"^(?:bool|byte|sbyte|short|ushort|int|uint|long|ulong|nint|nuint|float|double|decimal|char|string|object|Boolean|Byte|Int16|Int32|Int64|UInt16|UInt32|UInt64|Single|Double|Decimal|Char|String|Object|Guid|DateTime|DateTimeOffset|TimeSpan|TimeZoneInfo|Uri|Type|Random|Regex|Stopwatch|CancellationToken|Lock|SemaphoreSlim|Semaphore|Mutex|ReaderWriterLockSlim|ManualResetEvent|ManualResetEventSlim|AutoResetEvent|ILogger|Logger|ILogger<[^>]*>|ActivitySource|Meter|JsonSerializerOptions|Encoding|CultureInfo|Version|Enum|Lazy<[^>]*>)\??$"
+);
+re!(
+    cs_functional,
+    r"\b(?:Action|Func|Predicate|Comparison|Converter|EventHandler|Delegate|MulticastDelegate)\b"
+);
+re!(
+    cs_timer,
+    r"^(?:(?:System\.)?(?:Threading|Timers)\.)?(?:Timer|PeriodicTimer)$"
+);
+re!(cs_thread, r"^(?:System\.Threading\.)?Thread$");
+re!(cs_thread_local, r"\b(?:ThreadLocal|AsyncLocal)\b");
 re!(
     longlived_type_name,
     r"(?:Registry|Cache|Pool|Manager|Service|Server|Store|Bus|Hub|Broker|Scheduler|Engine|Dispatcher|Tracker|Interner|Arena|Supervisor|Controller|Repository|Gateway|Router|Ledger|Runtime|Reactor|Loop|Daemon|Singleton|Global|Shared|Executor|Selector|Allocator|Registrar)s?$"

@@ -30,8 +30,13 @@ const CHAIN: &str = r"(?:\s*\(\s*[^()\n]*\)|\s*\[[^\]\n]*\]|\s*\.\s*(?:borrow_mu
 pub(crate) const W_PREFIX: &str = "add|put|push|offer|append|insert|register|subscribe|emplace|enqueue|attach|compute|schedule|track|enter|intern|remember|memoize|cache|record";
 pub(crate) const W_EXACT: &str = "on|once|set|setdefault|update|merge|extend|store|listen|watch|prepend|unshift|write|send|Add|Store|Set|Put|Push";
 pub(crate) const R_PREFIX: &str = "remove|delete|clear|pop|poll|drain|evict|unregister|unsubscribe|detach|release|dispose|destroy|shutdown|retain|purge|prune|expire|trim|invalidate|cancel|terminate|abort|dequeue|reap";
+/// C# writer and remover verbs: the methods are written in PascalCase.
+pub(crate) const CS_W_PREFIX: &str = "Add|TryAdd|GetOrAdd|AddOrUpdate|Enqueue|TryEnqueue|Push|TryPush|Insert|Append|Register|Subscribe|Attach|Track|Schedule|Remember|Memoize|Intern|Union|Offer";
+pub(crate) const CS_W_EXACT: &str = "Set|Put|Update|Merge|Store|Write|Send";
+pub(crate) const CS_R_PREFIX: &str = "Remove|TryRemove|Delete|Clear|Pop|TryPop|Dequeue|TryDequeue|Evict|Unregister|Unsubscribe|Detach|Release|Dispose|Destroy|Shutdown|Retain|Purge|Prune|Expire|Trim|Invalidate|Cancel|Terminate|Abort|Drain|Reap";
+pub(crate) const CS_R_EXACT: &str = "Take|Close|Stop|Reset|Truncate|Swap|Discard|Free";
 pub(crate) const R_EXACT: &str = "take|discard|off|close|free|stop|reset|truncate|shift|splice|swap_remove|unlink|kill|cache_clear|Delete|Close|Stop|Swap|Clear|Pop";
-const EMPTY_RHS: &str = r"^(?:nil|None|null|undefined|NULL|nullptr|0|false|\[\s*\]|\{\s*\}|\x22\x22|(?:Vec|HashMap|HashSet|BTreeMap|BTreeSet|VecDeque|dict|list|set|deque|Map|Set|Array)(?:::new)?(?:<[^>]*>)?\(\s*\)|new\s+(?:Map|Set|Array|WeakMap|WeakSet|[A-Z]\w*)(?:<[^>]*>)?\(\s*\)|make\([^)]*\)|None\s*;?)\s*[;,]?\s*(?://.*|#.*)?$";
+const EMPTY_RHS: &str = r"^(?:nil|None|null|undefined|NULL|nullptr|0|false|\[\s*\]|\{\s*\}|\x22\x22|(?:Vec|HashMap|HashSet|BTreeMap|BTreeSet|VecDeque|dict|list|set|deque|Map|Set|Array)(?:::new)?(?:<[^>]*>)?\(\s*\)|new\s+(?:Map|Set|Array|WeakMap|WeakSet|[A-Z]\w*)(?:<[^>]*>)?\(\s*\)|make\([^)]*\)|new\(\s*\)|None\s*;?)\s*[;,]?\s*(?://.*|#.*)?$";
 
 /// A regex compiled when a line first needs it: compiling is the costly part of a census, and
 /// most of the seven patterns of a holder are never asked about a line (a pattern that needs
@@ -71,7 +76,7 @@ struct Patterns {
     chan_recv: Lazy,
 }
 
-fn build(name: &str, member_access: bool) -> Option<Patterns> {
+fn build(name: &str, member_access: bool, cs: bool) -> Option<Patterns> {
     let n = regex::escape(name);
     let pre = if member_access {
         format!(r"(?:\.|->|::)\s*{n}\b")
@@ -87,12 +92,20 @@ fn build(name: &str, member_access: bool) -> Option<Patterns> {
     let remover_fn = Lazy::new(format!(
         r"\b(?:delete|free|close|clearInterval|clearTimeout|clearImmediate|cancel|release|drop|unlink|remove|destroy|kill|abort|shutdown|dispose|join|pthread_\w*)\w*\s*\(\s*[^)\n]*{pre}|\bdel\s+[^\n]*{pre}"
     ));
+    // C#: the null-coalescing assignment `??=` is an assignment too.
+    let ops = if cs { r"\?\?|[-+*|&^]?" } else { r"[-+*|&^]?" };
     Some(Patterns {
-        writer_call: call(W_PREFIX, W_EXACT),
-        remover_call: call(R_PREFIX, R_EXACT),
-        assign: Lazy::new(format!(
-            r"{pre}({CHAIN})\s*([-+*|&^]?)=(?:[^=>~]|$)\s*(.*)$"
-        )),
+        writer_call: if cs {
+            call(CS_W_PREFIX, CS_W_EXACT)
+        } else {
+            call(W_PREFIX, W_EXACT)
+        },
+        remover_call: if cs {
+            call(CS_R_PREFIX, CS_R_EXACT)
+        } else {
+            call(R_PREFIX, R_EXACT)
+        },
+        assign: Lazy::new(format!(r"{pre}({CHAIN})\s*({ops})=(?:[^=>~]|$)\s*(.*)$")),
         remover_fn,
         writer_fn: Lazy::new(format!(r"\bappend\(\s*[\w.*&\[\]]*{pre}")),
         chan_send: Lazy::new(format!(r"{pre}\s*<-")),
@@ -212,7 +225,7 @@ fn dir_of(rel: &str) -> &str {
 /// Finds writers and removers for every raw holder, in the same order.
 pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
     let code: Vec<Code> = files.iter().filter(|f| !f.is_test).map(Code::new).collect();
-    let mut cache: HashMap<(String, bool), Option<Patterns>> = HashMap::new();
+    let mut cache: HashMap<(String, bool, bool), Option<Patterns>> = HashMap::new();
     let mut out = Vec::with_capacity(raws.len());
     for r in raws {
         let Some(name) = r.name.as_deref().filter(|n| {
@@ -223,7 +236,13 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
         };
         // A one-character name is too common to chase across the project: look in the
         // declaring file only.
+        let dir_scope;
         let scope = match &r.scope {
+            Scope::Project if name.len() == 1 && r.file.ends_with(".cs") => {
+                // The parts of a partial class sit side by side.
+                dir_scope = Scope::Dir(dir_of(&r.file).to_owned());
+                &dir_scope
+            }
             Scope::Project if name.len() == 1 => &Scope::File,
             other => other,
         };
@@ -231,6 +250,7 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
         // file order. A holder with none needs no patterns: compiling them is the costly
         // part, so it waits for the first line that needs them.
         let mut hits: Vec<(&Code, u32)> = Vec::new();
+        let cs_decl_line = r.file.ends_with(".cs");
         for c in &code {
             let in_scope = match scope {
                 Scope::Project => true,
@@ -254,7 +274,7 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
                 if !l.contains(name) {
                     continue;
                 }
-                if c.file.rel == r.file && ln == r.line {
+                if c.file.rel == r.file && ln == r.line && !cs_decl_line {
                     continue;
                 }
                 hits.push((c, ln));
@@ -264,9 +284,10 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
             out.push(Usage::default());
             continue;
         }
+        let cs = r.file.ends_with(".cs");
         let pats = cache
-            .entry((name.to_owned(), r.member_access))
-            .or_insert_with(|| build(name, r.member_access))
+            .entry((name.to_owned(), r.member_access, cs))
+            .or_insert_with(|| build(name, r.member_access, cs))
             .clone();
         let Some(p) = pats.as_ref() else {
             out.push(Usage::default());
@@ -276,8 +297,8 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
         // (`store.put(..)` with no `this.`); elsewhere only `x.name` counts.
         let bare = if r.member_access {
             cache
-                .entry((name.to_owned(), false))
-                .or_insert_with(|| build(name, false))
+                .entry((name.to_owned(), false, cs))
+                .or_insert_with(|| build(name, false, cs))
                 .clone()
         } else {
             None
@@ -285,8 +306,18 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
         let mut u = Usage::default();
         for (c, ln) in hits {
             let l = &c.lines[(ln - 1) as usize];
-            let jvm_same_file =
-                c.file.rel == r.file && matches!(c.file.lang, Lang::Java | Lang::Kotlin);
+            // A C# line can hold the declaration and a use: only what follows the
+            // declaration's `;` is looked at.
+            let l = if c.file.rel == r.file && ln == r.line {
+                let Some(rest) = after_declaration(l, name) else {
+                    continue;
+                };
+                rest
+            } else {
+                l.as_str()
+            };
+            let jvm_same_file = c.file.rel == r.file
+                && matches!(c.file.lang, Lang::Java | Lang::Kotlin | Lang::CSharp);
             let p = match (&bare, jvm_same_file) {
                 (Some(b), true) => b,
                 _ => p,
@@ -298,6 +329,14 @@ pub fn find(raws: &[Raw], files: &[SourceFile]) -> Vec<Usage> {
         out.push(u);
     }
     out
+}
+
+/// The part of a declaration line after the statement that declares `name`, if any is left.
+fn after_declaration<'l>(line: &'l str, name: &str) -> Option<&'l str> {
+    let at = line.find(name)?;
+    let end = at + line[at..].find(';')? + 1;
+    let rest = &line[end..];
+    (!rest.trim().is_empty() && rest.contains(name)).then_some(rest)
 }
 
 fn classify(p: &Patterns, l: &str, u: &mut Usage, site: &str) {
@@ -319,7 +358,7 @@ fn classify(p: &Patterns, l: &str, u: &mut Usage, site: &str) {
         let rhs = c.get(3).map_or("", |m| m.as_str()).trim();
         // `x[k] = make(..)` stores a value under a key: a write, not a reset of `x`.
         let element = chain.trim_end().ends_with(']');
-        if op == "-" || (!element && empty_rhs().is_match(rhs)) {
+        if op == "-" || (op != "??" && !element && empty_rhs().is_match(rhs)) {
             remover = true;
         } else {
             writer = true;
@@ -490,5 +529,61 @@ mod tests {
         );
         assert_eq!(u[0].writers, ["p/s.go:2"], "{u:?}");
         assert_eq!(u[0].removers, ["p/s.go:5"], "{u:?}");
+    }
+    #[test]
+    fn csharp_writers_and_removers_of_a_static_dictionary_and_an_event() {
+        let f = file(
+            "src/Shop/OrderCache.cs",
+            "namespace Shop;\npublic static class OrderCache\n{\n    public static readonly Dictionary<string, Order> ById = new();\n    public static void Put(Order o)\n    {\n        ById[o.Id] = o;\n        ById.TryAdd(o.Id, o);\n    }\n    public static void Drop(string id)\n    {\n        ById.Remove(id);\n        ById.Clear();\n    }\n    public static int Size() => ById.Count;\n    // ById.Add(x)\n}\n",
+        );
+        let other = file(
+            "src/Shop/Program.cs",
+            "class P { void F(Order o) { OrderCache.ById.Add(o.Id, o); var n = OrderCache.ById.Count; } }\n",
+        );
+        let u = find(
+            &[raw(
+                "ById",
+                "src/Shop/OrderCache.cs",
+                4,
+                Scope::Project,
+                false,
+            )],
+            &[f, other],
+        );
+        assert_eq!(
+            u[0].writers,
+            [
+                "src/Shop/OrderCache.cs:7",
+                "src/Shop/OrderCache.cs:8",
+                "src/Shop/Program.cs:1"
+            ],
+            "{u:?}"
+        );
+        assert_eq!(
+            u[0].removers,
+            ["src/Shop/OrderCache.cs:12", "src/Shop/OrderCache.cs:13"],
+            "{u:?}"
+        );
+    }
+
+    #[test]
+    fn csharp_event_subscriptions_null_coalescing_and_dispose() {
+        let f = file(
+            "src/Feed.cs",
+            "class Feed\n{\n    public event Action<int> Tick;\n    private Dictionary<int, int> _memo;\n    void A(Feed feed, Action<int> h)\n    {\n        feed.Tick += h;\n        feed.Tick -= h;\n        _memo ??= new Dictionary<int, int>();\n        _memo = new Dictionary<int, int>();\n        _memo[1] = 2;\n        var t = new Timer(null);\n        t.Dispose();\n    }\n}\n",
+        );
+        let u = find(
+            &[
+                raw("Tick", "src/Feed.cs", 3, Scope::Project, false),
+                raw("_memo", "src/Feed.cs", 4, Scope::File, false),
+                raw("t", "src/Feed.cs", 12, Scope::Lines(5, 14), false),
+            ],
+            &[f],
+        );
+        assert_eq!(u[0].writers, ["src/Feed.cs:7"], "{u:?}");
+        assert_eq!(u[0].removers, ["src/Feed.cs:8"], "{u:?}");
+        assert_eq!(u[1].writers, ["src/Feed.cs:9", "src/Feed.cs:11"], "{u:?}");
+        assert_eq!(u[1].removers, ["src/Feed.cs:10"], "{u:?}");
+        assert_eq!(u[2].removers, ["src/Feed.cs:13"], "{u:?}");
     }
 }

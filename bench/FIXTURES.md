@@ -91,7 +91,7 @@ is for readers and reports and is not used for grading.
 ```toml
 schema_version = 1
 id = "go-subscription-workers"     # same as the directory name
-runtime = "go"                     # jvm | go | rust | node | python | native
+runtime = "go"                     # jvm | go | rust | node | python | dotnet | native
 # runtimes = ["jvm", "rust"]       # optional: a multi-runtime fixture (see Runtimes)
 # entry = "artifact"               # optional: repository (default) | artifact | symptom
 category = "archetype-leak"        # see Categories

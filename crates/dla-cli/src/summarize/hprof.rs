@@ -24,6 +24,7 @@ use dla_core::{
     finding::{Holder as FindingHolder, Region},
     fsutil::{to_pretty_json, write_atomic},
     ids::EvidenceId,
+    runtime::Runtime,
     series::{
         Axis, Column, ColumnKind, ColumnScope, Point, SeriesFile, SeriesRegion, SeriesSource,
         SeriesSourceKind, Unit,
@@ -82,9 +83,34 @@ impl Adapter for DlaHprof {
         is_hprof(input)
     }
     fn run(&self, ctx: &Ctx<'_>, inputs: &[Input], opts: &Opts) -> Res<AdapterOut> {
-        heap_graph(ctx, inputs, opts)
+        heap_graph(ctx, inputs, opts, &HPROF_READER)
     }
 }
+
+/// How a heap-graph reader turns one input into a [`HeapSummary`], and what the run records
+/// about it. The HPROF reader and the ClrMD reader share every step after this one.
+pub(super) struct Reader {
+    /// Tool name of the evidence and its signal (`dla-hprof`, `dla-clrmd`).
+    pub tool: &'static str,
+    /// The runtime of the measured process: whose findings the holders may tie to.
+    pub runtime: Runtime,
+    /// Reads one input.
+    pub load: fn(&Input, &Options) -> Res<HeapSummary>,
+    /// Whether dumps that record how they were taken are compared only with dumps taken the
+    /// same way (see [`leave_exit_dumps_out`]). Only the ClrMD reader sets it.
+    pub same_way: bool,
+}
+
+fn load_hprof(i: &Input, opts: &Options) -> Res<HeapSummary> {
+    hprof::summarize(&i.abs, opts).map_err(|e| parse_failure(&i.rel, &e))
+}
+
+const HPROF_READER: Reader = Reader {
+    tool: "dla-hprof",
+    runtime: Runtime::Jvm,
+    load: load_hprof,
+    same_way: false,
+};
 
 const SUPPORTED_SHORT: &str =
     ".hprof and .hprof.gz heap dumps (other dump formats arrive in a later milestone)";
@@ -103,8 +129,63 @@ struct Dump {
     summary: HeapSummary,
     /// `summaries/<name>.json` relative to the run directory.
     summary_file: String,
-    /// The iteration count `n` of the point, for a per-point series (separate processes).
+    /// Where the dump is placed in a per-point series (separate processes): the iterations
+    /// done when it froze (`work`), else the point's `n`.
     x: Option<f64>,
+    /// The iteration count `n` of the point, for a per-point series.
+    n: Option<f64>,
+    /// `x` is the iterations done when the dump froze, not `n`.
+    work: bool,
+}
+
+/// A dump the series did not use, and the plain reason.
+struct LeftOut {
+    file: String,
+    sha256: String,
+    line: String,
+}
+
+/// Leaves the exit dumps out of a series that holds at least `rule::MIN_DUMPS` dumps taken in
+/// the run. An exit dump is taken after Main returned, so it cannot see what Main's locals
+/// held; comparing it with dumps taken while Main ran tests the capture method, not the
+/// program. Leaving dumps out can only remove evidence: it cannot make a holder grow that does
+/// not grow across the dumps taken in the run. A dump with no record of how it was taken is
+/// kept, and so is every dump when fewer than `rule::MIN_DUMPS` were taken in the run.
+fn leave_exit_dumps_out(dumps: &mut Vec<Dump>) -> Vec<LeftOut> {
+    let in_run = |d: &Dump| {
+        d.summary
+            .header
+            .taken
+            .as_deref()
+            .is_some_and(|t| t.starts_with("in-run"))
+    };
+    let is_exit = |d: &Dump| d.summary.header.taken.as_deref() == Some("exit");
+    let n_in_run = dumps.iter().filter(|d| in_run(d)).count();
+    if n_in_run < rule::MIN_DUMPS || !dumps.iter().any(is_exit) {
+        return Vec::new();
+    }
+    let mut left = Vec::new();
+    let mut kept = Vec::new();
+    for (i, d) in std::mem::take(dumps).into_iter().enumerate() {
+        if is_exit(&d) {
+            let x = match d.x {
+                Some(x) => format!("{x}"),
+                None => (i + 1).to_string(),
+            };
+            left.push(LeftOut {
+                line: format!(
+                    "{} (x={x}) left out: an exit dump cannot see objects held by Main's locals, and {n_in_run} dumps of this series were taken while Main ran",
+                    short_path(&d.rel)
+                ),
+                file: short_path(&d.rel),
+                sha256: d.sha256,
+            });
+        } else {
+            kept.push(d);
+        }
+    }
+    *dumps = kept;
+    left
 }
 
 fn fail(code: &str, message: String, missing: &str, fix: &str) -> Failure {
@@ -114,11 +195,11 @@ fn fail(code: &str, message: String, missing: &str, fix: &str) -> Failure {
 /// `<stem>-<sha8>.json`, with the stem cleaned and shortened.
 pub fn summary_name(rel: &str, sha: &str) -> String {
     let file = rel.rsplit('/').next().unwrap_or(rel);
-    let stem = file
-        .strip_suffix(".gz")
-        .unwrap_or(file)
+    let ungz = file.strip_suffix(".gz").unwrap_or(file);
+    let stem = ungz
         .strip_suffix(".hprof")
-        .unwrap_or(file.strip_suffix(".gz").unwrap_or(file));
+        .or_else(|| ungz.strip_suffix(".heap.json"))
+        .unwrap_or(ungz);
     format!("{}-{}.json", emit::clean_stem(stem), &sha[..8])
 }
 
@@ -235,7 +316,19 @@ fn finding_holder(h: &Holder) -> FindingHolder {
 /// The holder kind DLA reports for a holder: the kind of its retention root. An instance
 /// field whose retention path starts at a static field of a class is static/global; the
 /// other kinds are the root's own.
-fn observed_holder(h: &Holder) -> FindingHolder {
+pub(super) fn observed_holder(h: &Holder) -> FindingHolder {
+    // A .NET field that holds a collection of timers is a registration table, the same
+    // rule the census applies to the declared type.
+    if matches!(h.kind, HolderKind::Instance | HolderKind::Static)
+        && let Some(f) = h.field.as_deref()
+        && h.path.iter().any(|p| {
+            p.split_once(" -> ").is_some_and(|(left, ty)| {
+                left.ends_with(&format!(".{f}")) && dla_census::lang::csharp::holds_timers(ty)
+            })
+        })
+    {
+        return FindingHolder::RegistrationTable;
+    }
     if h.kind == HolderKind::Instance
         && let Some(rest) = h.path.first().and_then(|p| p.strip_prefix("root "))
         && (rest.starts_with("class ") || !rest.contains([' ', ':']))
@@ -267,7 +360,7 @@ fn owner_of(h: &Holder) -> String {
 /// figure what is kept alive through it. The accumulation class is filled in when the
 /// root holder has none. From here on they are holders like any other: they get
 /// `holder:<key>` columns, pass the same gate, and tie by the same rule.
-fn add_via_holders(summary: &mut HeapSummary) {
+pub(super) fn add_via_holders(summary: &mut HeapSummary) {
     let mut added: Vec<Holder> = Vec::new();
     for v in &summary.via_holders {
         match summary.tracked.iter_mut().find(|h| h.key == v.key) {
@@ -398,7 +491,12 @@ fn limitations(d: &Dump) -> Vec<String> {
     v
 }
 
-fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
+pub(super) fn heap_graph(
+    ctx: &Ctx<'_>,
+    inputs: &[Input],
+    a: &Opts,
+    reader: &Reader,
+) -> Res<AdapterOut> {
     let tc = ctx.tc;
     // ---- parse (no writes yet)
     let tmp = tc.tmp_dir()?;
@@ -418,7 +516,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
     })?;
     let mut dumps: Vec<Dump> = Vec::new();
     for (k, i) in inputs.iter().enumerate() {
-        let mut summary = hprof::summarize(&i.abs, &opts).map_err(|e| parse_failure(&i.rel, &e))?;
+        let mut summary = (reader.load)(i, &opts)?;
         redact_threads(&mut summary, &ctx.redactor);
         add_via_holders(&mut summary);
         let summary_file = format!("summaries/{}", summary_name(&i.rel, &i.sha256));
@@ -427,7 +525,9 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
             sha256: i.sha256.clone(),
             summary,
             summary_file,
-            x: per_point.as_ref().map(|xs| xs[k]),
+            x: per_point.as_ref().map(|p| p.xs[k]),
+            n: per_point.as_ref().map(|p| p.n[k]),
+            work: per_point.as_ref().is_some_and(|p| p.work),
         });
         tc.require_time("dla summarize heap-graph")?;
     }
@@ -470,6 +570,11 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
             )
         })?;
     }
+    let left_out_dumps = if reader.same_way {
+        leave_exit_dumps_out(&mut dumps)
+    } else {
+        Vec::new()
+    };
     let mut ledger_ref = ctx.ledger()?;
     let ledger: &mut Ledger = &mut ledger_ref;
     // The finding the discriminator binds to, resolved before anything is written.
@@ -527,7 +632,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
         }
         let mut spec = EvidenceSpec::new(
             EvidenceKind::RetentionPath,
-            "dla-hprof",
+            reader.tool,
             env!("CARGO_PKG_VERSION"),
             result,
         );
@@ -546,7 +651,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
             total: None,
         };
         spec.limitations = limitations(d);
-        let signal = Signal::new("dla-hprof", tool_class::DUMP_PARSER, &d.sha256);
+        let signal = Signal::new(reader.tool, tool_class::DUMP_PARSER, &d.sha256);
         let rec = ctx.record(ledger, spec, &signal, &raw)?;
         let id = rec.id.clone();
         dump_json.push(json!({
@@ -564,6 +669,12 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
     out.insert("summaries".into(), json!(tc.pointer("summaries/")));
     out.insert("dumps".into(), json!(dump_json));
     out.insert("redaction".into(), json!(ctx.redactor.mode()));
+    if !left_out_dumps.is_empty() {
+        out.insert(
+            "dumps_left_out".into(),
+            json!(left_out_dumps.iter().map(|l| &l.line).collect::<Vec<_>>()),
+        );
+    }
     let via = dumps
         .last()
         .map(|d| via_json(&d.summary, OUTPUT_VIA))
@@ -589,6 +700,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
     let mut cands: Vec<CandidateRow> = Vec::new();
     let series_raw = series_part(
         ctx,
+        reader,
         ledger,
         &dumps,
         &retention,
@@ -596,6 +708,7 @@ fn heap_graph(ctx: &Ctx<'_>, inputs: &[Input], a: &Opts) -> Res<AdapterOut> {
         &mut out,
         &mut recorded,
         &mut cands,
+        &left_out_dumps,
     )?;
     Ok(AdapterOut {
         evidence: recorded,
@@ -720,6 +833,9 @@ fn bound_holder(ledger: &Ledger, f: &FindingId, dumps: &[Dump]) -> Res<(FindingI
     }
 }
 
+/// A passing holder's place in `passed`, its new candidate (if any), row and tie.
+type TiedRow = (usize, Option<Value>, CandidateRow, (String, Tie));
+
 /// The finding a passing holder belongs to: by holder identity (the owner), else by the
 /// declaration site the resolver finds when that finding names no other owner.
 struct Tie {
@@ -734,6 +850,7 @@ struct Tie {
 #[allow(clippy::too_many_arguments)]
 fn series_part(
     ctx: &Ctx<'_>,
+    reader: &Reader,
     ledger: &mut Ledger,
     dumps: &[Dump],
     retention: &[EvidenceId],
@@ -741,6 +858,7 @@ fn series_part(
     out: &mut Map<String, Value>,
     recorded: &mut Vec<Recorded>,
     cands: &mut Vec<CandidateRow>,
+    left_out_dumps: &[LeftOut],
 ) -> Res<emit::RawRef> {
     let tc = ctx.tc;
     let n = dumps.len();
@@ -829,15 +947,44 @@ fn series_part(
     // ---- candidates for the passing holders, tied to an existing finding by owner or
     // by the field's declaration site
     let latest_retention = retention[retention.len() - 1].clone();
-    let who = tie::Who::new(tc.worker.as_deref(), Some(dla_core::runtime::Runtime::Jvm));
+    let who = tie::Who::new(tc.worker.as_deref(), Some(reader.runtime));
     let holder_owners: Vec<String> = keys
         .iter()
         .filter_map(|k| latest(k))
         .map(owner_of)
         .collect();
+    // A thread that holds the same set as a via holder is not a second finding: the via
+    // holders are tied first, then the thread holders (see `same_set_via`).
+    let same_set_via = |key: &str| -> Option<String> {
+        let h = latest(key)?;
+        if h.kind != HolderKind::Thread {
+            return None;
+        }
+        let d = dumps.iter().rev().find(|d| {
+            find(d, key).is_some() && d.summary.via_holders.iter().any(|v| v.dominator == key)
+        })?;
+        let thread = find(d, key)?.retained;
+        d.summary
+            .via_holders
+            .iter()
+            .filter(|v| v.dominator == key && v.retained.saturating_mul(2) >= thread)
+            .filter(|v| passed.iter().any(|(k, _)| *k == v.key))
+            .map(|v| v.key.clone())
+            .min()
+    };
+    // Only a thread that holds a via holder's set waits for that holder's finding; every other
+    // holder keeps the retained order, so the finding ids of other summaries do not move.
+    let waits: Vec<bool> = passed
+        .iter()
+        .map(|(k, _)| same_set_via(k).is_some())
+        .collect();
+    let mut order: Vec<usize> = (0..passed.len()).collect();
+    order.sort_by_key(|&i| waits[i]);
     let mut cand_json = Vec::new();
     let mut tie_of: Vec<(String, Tie)> = Vec::new();
-    for (key, _) in &passed {
+    let mut rows: Vec<TiedRow> = Vec::new();
+    for i in order {
+        let key = &passed[i].0;
         let Some(h) = latest(key) else { continue };
         let owner = owner_of(h);
         let resolved = if ctx.artifact_run {
@@ -855,6 +1002,11 @@ fn series_part(
             Some((f, k)) if k == key => Some((f.clone(), tie::TieReason::holder(&owner))),
             _ => tie::finding_for_holder(ledger, &who, &owner, site.as_deref(), &holder_owners),
         };
+        let existing = existing.or_else(|| {
+            let via = same_set_via(key)?;
+            let (_, t) = rows.iter().map(|r| &r.3).find(|(k, _)| *k == via)?;
+            Some((t.finding.clone(), tie::TieReason::same_set(&via)))
+        });
         let (fid, fsite, added, why) = match existing {
             Some((f, why)) => {
                 let fsite = tie::site_of(ledger, &f);
@@ -887,15 +1039,15 @@ fn series_part(
                 )
             }
         };
-        if added {
+        let cand = added.then(|| {
             let mut c = json!({"finding": fid, "owner": owner, "holder": observed_holder(h)});
             if let Some(s) = &site {
                 c["site"] = json!(s);
                 c["via"] = json!(resolved.as_ref().map_or("", |r| r.via.as_str()));
             }
-            cand_json.push(c);
-        }
-        cands.push(CandidateRow {
+            c
+        });
+        let row = CandidateRow {
             finding: fid.clone(),
             owner: Some(owner),
             holder: Some(observed_holder(h)),
@@ -904,16 +1056,20 @@ fn series_part(
             origin: "growth-series".into(),
             added,
             via: resolved.as_ref().map(|r| r.via.as_str()),
-        });
-        tie_of.push((
-            key.clone(),
-            Tie {
-                finding: fid,
-                site: fsite,
-                why,
-                holder: observed_holder(h),
-            },
-        ));
+        };
+        let tie = Tie {
+            finding: fid,
+            site: fsite,
+            why,
+            holder: observed_holder(h),
+        };
+        rows.push((i, cand, row, (key.clone(), tie)));
+    }
+    rows.sort_by_key(|r| r.0);
+    for (_, cand, row, tie) in rows {
+        cand_json.extend(cand);
+        cands.push(row);
+        tie_of.push(tie);
     }
     let tie_for = |key: &str| tie_of.iter().find(|(k, _)| k == key).map(|(_, t)| t);
 
@@ -921,6 +1077,9 @@ fn series_part(
     let id = tc.next_series_id();
     let t0 = dumps[0].summary.header.timestamp_ms;
     let per_point: Option<Vec<f64>> = dumps.iter().map(|d| d.x).collect();
+    // The series is placed by the work done at each freeze: say so, with both numbers.
+    let at_freeze = per_point.is_some() && dumps.iter().all(|d| d.work);
+    let n_points: Vec<f64> = dumps.iter().filter_map(|d| d.n).collect();
     let mut columns = Vec::new();
     for key in &keys {
         let tie = tie_for(key);
@@ -968,6 +1127,23 @@ fn series_part(
     let mut source = SeriesSource::new(SeriesSourceKind::Dump);
     source.command = Some("dla summarize heap-graph".into());
     source.harness = ctx.capture_harness().map(str::to_owned);
+    let mut series_limits: Vec<String> = match &per_point {
+        Some(xs) => vec![
+            if at_freeze {
+                format!("series: per-point; x is the iterations done when each dump froze, estimated from the bytes the process had allocated then against its calibration run (n of the points: {}; at the freeze: {}); every point is a separate process and heap dump", compat::n_list(&n_points), compat::n_list(xs))
+            } else {
+                format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs))
+            },
+            "retained bytes are approximate (see the dump summaries); t_ms is not recorded".into(),
+            "holders absent from a dump's 200 largest have no figure at that point".into(),
+        ],
+        None => vec![
+            "x is the dump number in header-timestamp order; t_ms is the header timestamp difference from the first dump".into(),
+            "each point comes from a separate heap dump of one process; retained bytes are approximate (see the dump summaries)".into(),
+            "holders absent from a dump's 200 largest have no figure at that point".into(),
+        ],
+    };
+    series_limits.extend(left_out_dumps.iter().map(|l| l.line.clone()));
     let series = SeriesFile {
         schema_version: 1,
         id: id.clone(),
@@ -981,18 +1157,7 @@ fn series_part(
         columns,
         points,
         events: Vec::new(),
-        limitations: match &per_point {
-            Some(xs) => vec![
-                format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs)),
-                "retained bytes are approximate (see the dump summaries); t_ms is not recorded".into(),
-                "holders absent from a dump's 200 largest have no figure at that point".into(),
-            ],
-            None => vec![
-                "x is the dump number in header-timestamp order; t_ms is the header timestamp difference from the first dump".into(),
-                "each point comes from a separate heap dump of one process; retained bytes are approximate (see the dump summaries)".into(),
-                "holders absent from a dump's 200 largest have no figure at that point".into(),
-            ],
-        },
+        limitations: series_limits,
     };
     series.save(&tc.run_dir)?;
 
@@ -1078,13 +1243,27 @@ fn series_part(
     if let Some(xs) = &per_point {
         base["series_kind"] = json!("per-point");
         base["n_values"] = json!(xs);
+        if at_freeze {
+            base["n_values_are"] = json!("iterations done when each dump froze");
+            base["n_of_points"] = json!(n_points);
+        }
+    }
+    if !left_out_dumps.is_empty() {
+        base["used"] = json!(dumps.iter().map(|d| short_path(&d.rel)).collect::<Vec<_>>());
+        base["left_out_dumps"] = json!(left_out_dumps.iter().map(|l| &l.line).collect::<Vec<_>>());
+        base["left_out_digests"] = json!(
+            left_out_dumps
+                .iter()
+                .map(|l| json!({"file": l.file, "sha256": l.sha256}))
+                .collect::<Vec<_>>()
+        );
     }
     let (result, kept) = growth::fit_passed(base, rows, passed.len());
     let shown: Vec<usize> = order.iter().take(kept).copied().collect();
     let series_rel = format!("series/{id}.json");
     let mut spec = EvidenceSpec::new(
         EvidenceKind::GrowthSeries,
-        "dla-hprof",
+        reader.tool,
         env!("CARGO_PKG_VERSION"),
         result,
     );
@@ -1103,13 +1282,21 @@ fn series_part(
             rule::LAST_OVER_FIRST * 100.0
         ),
         match &per_point {
+            Some(xs) if at_freeze => format!("series: per-point; one process per point, placed by the iterations done when each dump froze: {} (n of the points: {}; estimated from allocated bytes against the calibration run; harness captures; checked: HPROF version, identifier size)", compat::n_list(xs), compat::n_list(&n_points)),
             Some(xs) => format!("series: per-point; one process per point at n = {} (harness captures; checked: HPROF version, identifier size)", compat::n_list(xs)),
             None => "the dumps are assumed to come from one process (checked: HPROF version, identifier size, timestamps, class set)".into(),
         },
     ];
-    let dump_shas: Vec<&str> = dumps.iter().map(|d| d.sha256.as_str()).collect();
+    spec.limitations
+        .extend(left_out_dumps.iter().map(|l| l.line.clone()));
+    // The record names the digest of every input it read, the dumps left out included.
+    let dump_shas: Vec<&str> = dumps
+        .iter()
+        .map(|d| d.sha256.as_str())
+        .chain(left_out_dumps.iter().map(|l| l.sha256.as_str()))
+        .collect();
     let signal = Signal::new(
-        "dla-hprof",
+        reader.tool,
         tool_class::DUMP_PARSER,
         &emit::combined_sha(&dump_shas),
     );
@@ -1173,7 +1360,7 @@ fn series_part(
         }
         let mut spec = EvidenceSpec::new(
             EvidenceKind::Discriminator,
-            "dla-hprof",
+            reader.tool,
             env!("CARGO_PKG_VERSION"),
             r.to_value(),
         );
@@ -1197,6 +1384,13 @@ fn series_part(
     if let Some(xs) = &per_point {
         out.insert("series_kind".into(), json!("per-point"));
         out.insert("n_values".into(), json!(xs));
+        if at_freeze {
+            out.insert(
+                "n_values_are".into(),
+                json!("iterations done when each dump froze"),
+            );
+            out.insert("n_of_points".into(), json!(n_points));
+        }
     }
     out.insert(
         "gate".into(),

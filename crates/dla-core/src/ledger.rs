@@ -57,9 +57,9 @@ fn declares_over_census(f: &Finding, a: &FindingAnnotation) -> bool {
             .is_some_and(|o| o.as_str().starts_with("detector:dla/"))
 }
 
-/// Tools whose growth evidence may back a holder change: the HPROF reader and the V8
-/// heap snapshot reader.
-const HOLDER_EVIDENCE_TOOLS: [&str; 2] = ["dla-hprof", "dla-v8-snapshot"];
+/// Tools whose growth evidence may back a holder change: the HPROF reader, the V8 heap
+/// snapshot reader and the reader of the .NET ClrMD heap summaries.
+const HOLDER_EVIDENCE_TOOLS: [&str; 3] = ["dla-hprof", "dla-v8-snapshot", "dla-clrmd"];
 
 /// The Node resources reader. Its growth evidence observes the timer table, so it may back a
 /// change to `registration-table` (and to no other holder).

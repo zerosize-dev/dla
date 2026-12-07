@@ -18,7 +18,7 @@ pub enum WorkloadCmd {
 /// Flags of `dla workload discover`.
 #[derive(Args, Debug)]
 pub struct DiscoverArgs {
-    /// Limit to one runtime: jvm | go | rust | node | python | native (default: all detected).
+    /// Limit to one runtime: jvm | go | rust | node | python | dotnet | native (default: all detected).
     #[arg(long, value_parser = parse_enum::<Runtime>)]
     lang: Option<Runtime>,
 }

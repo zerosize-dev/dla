@@ -178,6 +178,58 @@ pub struct GoProbe {
     pub install_hint: Option<String>,
 }
 
+/// What a `global.json` file asks of the .NET SDK, and whether an installed SDK answers it.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
+pub struct GlobalJson {
+    /// Project-relative path of the file (an absolute path when it lies above the project).
+    pub path: String,
+    /// The `sdk.version` it pins, when it pins one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
+    /// The `sdk.rollForward` policy, when set (the default with a pin is `latestPatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_forward: Option<String>,
+    /// False when no installed SDK satisfies the pin: every `dotnet` command then exits 155.
+    pub resolves: bool,
+}
+
+/// One tool and whether it can be used.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
+pub struct ToolStatus {
+    /// Tool name (`dotnet-gcdump`).
+    pub name: String,
+    /// True when found.
+    pub available: bool,
+    /// Full path, when found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The command that installs it, when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+}
+
+/// What the project's .NET toolchain offers DLA.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Default)]
+pub struct DotnetProbe {
+    /// Installed SDK versions (`dotnet --list-sdks`: `8.0.134`).
+    #[serde(default)]
+    pub sdks: Vec<String>,
+    /// Installed runtimes (`dotnet --list-runtimes`: `Microsoft.NETCore.App 8.0.34`).
+    #[serde(default)]
+    pub runtimes: Vec<String>,
+    /// The `global.json` that applies to the project, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_json: Option<GlobalJson>,
+    /// The diagnostic tools DLA uses (`dotnet-gcdump`, `dotnet-counters`, `dotnet-dump`,
+    /// `dotnet-trace`).
+    #[serde(default)]
+    pub tools: Vec<ToolStatus>,
+    /// Facts the reader must know: a missing `dotnet`, a pin that nothing satisfies, a
+    /// `.slnx` file an SDK 8 cannot read.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 string_enum! {
     /// Three-valued result of a known-leak check.
     pub enum Verdict {
@@ -253,6 +305,9 @@ pub struct ProbeReport {
     /// The Go toolchain and its goroutineleak capability (Go projects only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go: Option<GoProbe>,
+    /// The .NET SDKs, runtimes, `global.json` and diagnostic tools (C# projects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotnet: Option<DotnetProbe>,
     /// Known-leak entries checked against the project (runtimes found only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_leaks: Vec<KnownLeakVerdict>,

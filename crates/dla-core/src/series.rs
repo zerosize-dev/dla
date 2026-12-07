@@ -691,6 +691,22 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_columns_have_meanings() {
+        use super::{ColumnKind, SeriesRegion, Unit, column_meta, not_a_growth_signal};
+        let used = column_meta("dotnet.heap_used");
+        assert_eq!((used.unit, used.region), (Unit::Bytes, SeriesRegion::Heap));
+        assert!(used.after_gc && used.baseline);
+        let t = column_meta("dotnet.type:Shop.Order.count");
+        assert_eq!(
+            (t.unit, t.kind, t.region, t.baseline),
+            (Unit::Count, ColumnKind::Counter, SeriesRegion::Heap, false)
+        );
+        assert_eq!(column_meta("dotnet.threads").kind, ColumnKind::Counter);
+        assert!(not_a_growth_signal("dotnet.gc_count").is_some());
+        assert!(not_a_growth_signal("dotnet.heap_used").is_none());
+    }
+
+    #[test]
     fn a_newer_schema_is_refused_with_the_schema_error() {
         let dir = tempfile::tempdir().unwrap();
         series().save(dir.path()).unwrap();
@@ -725,11 +741,26 @@ pub struct ColumnMeta {
     pub after_gc: bool,
 }
 
+/// The runtime prefixes whose command-mode agents read heap figures while the workload runs
+/// (`<base>.in_run` columns).
+pub const IN_RUN_PREFIXES: [&str; 2] = ["go.", "dotnet."];
+
+/// The in-run live heap column of each such runtime: the heap figure read after a forced
+/// collection while the workload ran, beside the exit column it is the base of.
+pub const IN_RUN_LIVE_HEAP_COLUMNS: [&str; 2] = ["go.heap_live.in_run", "dotnet.heap_used.in_run"];
+
+/// The base column of an in-run column (`go.heap_live.in_run` gives `go.heap_live`), or `None`
+/// for any other name.
+pub fn in_run_base(name: &str) -> Option<&str> {
+    name.strip_suffix(".in_run")
+        .filter(|b| IN_RUN_PREFIXES.iter().any(|p| b.starts_with(p)))
+}
+
 /// The catalog entry for a column name (spec section 1.1 naming).
 ///
 /// * `<base>.pre_gc` is the same figure read before the forced collection
 ///   (`after_gc = false`); otherwise managed-runtime heap figures are after GC.
-/// * `<base>.in_run` (a Go column) is the figure read while the workload ran, after a forced
+/// * `<base>.in_run` (a Go or .NET column) is the figure read while the workload ran, after a forced
 ///   collection (`after_gc` kept, `baseline = false`): it has no purge reading and no
 ///   `.pre_gc` twin. The region is the base column's, which the final gate's residual rows
 ///   are taken from.
@@ -767,10 +798,7 @@ pub fn column_meta(name: &str) -> ColumnMeta {
             ..m
         };
     }
-    if let Some(base) = name
-        .strip_suffix(".in_run")
-        .filter(|b| b.starts_with("go."))
-    {
+    if let Some(base) = in_run_base(name) {
         return ColumnMeta {
             baseline: false,
             ..column_meta(base)
@@ -796,7 +824,10 @@ pub fn column_meta(name: &str) -> ColumnMeta {
             meta(Count, Counter, Heap, false, true)
         };
     }
-    if (name.starts_with("jvm.class:") || name.starts_with("py.type:")) && name.ends_with(".count")
+    if (name.starts_with("jvm.class:")
+        || name.starts_with("py.type:")
+        || name.starts_with("dotnet.type:"))
+        && name.ends_with(".count")
     {
         return meta(Count, Counter, Heap, false, true);
     }
@@ -825,6 +856,29 @@ pub fn column_meta(name: &str) -> ColumnMeta {
         "jvm.jit_seconds" => meta(Seconds, Gauge, NonHeap, false, true),
         "jvm.metaspace_used" | "jvm.codecache_used" => meta(Bytes, Gauge, NonHeap, false, true),
         _ if name.starts_with("jvm.nmt.") => meta(Bytes, Gauge, NonHeap, false, true),
+        // .NET. The heap figures are read after the forced collection; the counts of runtime
+        // objects are levels of non-heap resources.
+        "dotnet.heap_used" | "dotnet.heap_size" | "dotnet.heap_committed" => {
+            meta(Bytes, Gauge, Heap, true, true)
+        }
+        "dotnet.heap_fragmented"
+        | "dotnet.gen0_size"
+        | "dotnet.gen1_size"
+        | "dotnet.gen2_size"
+        | "dotnet.loh_size"
+        | "dotnet.poh_size" => meta(Bytes, Gauge, Heap, false, true),
+        "dotnet.threads" => meta(Count, Counter, NonHeap, true, true),
+        "dotnet.threadpool_threads"
+        | "dotnet.timers"
+        | "dotnet.assemblies"
+        | "dotnet.alc_count"
+        | "dotnet.finalizer_pending" => meta(Count, Counter, NonHeap, false, true),
+        // Totals since the process started: they only rise, so they are not figures of what
+        // the process holds (see `not_a_growth_signal`).
+        "dotnet.gc_count" | "dotnet.gc_gen2_count" | "dotnet.jit_methods" => {
+            meta(Count, Counter, NonHeap, false, false)
+        }
+        "dotnet.allocated_bytes" => meta(Bytes, Gauge, Process, false, false),
         // Go.
         "go.heap_live" | "go.heap_objects" | "go.heap_inuse" => {
             meta(Bytes, Gauge, Heap, true, true)
@@ -876,8 +930,18 @@ pub const NOT_GROWTH_REASON: &str = "memory returned to the OS";
 /// says nothing of what the program holds. It is recorded and shown (and the gap split reads
 /// it), but never passes as growth: no finding is raised on it and no alloc-test votes by it.
 pub fn not_a_growth_signal(name: &str) -> Option<&'static str> {
-    (name == "go.released").then_some(NOT_GROWTH_REASON)
+    match name {
+        "go.released" => Some(NOT_GROWTH_REASON),
+        "dotnet.gc_count"
+        | "dotnet.gc_gen2_count"
+        | "dotnet.jit_methods"
+        | "dotnet.allocated_bytes" => Some(CUMULATIVE_REASON),
+        _ => None,
+    }
 }
+
+/// The gate-failure reason of a column that counts since the process started.
+pub const CUMULATIVE_REASON: &str = "a total since the process started, it only rises";
 
 #[cfg(test)]
 mod catalog_tests {
@@ -915,6 +979,19 @@ mod catalog_tests {
         assert_eq!((m.region, m.after_gc), (SeriesRegion::Heap, true));
         // Only Go columns: the suffix means nothing elsewhere.
         assert_eq!(column_meta("py.foo.in_run").region, SeriesRegion::Process);
+        assert_eq!(
+            in_run_base("dotnet.heap_used.in_run"),
+            Some("dotnet.heap_used")
+        );
+        assert_eq!(in_run_base("go.heap_live.in_run"), Some("go.heap_live"));
+        assert_eq!(in_run_base("py.foo.in_run"), None);
+        assert_eq!(in_run_base("dotnet.heap_used"), None);
+        let m = column_meta("dotnet.heap_used.in_run");
+        assert_eq!(m.region, column_meta("dotnet.heap_used").region);
+        assert!(m.after_gc && !m.baseline);
+        for c in IN_RUN_LIVE_HEAP_COLUMNS {
+            assert!(in_run_base(c).is_some(), "{c}");
+        }
         assert!(!column_meta("py.foo.in_run").after_gc);
         let m = column_meta("py.traced.pre_gc");
         assert_eq!((m.unit, m.after_gc), (Unit::Bytes, false));

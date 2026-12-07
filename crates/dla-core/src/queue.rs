@@ -402,6 +402,11 @@ pub struct Index {
     /// True when `dla harness gen --lang python --pytest` was refused in this run (pytest does
     /// not import in the harness interpreter): a failed attempt of the loop, with no harness.
     pytest_refused: bool,
+    /// The full .NET test-loop harnesses (any state), oldest first.
+    dotnet_loops: Vec<String>,
+    /// True when `dla harness gen --lang dotnet --dotnet-test` was refused in this run (a test
+    /// framework the loop does not run, or the tools are missing): a failed attempt of the loop.
+    dotnet_refused: bool,
     /// The findings whose holder is kept per thread (see
     /// [`HolderFacts::thread_keyed`](crate::census::HolderFacts::thread_keyed)).
     thread_keyed: std::collections::BTreeSet<FindingId>,
@@ -421,6 +426,7 @@ impl Index {
             return ix;
         };
         ix.pytest_refused = crate::harness::HarnessAttempt::pytest_loop_refused(run_dir);
+        ix.dotnet_refused = crate::harness::HarnessAttempt::dotnet_loop_refused(run_dir);
         ix.thread_keyed = view
             .ledger
             .findings()
@@ -461,6 +467,9 @@ impl Index {
                 && m.runtime == crate::runtime::Runtime::Python
             {
                 ix.pytest_loops.push(h.clone());
+            }
+            if m.is_dotnet_loop() && m.runtime == crate::runtime::Runtime::Dotnet {
+                ix.dotnet_loops.push(h.clone());
             }
             if m.is_test_loop() {
                 ix.test_loops.insert(h.clone());
@@ -571,6 +580,28 @@ impl Index {
             return None;
         }
         Some(PYTEST_LOOP_COMMAND.to_owned())
+    }
+
+    /// .NET: the first command of the queue while the project's own xUnit tests have not run in a
+    /// loop: `dla harness gen --lang dotnet --dotnet-test` until a loop harness exists, then
+    /// `dla harness run <H>` while one is generated and not run. `None` once a loop harness wrote
+    /// a series or an attempt of the loop failed (the refusal of the generation, a failed run, a
+    /// run with no usable point).
+    pub fn dotnet_loop_step(&self) -> Option<String> {
+        if self.dotnet_loops.iter().any(|h| self.run.contains(h)) {
+            return None;
+        }
+        if let Some(h) = self
+            .dotnet_loops
+            .iter()
+            .find(|h| !self.test_loop_failed.contains(*h))
+        {
+            return Some(format!("dla harness run {h}"));
+        }
+        if self.dotnet_refused || !self.dotnet_loops.is_empty() {
+            return None;
+        }
+        Some(DOTNET_LOOP_COMMAND.to_owned())
     }
 
     /// True when the harness has a series.
@@ -1233,7 +1264,15 @@ pub struct RuntimeQueue {
     /// failed, and while the queue is not open. It is an order, not a gate rule: `command`
     /// is this step while it is `Some`, and `after_loop` is the command the queue goes on with.
     pub py_loop: Option<String>,
-    /// What `command` would be without the Python test loop.
+    /// .NET: the first step, the project's own xUnit tests in a loop (`dla harness gen --lang
+    /// dotnet --dotnet-test`, or the run of the loop's harness once generated), nothing to
+    /// write. Set under the same rules as `py_loop`; `command` is this step while it is `Some`.
+    pub dotnet_loop: Option<String>,
+    /// .NET: why the project's own tests cannot run in a loop (`<project>: not supported for
+    /// dotnet: NUnit loop (after 1.0)`), when the project has test projects and none the loop
+    /// supports, or the loop was tried and refused; the queue says it and goes on with drivers.
+    pub dotnet_refusal: Option<String>,
+    /// What `command` would be without the Python or .NET test loop.
     pub after_loop: String,
     /// Why the queue is closed; `None` while it is open.
     pub closed: Option<Closed>,
@@ -1251,7 +1290,7 @@ impl RuntimeQueue {
     /// a test-loop batch holds it, the driver's when a test-loop batch is left that does not
     /// (the candidate has no test class the loop can run), else the queue's next command.
     pub fn command_for(&self, id: &FindingId) -> String {
-        if self.py_loop.is_some() {
+        if self.py_loop.is_some() || self.dotnet_loop.is_some() {
             // The loop declares no target: the candidate's own command is the driver's.
             return self.after_loop.clone();
         }
@@ -1264,6 +1303,12 @@ impl RuntimeQueue {
         } else {
             batch_command(&self.runtime, false)
         }
+    }
+
+    /// The first step of the queue when it is the project's own tests in a loop (Python or
+    /// .NET).
+    pub fn first_loop(&self) -> Option<&String> {
+        self.py_loop.as_ref().or(self.dotnet_loop.as_ref())
     }
 
     /// The command that gives the missed candidate `id` a harness of its own: the test loop's
@@ -1355,10 +1400,15 @@ impl RuntimeQueue {
 /// The Python test loop: the project's own tests in a loop in one process, nothing to write.
 pub const PYTEST_LOOP_COMMAND: &str = "dla harness gen --lang python --pytest";
 
+/// The .NET test loop: the project's own xUnit tests in a loop in one process, nothing to write.
+pub const DOTNET_LOOP_COMMAND: &str = "dla harness gen --lang dotnet --dotnet-test";
+
 /// The command that makes the next batch of `runtime`: the project's own tests in a loop
-/// (`test_loop`, JVM) while a test-loop batch is left, else a driver with hooks.
+/// (`test_loop`, JVM) while a test-loop batch is left, else a driver with hooks. A .NET queue
+/// has no class-by-class batches: its test loop is a first step of its own (`dotnet_loop`), and
+/// its batches are always drivers.
 pub fn batch_command(runtime: &str, test_loop: bool) -> String {
-    if test_loop {
+    if test_loop && runtime != "dotnet" {
         format!("dla harness gen --lang {runtime} --junit --next")
     } else {
         format!("dla harness gen --lang {runtime} --driver --next")
@@ -1392,6 +1442,10 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
     let py_tests = by_rt
         .contains_key("python")
         .then(|| crate::testloop::python_tests_of(view, worker))
+        .flatten();
+    let net_tests = by_rt
+        .contains_key("dotnet")
+        .then(|| crate::testloop::dotnet_tests_of(view, worker))
         .flatten();
     let tindex = by_rt
         .contains_key("jvm")
@@ -1592,7 +1646,33 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
             } else {
                 None
             };
-            let command = py_loop.clone().unwrap_or_else(|| after_loop.clone());
+            // .NET: the same, for a run that has an xUnit test project (see
+            // `Index::dotnet_loop_step`). A run whose test projects are all of a framework the
+            // loop does not run says why, and goes on with drivers.
+            let dotnet_loop = if runtime == "dotnet" && closed.is_none() {
+                net_tests
+                    .as_ref()
+                    .filter(|t| t.project.is_some())
+                    .and_then(|_| ix.dotnet_loop_step())
+            } else {
+                None
+            };
+            let dotnet_refusal = if runtime == "dotnet" && closed.is_none() {
+                net_tests
+                    .as_ref()
+                    .and_then(crate::testloop::DotnetTests::refusal_line)
+                    .or_else(|| {
+                        (ix.dotnet_refused && ix.dotnet_loops.is_empty()).then(|| {
+                            "the project's own tests could not run in a loop (see dotnet-loop-attempt.json in the run's harness directory)".to_owned()
+                        })
+                    })
+            } else {
+                None
+            };
+            let command = py_loop
+                .clone()
+                .or_else(|| dotnet_loop.clone())
+                .unwrap_or_else(|| after_loop.clone());
             RuntimeQueue {
                 runtime,
                 eligible,
@@ -1620,6 +1700,8 @@ pub fn queues(view: &RunView, worker: Option<&str>) -> Vec<RuntimeQueue> {
                 },
                 command,
                 py_loop,
+                dotnet_loop,
+                dotnet_refusal,
                 after_loop,
                 closed,
                 minutes: budget,
@@ -1681,6 +1763,21 @@ pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
         );
     }
     let driver = batch_command(&q.runtime, false);
+    let refusal = q.dotnet_refusal.as_ref().map_or_else(String::new, |why| {
+        format!(
+            " The project's own tests do not run in a loop ({why}); the candidates need drivers."
+        )
+    });
+    if let Some(first) = &q.dotnet_loop {
+        let how = if first.starts_with("dla harness run") {
+            format!("{first}, dla trend S<n>")
+        } else {
+            format!("{first}, dla harness run <H>, dla trend S<n>")
+        };
+        return format!(
+            "First the project's own xUnit tests in a loop, nothing to write: {how}; a line of the project that grows there gets a finding (the trend prints the command). The loop declares no target, so the candidates still need their drivers: {driver}, fill the hooks so each unit reaches the listed targets with a new key, dla harness run <H> --mode both, then dla trend S<n>. {resolve}"
+        );
+    }
     if let Some(first) = &q.py_loop {
         let how = if first.starts_with("dla harness run") {
             format!("{first}, dla trend S<n>")
@@ -1700,7 +1797,7 @@ pub fn steps(q: &RuntimeQueue, run_id: &str) -> String {
         );
     }
     format!(
-        "{}. Fill the hooks so each unit reaches the listed targets with a new key, dla harness run <H> --mode both, then dla trend S<n>. {resolve}",
+        "{}.{refusal} Fill the hooks so each unit reaches the listed targets with a new key, dla harness run <H> --mode both, then dla trend S<n>. {resolve}",
         q.command
     )
 }
@@ -4661,6 +4758,91 @@ mod tests {
 
     fn py_queue(run: &Run) -> RuntimeQueue {
         queues(&run.reload(), None).remove(0)
+    }
+
+    // -- The .NET loop: the first step of a C# queue ------------------------------------------
+
+    /// A C# run with one candidate at `src/Shop.cs`; `projects` are the test projects of the
+    /// workload discovery result as `(file, not_exercisable)`.
+    fn net_run(projects: &[(&str, Option<&str>)]) -> Run {
+        let dir = tempfile::tempdir().unwrap();
+        let st = RunState::init("/p", None, 3600, None, now_utc()).unwrap();
+        st.save(dir.path()).unwrap();
+        let workloads: Vec<_> = projects
+            .iter()
+            .map(|(f, why)| {
+                json!({
+                    "id": format!("dotnet:test:{f}"), "kind": "test", "runtime": "dotnet",
+                    "command": format!("dotnet test {f}"), "cwd": ".", "file": f, "rank": 1,
+                    "not_exercisable": why,
+                })
+            })
+            .collect();
+        std::fs::create_dir_all(dir.path().join("workload")).unwrap();
+        std::fs::write(
+            dir.path().join("workload").join("workloads.json"),
+            json!({"schema_version": 1, "workloads": workloads, "entry_points": []}).to_string(),
+        )
+        .unwrap();
+        let mut l = Ledger::create(dir.path()).unwrap();
+        l.add_evidence(evidence("dotnet")).unwrap();
+        let mut nf = NewFinding::new(
+            Origin::parse("census").unwrap(),
+            vec![crate::EvidenceId::new(1)],
+        );
+        nf.site = Some("src/Shop.cs:3".into());
+        l.add_finding(nf).unwrap();
+        l.annotate(
+            &FindingId::new(1),
+            vec!["src/Shop.cs:9".into()],
+            vec![],
+            Some("n".into()),
+        )
+        .unwrap();
+        Run { dir }
+    }
+
+    const NET_REFUSAL: &str = "not supported for dotnet: NUnit loop (after 1.0)";
+
+    #[test]
+    fn a_dotnet_queue_with_an_xunit_project_starts_with_the_loop() {
+        let run = net_run(&[("Shop.Tests/Shop.Tests.csproj", None)]);
+        let q = queues(&run.reload(), None).remove(0);
+        assert_eq!(q.runtime, "dotnet");
+        assert!(q.open());
+        assert_eq!(q.command, DOTNET_LOOP_COMMAND);
+        assert_eq!(q.dotnet_loop.as_deref(), Some(DOTNET_LOOP_COMMAND));
+        assert!(q.dotnet_refusal.is_none());
+        let text = steps(&q, "r");
+        assert!(
+            text.starts_with("First the project's own xUnit tests in a loop, nothing to write: dla harness gen --lang dotnet --dotnet-test, dla harness run <H>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_dotnet_queue_with_only_an_nunit_project_shows_the_refusal() {
+        let run = net_run(&[("Shop.Tests/Shop.Tests.csproj", Some(NET_REFUSAL))]);
+        let q = queues(&run.reload(), None).remove(0);
+        assert!(q.dotnet_loop.is_none());
+        let line = q.dotnet_refusal.clone().expect("a refusal line");
+        assert_eq!(line, format!("Shop.Tests/Shop.Tests.csproj: {NET_REFUSAL}"));
+        let text = steps(&q, "r");
+        assert!(text.contains(NET_REFUSAL), "{text}");
+    }
+
+    #[test]
+    fn a_dotnet_loop_harness_run_ends_the_first_step() {
+        let run = net_run(&[("Shop.Tests/Shop.Tests.csproj", None)]);
+        let mut m = manifest("H1", &[], true);
+        m.runtime = crate::runtime::Runtime::Dotnet;
+        m.tools.push(crate::harness::DOTNET_TEST_TOOL.to_owned());
+        run.harness(&m);
+        let q = queues(&run.reload(), None).remove(0);
+        assert_eq!(q.dotnet_loop.as_deref(), Some("dla harness run H1"));
+        run.series("S1", "H1");
+        let q = queues(&run.reload(), None).remove(0);
+        assert!(q.dotnet_loop.is_none(), "{:?}", q.dotnet_loop);
     }
 
     #[test]

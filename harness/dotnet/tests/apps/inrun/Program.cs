@@ -1,0 +1,82 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+
+// A command-mode app whose Main holds a local object that keeps adding to a list in an instance field.
+// Nothing static refers to the object, and it is garbage once Main returned, so only a reading or a
+// capture taken while Main runs can see the list. Each pass adds about 200 KB, so a dump taken
+// a few hundred milliseconds into the run (the dump tool needs time to start) holds more than 1 MB.
+// Usage: inrun [milliseconds] (default 3000).
+// INRUN_HOLD_GATE=<from>,<to> (milliseconds into the run) makes the app take the agent's collection gate for that
+// window, as a collection of the sampler does; only a test of the gate wait sets it.
+// INRUN_FINE=<kb> makes each pass add one array of that many KB and sleep 1 ms, so the bytes allocated grow in
+// small steps; only a test of the request time for a small target sets it.
+public sealed class Bag
+{
+    public List<byte[]> Items = new List<byte[]>();
+}
+
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        int ms = args.Length > 0 ? int.Parse(args[0]) : 3000;
+        HoldGate();
+        var bag = new Bag();
+        DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
+        int fineKb = int.TryParse(Environment.GetEnvironmentVariable("INRUN_FINE"), out int kb) ? kb : 0;
+        while (DateTime.UtcNow < end)
+        {
+            if (fineKb > 0)
+            {
+                bag.Items.Add(new byte[fineKb * 1024]);
+                Thread.Sleep(1);
+                continue;
+            }
+            for (int i = 0; i < 50; i++)
+            {
+                bag.Items.Add(new byte[4096]);
+            }
+            Thread.Sleep(10);
+        }
+        GC.KeepAlive(bag);
+        return 0;
+    }
+
+    private static void HoldGate()
+    {
+        string? spec = Environment.GetEnvironmentVariable("INRUN_HOLD_GATE");
+        if (string.IsNullOrEmpty(spec))
+        {
+            return;
+        }
+        string[] parts = spec.Split(',');
+        int from = int.Parse(parts[0]);
+        int to = int.Parse(parts[1]);
+        var t = new Thread(() =>
+        {
+            Thread.Sleep(from);
+            Type? sampler = AppDomain.CurrentDomain.GetAssemblies()
+                .SelectMany(a => { try { return a.GetTypes(); } catch (ReflectionTypeLoadException) { return Type.EmptyTypes; } })
+                .FirstOrDefault(x => x.FullName == "DlaAgent.Sampler");
+            object? gate = sampler?.GetField("GcGate", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.GetValue(null);
+            if (gate == null)
+            {
+                return;
+            }
+            Monitor.Enter(gate);
+            try
+            {
+                Thread.Sleep(Math.Max(0, to - from));
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "op": "heap-graph",
+  "inputs": ["heap-1.json", "heap-2.json", "heap-3.json"],
+  "secrets": ["AKIAIOSFODNN7EXAMPLE1"],
+  "note": "the helper's real heap summary of the holder test app (harness/dotnet/tests/samples/heap.json) as the first file; the second and third are the same summary with the growing static list scaled by 1.6 and 2.2 and later header times; a thread holder named with a planted key is added to each"
+}

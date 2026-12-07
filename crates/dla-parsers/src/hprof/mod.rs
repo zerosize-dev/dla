@@ -274,5 +274,6 @@ pub fn read_header_info(path: &Path) -> Result<HeaderInfo, HprofError> {
         version: h.version,
         id_size: h.id_size,
         timestamp_ms: h.timestamp_ms,
+        taken: None,
     })
 }

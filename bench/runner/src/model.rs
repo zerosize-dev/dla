@@ -26,6 +26,8 @@ pub enum Runtime {
     Python,
     /// C and other native code.
     Native,
+    /// C# on .NET 8 and later.
+    Dotnet,
 }
 
 impl Runtime {
@@ -38,6 +40,7 @@ impl Runtime {
             Runtime::Node => "node",
             Runtime::Python => "python",
             Runtime::Native => "native",
+            Runtime::Dotnet => "dotnet",
         }
     }
 }

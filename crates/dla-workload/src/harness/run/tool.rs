@@ -260,10 +260,12 @@ fn file_entry(
         x: Some(slot.x),
         role: Some(role.to_owned()),
         bytes: md.len(),
+        dump_bytes: None,
         ms: slot.ms,
         captured_at: capture::rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
         sha256: capture::sha256_file(path),
         pruned: false,
+        x_work: None,
     })
 }
 
@@ -277,6 +279,20 @@ pub(super) fn run_tool_points(
     tool: NativeTool,
     out: &mut RunOutput,
 ) -> Result<(), Refusal> {
+    if manifest.runtime == Runtime::Dotnet {
+        return Err(Refusal::new(
+            dla_core::error::codes::INVALID_VALUE,
+            format!(
+                "not supported for dotnet: --tool {} (the native tools measure rust and native harnesses)",
+                tool.as_str()
+            ),
+            "--capture heap,histogram,alloc for a C# harness",
+            format!(
+                "dla harness run {} --capture heap,histogram,alloc",
+                manifest.id
+            ),
+        ));
+    }
     if manifest.mode != HarnessMode::Command
         || !matches!(manifest.runtime, Runtime::Rust | Runtime::Native)
     {

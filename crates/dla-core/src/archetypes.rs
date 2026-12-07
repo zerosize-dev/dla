@@ -79,16 +79,18 @@ pub fn runtime_rows(runtime: &str) -> Option<&'static [&'static str]> {
         "python" => &["L-COLLECT"],
         "rust" => &["L-CYCLE", "L-OWNERSHIP"],
         "native" => &["L-HANDLE"],
+        "dotnet" => &["L-COLLECT", "L-REGISTER", "L-WORKER"],
         _ => return None,
     })
 }
 
 /// The runtime a source file belongs to, by extension (`.c`, `.cc`, `.cpp`, `.h` native;
-/// `.java`, `.kt` jvm; `.go`; `.js`, `.mjs`, `.cjs`, `.ts` node; `.py`; `.rs`).
+/// `.java`, `.kt` jvm; `.cs` dotnet; `.go`; `.js`, `.mjs`, `.cjs`, `.ts` node; `.py`; `.rs`).
 pub fn runtime_of_file(file: &str) -> Option<&'static str> {
     let ext = file.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match ext.as_str() {
         "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        "cs" => "dotnet",
         "go" => "go",
         "rs" => "rust",
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => "node",
@@ -286,7 +288,7 @@ summary = "A collection gains entries and nothing removes them."
     fn runtime_rows_match_the_shipped_reference_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../skills/detect-leak-anywhere/references");
-        for rt in ["jvm", "go", "node", "python", "rust", "native"] {
+        for rt in ["jvm", "go", "node", "python", "rust", "native", "dotnet"] {
             let text = std::fs::read_to_string(dir.join(format!("{rt}-archetypes.md"))).unwrap();
             let in_file: Vec<&str> = text
                 .lines()

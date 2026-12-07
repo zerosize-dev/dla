@@ -1,6 +1,6 @@
 ---
 name: detect-leak-anywhere
-description: Diagnose memory leaks in any runtime. Use when someone reports growing memory, a rising RSS, an out-of-memory kill or OOMKilled pod, a heap that never shrinks, a slow leak, file descriptor or thread growth, or asks to find, prove or rule out a leak in JVM/Kotlin, Go, Rust, Node.js/TypeScript, Python or native/FFI code, in a repository, a running process or captured heap dumps; also for a service whose memory keeps growing, leak named or not. Diagnosis only, never edits source; not CPU profiling or GC tuning.
+description: Diagnose memory leaks in any runtime. Use when someone reports growing memory, a rising RSS, an OOM kill or OOMKilled pod, a heap that never shrinks, a slow leak, file descriptor or thread growth, or asks to find, prove or rule out a leak in JVM/Kotlin, Go, Rust, Node.js/TypeScript, Python, C#/.NET or native/FFI code, in a repository, a running process or captured heap dumps; also for a service whose memory keeps growing, leak named or not. Diagnosis only, never edits source; not CPU profiling or GC tuning.
 effort: high
 hooks:
   PreToolUse:
@@ -123,7 +123,7 @@ Add `--budget ${user_config.time_budget} --session-id ${CLAUDE_SESSION_ID}` to `
 
 - a refusal, a stalled worker, the INCOMPLETE stamp, a tempting move (a table): `recovery.md`;
 - classifying with a harness, labels, final gate, reasons, revisit loop: `stages.md` (sections 4, "Label", 8, 9); report wording and the closing message: `evidence-and-report.md`;
-- hooks, integrity, consent tiers: `safety-and-effects.md`; a runtime: `<jvm|go|rust|node|python|native>.md`; summarize backends, `dla intervene`: `backends.md`.
+- hooks, integrity, consent tiers: `safety-and-effects.md`; a runtime: `<jvm|go|rust|node|python|dotnet|native>.md`; summarize backends, `dla intervene`: `backends.md`.
 
 ## Time budget
 

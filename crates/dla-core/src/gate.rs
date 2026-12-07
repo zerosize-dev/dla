@@ -752,14 +752,17 @@ pub fn is_whole_process(name: &str) -> bool {
     if base.contains('@') {
         return false;
     }
-    if base.starts_with("jvm.class:") || base.starts_with("py.type:") {
+    if base.starts_with("jvm.class:")
+        || base.starts_with("py.type:")
+        || base.starts_with("dotnet.type:")
+    {
         return false;
     }
     if base.starts_with("metric:") {
         return base.ends_with("/total");
     }
     [
-        "os.", "cgroup.", "fd.", "gap.", "jvm.", "go.", "node.", "py.", "native.",
+        "os.", "cgroup.", "fd.", "gap.", "jvm.", "go.", "node.", "py.", "native.", "dotnet.",
     ]
     .iter()
     .any(|p| base.starts_with(p))
@@ -772,7 +775,7 @@ pub fn is_whole_process(name: &str) -> bool {
 /// for them, as they do for a total.
 pub fn is_type_count(name: &str) -> bool {
     let base = name.strip_suffix(".pre_gc").unwrap_or(name);
-    !base.contains('@') && base.starts_with("jvm.class:")
+    !base.contains('@') && (base.starts_with("jvm.class:") || base.starts_with("dotnet.type:"))
 }
 
 /// The findings tied to a trend column: the one it was probed for, its candidates, and
@@ -1331,7 +1334,12 @@ pub fn supports_capture(rt: crate::runtime::Runtime) -> bool {
     use crate::runtime::Runtime;
     matches!(
         rt,
-        Runtime::Jvm | Runtime::Node | Runtime::Go | Runtime::Python | Runtime::Rust
+        Runtime::Jvm
+            | Runtime::Node
+            | Runtime::Go
+            | Runtime::Python
+            | Runtime::Rust
+            | Runtime::Dotnet
     )
 }
 
@@ -2900,10 +2908,14 @@ impl UnrunHarness {
                 "fix the build error that `dla harness run {h}` prints, then dla harness run {h}"
             )
         } else if self.hooks_unfilled {
-            let junit = if self.runtime == "jvm" {
-                "; for a JVM project with JUnit 5 tests, dla harness gen --lang jvm --junit runs an existing test in a loop instead"
-            } else {
-                ""
+            let junit = match self.runtime.as_str() {
+                "jvm" => {
+                    "; for a JVM project with JUnit 5 tests, dla harness gen --lang jvm --junit runs an existing test in a loop instead".to_owned()
+                }
+                "dotnet" => {
+                    "; for a C# project with xUnit tests, dla harness gen --lang dotnet --dotnet-test runs the existing tests in a loop instead".to_owned()
+                }
+                _ => String::new(),
             };
             format!(
                 "dla harness run {h} (a driver harness: fill the DLA-HOOK bodies in .dla/{run_id}/harness/{h}/driver/ first{junit})"
@@ -4119,6 +4131,7 @@ mod in_run_column_tests {
     fn a_go_in_run_column_is_a_whole_process_heap_column_judged_by_the_heap_residual_row() {
         assert!(is_whole_process("go.heap_live.in_run"));
         assert!(is_whole_process("go.heap_objects.in_run"));
+        assert!(is_whole_process("dotnet.heap_used.in_run"));
         let mut cov = CoverageManifest::new(None);
         cov.residual = vec![row(Region::Heap, 1.0), row(Region::NonHeap, 9.0)];
         let rows = column_rows(&cov, "S1", &trend_of("go.heap_live.in_run"));

@@ -116,6 +116,89 @@ pub fn python_tests_of(view: &RunView, worker: Option<&str>) -> Option<PyTests> 
     python_tests(&serde_json::from_str::<WorkloadReport>(&text).ok()?)
 }
 
+/// The prefix of the reason a test project cannot run in the .NET test loop.
+pub const DOTNET_REFUSAL_PREFIX: &str = "not supported for dotnet:";
+
+/// The xUnit test project the .NET test loop runs, and what the discovery result says about the
+/// others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotnetTests {
+    /// The test project the loop runs (`*.csproj`, project-relative): the best-ranked project of
+    /// a framework the loop supports. `None` when no test project of the result is one.
+    pub project: Option<String>,
+    /// The working directory of that project, project-relative (`.` for the root).
+    pub cwd: String,
+    /// Other test projects the loop supports and leaves out (one loop runs one project).
+    pub elsewhere: Vec<String>,
+    /// Test projects of a framework the loop does not support: `(project, reason)`, the reason
+    /// in the form `not supported for dotnet: <framework> loop (after 1.0)`.
+    pub refused: Vec<(String, String)>,
+}
+
+impl DotnetTests {
+    /// The sentence the queue gives for a project that has test projects and none the loop can
+    /// run; `None` when the loop has a project or there is no refusal to show.
+    pub fn refusal_line(&self) -> Option<String> {
+        if self.project.is_some() {
+            return None;
+        }
+        let (file, why) = self.refused.first()?;
+        Some(format!("{file}: {why}"))
+    }
+}
+
+/// The .NET test projects of a workload discovery result; `None` when it lists none.
+pub fn dotnet_tests(report: &WorkloadReport) -> Option<DotnetTests> {
+    let mut project: Option<(String, String)> = None;
+    let mut elsewhere = Vec::new();
+    let mut refused = Vec::new();
+    let mut any = false;
+    for w in &report.workloads {
+        if w.runtime != Runtime::Dotnet || w.kind != WorkloadKind::Test {
+            continue;
+        }
+        any = true;
+        match w.not_exercisable.as_deref() {
+            Some(why) if why.starts_with(DOTNET_REFUSAL_PREFIX) => {
+                refused.push((w.file.clone(), why.to_owned()));
+            }
+            _ if project.is_none() => project = Some((w.file.clone(), w.cwd.clone())),
+            _ => elsewhere.push(w.file.clone()),
+        }
+    }
+    any.then(|| {
+        let (project, cwd) = match project {
+            Some((p, c)) => (Some(p), c),
+            None => (None, ".".to_owned()),
+        };
+        DotnetTests {
+            project,
+            cwd,
+            elsewhere,
+            refused,
+        }
+    })
+}
+
+/// The .NET test projects of the run's workload discovery result (`worker`: the worker whose
+/// slice it is); `None` when there is no result or it lists no .NET test project.
+pub fn dotnet_tests_of(view: &RunView, worker: Option<&str>) -> Option<DotnetTests> {
+    let run_dir = view.run_dir.as_deref()?;
+    let file = worker.map_or_else(|| "workloads.json".to_owned(), |w| format!("{w}.json"));
+    let text = fs::read_to_string(run_dir.join("workload").join(file)).ok()?;
+    dotnet_tests(&serde_json::from_str::<WorkloadReport>(&text).ok()?)
+}
+
+/// What a .NET test loop ran, as its harness recorded it (`harness/<H>/dotnet-tests.json`):
+/// the test project, the framework (`xunit2` or `xunit3`) and the test assembly name. `None`
+/// when the harness recorded none.
+pub fn dotnet_files_of(run_dir: &Path, harness: &str) -> Option<(String, String, String)> {
+    let path = crate::HarnessManifest::dir_in(run_dir, harness).join("dotnet-tests.json");
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let get = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
+    Some((get("project")?, get("framework")?, get("assembly")?))
+}
+
 /// The test files a pytest loop ran and the ones it dropped, as the loop recorded them next to
 /// its dump (`harness/<H>/out/<label>/pytest-files.json`); `None` when it recorded none.
 pub fn pytest_files_of(run_dir: &Path, harness: &str) -> Option<(Vec<String>, Vec<String>)> {

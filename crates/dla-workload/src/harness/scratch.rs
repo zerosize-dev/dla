@@ -134,6 +134,65 @@ fn copy_symlink(project: &Path, dest: &Path, src: &Path, to: &Path) -> Result<()
     }
 }
 
+/// True for a project-file name of a .NET project (`*.csproj`, `*.fsproj`, `*.vbproj`).
+fn is_dotnet_project_file(name: &str) -> bool {
+    [".csproj", ".fsproj", ".vbproj"]
+        .iter()
+        .any(|e| name.ends_with(e))
+}
+
+/// Whether `dir` (in the project) holds a .NET project file; remembered per directory.
+fn holds_dotnet_project(project: &Path, dir: &Path, seen: &mut HashMap<PathBuf, bool>) -> bool {
+    *seen.entry(dir.to_path_buf()).or_insert_with(|| {
+        fs::read_dir(project.join(dir)).is_ok_and(|rd| {
+            rd.flatten()
+                .any(|e| is_dotnet_project_file(&e.file_name().to_string_lossy()))
+        })
+    })
+}
+
+/// A file a .NET build or an IDE wrote: under `bin` or `obj` next to a project file (the build
+/// of the copy writes them again), or under `.vs` or `TestResults`.
+fn is_dotnet_output(project: &Path, rel: &Path, seen: &mut HashMap<PathBuf, bool>) -> bool {
+    let parts: Vec<_> = rel.components().collect();
+    for (i, c) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
+        let name = c.as_os_str().to_string_lossy();
+        if name == ".vs" || name == "TestResults" {
+            return true;
+        }
+        if (name == "bin" || name == "obj")
+            && holds_dotnet_project(project, &parts[..i].iter().collect::<PathBuf>(), seen)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lets the copy's `global.json` pick a newer installed SDK than the one it names: the
+/// harness builds with what is installed. Returns whether it changed the file.
+fn relax_global_json(dest: &Path) -> bool {
+    let path = dest.join("global.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(sdk) = v.get_mut("sdk").and_then(|s| s.as_object_mut()) else {
+        return false;
+    };
+    if !sdk.contains_key("version") {
+        return false;
+    }
+    sdk.insert("rollForward".into(), "latestMajor".into());
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&v).unwrap_or_default() + "\n",
+    )
+    .is_ok()
+}
+
 /// Whether a file outside the scope is still needed to build what is inside it: any
 /// non-source file in a directory above the scope (`svc/go.mod` for the scope
 /// `svc/a`, a parent `pom.xml` or `Cargo.toml`) and everything under the root-level
@@ -524,6 +583,8 @@ pub fn copy_project_with(
 ) -> std::io::Result<CopyReport> {
     let python = runtime == Some(Runtime::Python);
     let node = runtime == Some(Runtime::Node);
+    let dotnet = runtime == Some(Runtime::Dotnet);
+    let mut dotnet_dirs: HashMap<PathBuf, bool> = HashMap::new();
     let mut package_dirs: Vec<PathBuf> = Vec::new();
     let mut py_dirs: HashMap<PathBuf, bool> = HashMap::new();
     fs::create_dir_all(dest)?;
@@ -576,6 +637,10 @@ pub fn copy_project_with(
             && holds_python_sources(project, &rel, &mut py_dirs);
         if extension && !tracked.contains(&rel) {
             report.extensions_kept += 1;
+        }
+        if dotnet && is_dotnet_output(project, &rel, &mut dotnet_dirs) {
+            objects += 1;
+            continue;
         }
         // Build outputs of another tree: rebuilt in the copy, never copied. Outside git
         // every library counts as shipped; in git only the tracked ones do.
@@ -672,6 +737,12 @@ pub fn copy_project_with(
                 report.files += 1;
             }
         }
+    }
+    if dotnet && relax_global_json(dest) {
+        report.gaps.push(
+            "scratch copy: global.json now lets the build use a newer installed .NET SDK (rollForward latestMajor)"
+                .to_owned(),
+        );
     }
     for (why, n) in reasons {
         report
@@ -2136,5 +2207,85 @@ mod tests {
         fill_files(&work, &list, &p).unwrap();
         assert!(work.join("lib/index.js").is_file());
         assert!(work.join("node_modules/dep/index.js").is_file());
+    }
+
+    #[test]
+    fn dotnet_build_output_is_dropped_only_next_to_a_project_file() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        fs::create_dir_all(app.join("bin/Release")).unwrap();
+        fs::write(app.join("App.csproj"), "<Project/>").unwrap();
+        fs::create_dir_all(d.path().join("tools/bin")).unwrap();
+        let mut seen = HashMap::new();
+        assert!(is_dotnet_output(
+            d.path(),
+            Path::new("app/bin/Release/App.dll"),
+            &mut seen
+        ));
+        assert!(is_dotnet_output(
+            d.path(),
+            Path::new("app/obj/x.json"),
+            &mut seen
+        ));
+        assert!(is_dotnet_output(
+            d.path(),
+            Path::new("app/TestResults/a.trx"),
+            &mut seen
+        ));
+        assert!(!is_dotnet_output(
+            d.path(),
+            Path::new("app/Program.cs"),
+            &mut seen
+        ));
+        assert!(!is_dotnet_output(
+            d.path(),
+            Path::new("tools/bin/run.sh"),
+            &mut seen
+        ));
+    }
+
+    #[test]
+    fn a_global_json_that_pins_a_version_is_relaxed() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!relax_global_json(d.path()));
+        fs::write(
+            d.path().join("global.json"),
+            r#"{"sdk":{"version":"6.0.100"}}"#,
+        )
+        .unwrap();
+        assert!(relax_global_json(d.path()));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
+                .unwrap();
+        assert_eq!(v["sdk"]["rollForward"], "latestMajor");
+        assert!(
+            v["sdk"].get("allowPrerelease").is_none(),
+            "a preview SDK must not become eligible"
+        );
+        fs::write(
+            d.path().join("global.json"),
+            r#"{"sdk":{"version":"6.0.100","allowPrerelease":true}}"#,
+        )
+        .unwrap();
+        assert!(relax_global_json(d.path()));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
+                .unwrap();
+        assert_eq!(v["sdk"]["allowPrerelease"], true);
+        fs::write(
+            d.path().join("global.json"),
+            r#"{"sdk":{"version":"6.0.100","allowPrerelease":false}}"#,
+        )
+        .unwrap();
+        assert!(relax_global_json(d.path()));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.path().join("global.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            v["sdk"]["allowPrerelease"], false,
+            "the user's choice stays"
+        );
+        fs::write(d.path().join("global.json"), r#"{"projects":["a"]}"#).unwrap();
+        assert!(!relax_global_json(d.path()));
     }
 }

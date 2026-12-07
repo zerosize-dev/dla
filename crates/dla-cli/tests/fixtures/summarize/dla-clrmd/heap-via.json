@@ -1,0 +1,100 @@
+{
+ "header": {
+  "version": "dotnet-clrmd",
+  "id_size": 8,
+  "timestamp_ms": 1796463881145
+ },
+ "counts": {
+  "objects": 5027,
+  "classes": 81,
+  "instances": 318,
+  "object_arrays": 51,
+  "primitive_arrays": 4658,
+  "strings": 217,
+  "frames": 0,
+  "edges": 6774,
+  "gc_roots": 70,
+  "reachable": 2626,
+  "unreachable": 2401
+ },
+ "gc_roots_by_kind": {
+  "PinnedHandle": 1,
+  "Stack": 6,
+  "Static": 51,
+  "StrongHandle": 12
+ },
+ "top_classes": [
+  {
+   "class": "System.Byte[]",
+   "count": 4633,
+   "shallow": 10187184
+  },
+  {
+   "class": "System.Byte[][]",
+   "count": 17,
+   "shallow": 66392
+  },
+  {
+   "class": "System.String",
+   "count": 217,
+   "shallow": 38522
+  }
+ ],
+ "holders": [
+  {
+   "key": "static:Holder.Items",
+   "kind": "static",
+   "owner_class": "Holder",
+   "field": "Items",
+   "retained": 9570624,
+   "dominated_count": 2317,
+   "path": [
+    "root class Holder",
+    "static Holder.Items -> System.Collections.Generic.List<System.Byte[]>",
+    "List._items -> System.Byte[][]"
+   ],
+   "accumulation": {
+    "class": "System.Byte[][]",
+    "children": 2315
+   }
+  }
+ ],
+ "notes": [
+  "statics read by DAC",
+  "runtime 0.0 dac libmscordaccore.so"
+ ],
+ "truncated": false,
+ "warnings": [],
+ "stats": {
+  "file_bytes": 100630528,
+  "gzip": false,
+  "dominator_passes": 1,
+  "compressed_oops": false,
+  "inflate_ms": 0,
+  "pass1_ms": 55,
+  "pass2_ms": 156,
+  "dominators_ms": 10,
+  "peak_rss_kib": 63240
+ },
+ "via_holders": [
+  {
+   "key": "field:Reports.ReportScheduler._timers",
+   "kind": "instance",
+   "owner_class": "Reports.ReportScheduler",
+   "field": "_timers",
+   "dominator": "thread:managed-1",
+   "retained": 4096000,
+   "dominated_count": 4000,
+   "accumulation": {
+    "class": "System.Threading.Timer[]",
+    "children": 1000
+   },
+   "path": [
+    "root thread managed-1",
+    "stack local -> Reports.ReportScheduler",
+    "ReportScheduler._timers -> System.Collections.Generic.List<System.Threading.Timer>",
+    "List._items -> System.Threading.Timer[]"
+   ]
+  }
+ ]
+}

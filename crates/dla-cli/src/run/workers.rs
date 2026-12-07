@@ -21,7 +21,7 @@ use crate::{
 /// Flags of `dla run dispatch`.
 #[derive(Args, Debug)]
 pub struct DispatchArgs {
-    /// Comma-separated runtime names to register as workers (jvm, go, rust, node, python, native).
+    /// Comma-separated runtime names to register as workers (jvm, go, rust, node, python, dotnet, native).
     #[arg(long, value_delimiter = ',', required = true)]
     workers: Vec<String>,
     /// Fraction of the remaining budget kept back for the core (merge, verification, report).

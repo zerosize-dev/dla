@@ -19,7 +19,76 @@ use dla_core::{
 };
 use serde_json::json;
 
+use std::path::{Path, PathBuf};
+
 use super::{dumps::Rec, probes::resolve_site, symbolize::Sites};
+
+/// Most types of one point a .NET type table contributes: the largest by bytes and the most
+/// numerous by count (a leak grows in count, not always in bytes).
+const DOTNET_TYPES_PER_KIND: usize = 60;
+
+/// Finds `<run>/harness/<id>/out/<label>/capture/<pid>/<file>`: the capture directory of a
+/// process is unique by pid, whatever the label of the point.
+fn find_capture(run_dir: &Path, harness: &str, pid: u32, file: &str) -> Option<PathBuf> {
+    let out = run_dir
+        .join(dla_core::harness::HARNESS_DIR)
+        .join(harness)
+        .join(super::OUT);
+    std::fs::read_dir(out)
+        .ok()?
+        .flatten()
+        .map(|e| {
+            e.path()
+                .join(super::capture::DIR)
+                .join(pid.to_string())
+                .join(file)
+        })
+        .find(|p| p.is_file())
+}
+
+/// The type counts of a .NET point, read from the `dotnet-gcdump` type table the agent listed
+/// in the record's captures (`dotnet-<n>.types.txt`). Empty when the record lists none, the
+/// file is gone or it is not a report: the point then has no `dotnet.type:` column.
+fn dotnet_type_counts(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    rec: &Rec,
+    root_pid: Option<u32>,
+) -> BTreeMap<String, f64> {
+    let Some(pid) = rec.dump.pid.or(root_pid) else {
+        return BTreeMap::new();
+    };
+    let file = rec
+        .dump
+        .captures
+        .iter()
+        .flatten()
+        .filter(|c| c.error.is_none() && c.kind.as_deref() == Some("histogram"))
+        .filter_map(|c| c.file.as_deref())
+        .find(|f| f.starts_with("dotnet-") && f.ends_with(".types.txt"));
+    let Some(file) = file else {
+        return BTreeMap::new();
+    };
+    let Some(path) = find_capture(&ctx.run_dir, &manifest.id, pid, file) else {
+        return BTreeMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Some(h) = dla_parsers::dotnet::parse_gcdump_report(&text) else {
+        return BTreeMap::new();
+    };
+    let mut by_bytes: Vec<_> = h.rows.iter().collect();
+    by_bytes.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    let mut by_count: Vec<_> = h.rows.iter().collect();
+    by_count.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    by_bytes
+        .into_iter()
+        .take(DOTNET_TYPES_PER_KIND)
+        .chain(by_count.into_iter().take(DOTNET_TYPES_PER_KIND))
+        .map(|r| (r.name.clone(), r.count as f64))
+        .collect()
+}
 
 /// OS columns in the order they lead a series.
 const OS_ORDER: &[&str] = &[
@@ -123,6 +192,7 @@ fn source_tag(runtime: Runtime, phase: DumpPhase) -> &'static str {
         Runtime::Node => "node-agent",
         Runtime::Go => "go-harness",
         Runtime::Rust | Runtime::Native => "shim",
+        Runtime::Dotnet => "dotnet-agent",
     }
 }
 
@@ -137,6 +207,7 @@ fn type_prefix(runtime: Runtime) -> Option<&'static str> {
     match runtime {
         Runtime::Jvm => Some("jvm.class:"),
         Runtime::Python => Some("py.type:"),
+        Runtime::Dotnet => Some("dotnet.type:"),
         _ => None,
     }
 }
@@ -168,7 +239,10 @@ enum Class {
 
 fn classify(name: &str) -> Class {
     let meta = column_meta(name);
-    if name.starts_with("jvm.class:") || name.starts_with("py.type:") {
+    if name.starts_with("jvm.class:")
+        || name.starts_with("py.type:")
+        || name.starts_with("dotnet.type:")
+    {
         Class::Type
     } else if name.starts_with("probe:") {
         Class::Probe
@@ -452,6 +526,9 @@ pub fn build_series(
                 if let (Some(name), Some(c)) = (&ty.name, ty.count) {
                     type_counts[i].insert(name.clone(), c);
                 }
+            }
+            if runtime == Runtime::Dotnet && type_counts[i].is_empty() {
+                type_counts[i] = dotnet_type_counts(ctx, manifest, rec, p.root_pid);
             }
             for l in d.limitations.iter().flatten() {
                 note(l.clone(), &mut limitations);
@@ -956,6 +1033,33 @@ mod tests {
             .collect();
         let s = build_series(&ctx(), &manifest(Runtime::Go), &params(), &plain);
         assert!(s.column_index("go.heap_live.in_run").is_none());
+    }
+
+    #[test]
+    fn a_dotnet_in_run_reading_becomes_a_heap_column_after_gc() {
+        let pts: Vec<PointInput> = (1..=4)
+            .map(|k| {
+                let n = 100.0 * f64::from(k);
+                pt(
+                    n,
+                    json!({"dla_harness":1,"phase":"exit","pid":1,"runtime":"dotnet",
+                        "values":{"dotnet.heap_used": 180e3},
+                        "values_in_run":{"dotnet.heap_used": 1e6*n}}),
+                )
+            })
+            .collect();
+        let s = build_series(&ctx(), &manifest(Runtime::Dotnet), &params(), &pts);
+        s.validate().unwrap();
+        let i = s.column_index("dotnet.heap_used.in_run").unwrap();
+        let c = &s.columns[i];
+        assert_eq!(
+            (c.region, c.after_gc, c.baseline),
+            (SeriesRegion::Heap, true, false)
+        );
+        assert_eq!(
+            s.values(i),
+            [Some(100e6), Some(200e6), Some(300e6), Some(400e6)]
+        );
     }
 
     #[test]
@@ -1471,6 +1575,45 @@ mod tests {
             s.limitations
         );
         s.validate().unwrap();
+    }
+
+    #[test]
+    fn dotnet_types_come_from_the_type_table_captures_and_are_absent_without_them() {
+        let d = tempfile::tempdir().unwrap();
+        let cap = d.path().join("harness/H1/out/p1-fresh/capture/77");
+        std::fs::create_dir_all(&cap).unwrap();
+        let table = |n: u32| {
+            format!(
+                "  1,000  GC Heap bytes\n  10  GC Heap objects\n\n   Object Bytes     Count  Type\n      64  {n}  Shop.Order  [shop.dll]\n      24  3  System.Object  [System.Private.CoreLib.dll]\n"
+            )
+        };
+        let mut ctx = ctx();
+        ctx.run_dir = d.path().to_path_buf();
+        let mk = |x: f64, with_capture: bool| {
+            let file = format!("dotnet-{}.types.txt", x as u32);
+            if with_capture {
+                std::fs::write(cap.join(&file), table(x as u32 * 10)).unwrap();
+            }
+            let captures = if with_capture {
+                json!([{"kind":"histogram","file":file}])
+            } else {
+                json!([])
+            };
+            pt(
+                x,
+                json!({"dla_harness":1,"phase":"exit","pid":77,"runtime":"dotnet","values":{"dotnet.heap_used":x},"captures":captures}),
+            )
+        };
+        let with = vec![mk(1.0, true), mk(2.0, true), mk(3.0, true)];
+        let s = build_series(&ctx, &manifest(Runtime::Dotnet), &params(), &with);
+        let c = s
+            .column_index("dotnet.type:Shop.Order.count")
+            .expect("type column");
+        assert_eq!(s.values(c), [Some(10.0), Some(20.0), Some(30.0)]);
+        // No capture, no column.
+        let without = vec![mk(4.0, false), mk(5.0, false), mk(6.0, false)];
+        let s = build_series(&ctx, &manifest(Runtime::Dotnet), &params(), &without);
+        assert!(!s.columns.iter().any(|c| c.name.starts_with("dotnet.type:")));
     }
 
     #[test]

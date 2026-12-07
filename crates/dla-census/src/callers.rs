@@ -38,7 +38,13 @@ const MAX_TEXT: usize = 80;
 pub fn supported(lang: Lang) -> bool {
     matches!(
         lang,
-        Lang::Python | Lang::Go | Lang::Java | Lang::JavaScript | Lang::TypeScript | Lang::Tsx
+        Lang::Python
+            | Lang::Go
+            | Lang::Java
+            | Lang::CSharp
+            | Lang::JavaScript
+            | Lang::TypeScript
+            | Lang::Tsx
     )
 }
 
@@ -212,6 +218,10 @@ fn is_function_kind(lang: Lang, kind: &str) -> bool {
         Lang::Python => kind == "function_definition",
         Lang::Go => matches!(kind, "function_declaration" | "method_declaration"),
         Lang::Java => matches!(kind, "method_declaration" | "constructor_declaration"),
+        Lang::CSharp => matches!(
+            kind,
+            "method_declaration" | "constructor_declaration" | "local_function_statement"
+        ),
         _ => matches!(
             kind,
             "function_declaration"
@@ -235,6 +245,13 @@ fn is_class_kind(lang: Lang, kind: &str) -> bool {
                 | "record_declaration"
         ),
         Lang::Go => false,
+        Lang::CSharp => matches!(
+            kind,
+            "class_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "record_declaration"
+        ),
         _ => matches!(kind, "class_declaration" | "class"),
     }
 }
@@ -244,6 +261,7 @@ fn is_call_kind(lang: Lang, kind: &str) -> bool {
         Lang::Python => kind == "call",
         Lang::Go => kind == "call_expression",
         Lang::Java => matches!(kind, "method_invocation" | "object_creation_expression"),
+        Lang::CSharp => matches!(kind, "invocation_expression" | "object_creation_expression"),
         _ => matches!(kind, "call_expression" | "new_expression"),
     }
 }
@@ -325,7 +343,7 @@ impl<'a> Walker<'a> {
     fn class_public(&self, n: Node<'_>, name: &str) -> bool {
         match self.lang {
             Lang::Python => !name.starts_with('_'),
-            Lang::Java => true,
+            Lang::Java | Lang::CSharp => true,
             _ => {
                 !name.starts_with('_')
                     && (!self.esm || n.parent().is_some_and(|p| p.kind() == "export_statement"))
@@ -397,6 +415,7 @@ impl<'a> Walker<'a> {
                             .is_none_or(|r| r.chars().next().is_some_and(char::is_uppercase))
                 }
                 Lang::Java => self.java_public(n),
+                Lang::CSharp => self.csharp_public(n),
                 _ => self.js_public(n, &name, outer_class),
             };
         Some(Func {
@@ -413,6 +432,18 @@ impl<'a> Walker<'a> {
         let has_public = n.children(&mut cur).any(|c| {
             c.kind() == "modifiers" && text(c, self.src).split_whitespace().any(|w| w == "public")
         });
+        has_public
+            || n.parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|g| g.kind() == "interface_declaration")
+    }
+
+    /// A `public` modifier on a method or constructor (a member of an interface is public).
+    fn csharp_public(&self, n: Node<'_>) -> bool {
+        let mut cur = n.walk();
+        let has_public = n
+            .children(&mut cur)
+            .any(|c| c.kind() == "modifier" && text(c, self.src) == "public");
         has_public
             || n.parent()
                 .and_then(|p| p.parent())
@@ -496,6 +527,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 (Lang::Java, "formal_parameter") => out.extend(field_text(c, "name", src)),
+                (Lang::CSharp, "parameter") => out.extend(field_text(c, "name", src)),
                 (Lang::Java, "spread_parameter") => {
                     let mut k = c.walk();
                     if let Some(d) = c
@@ -528,6 +560,14 @@ impl<'a> Walker<'a> {
                 n.child_by_field_name("arguments"),
             ),
             (Lang::Java, _) => (
+                n.child_by_field_name("type"),
+                n.child_by_field_name("arguments"),
+            ),
+            (Lang::CSharp, "invocation_expression") => (
+                n.child_by_field_name("function"),
+                n.child_by_field_name("arguments"),
+            ),
+            (Lang::CSharp, _) => (
                 n.child_by_field_name("type"),
                 n.child_by_field_name("arguments"),
             ),
@@ -601,6 +641,16 @@ impl<'a> Walker<'a> {
             "member_expression" => field_text(n, "property", src)?,
             "scoped_type_identifier" | "generic_type" => last(text(n, src)),
             "index_expression" => return self.callee_name(n.child_by_field_name("operand")?),
+            "member_access_expression" | "qualified_name" => {
+                return self.callee_name(n.child_by_field_name("name")?);
+            }
+            "generic_name" => {
+                let mut k = n.walk();
+                let id = n
+                    .named_children(&mut k)
+                    .find(|c| c.kind() == "identifier")?;
+                text(id, src).to_owned()
+            }
             _ => return None,
         };
         (!name.is_empty()).then_some(name)

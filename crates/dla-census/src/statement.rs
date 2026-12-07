@@ -104,7 +104,8 @@ pub fn noop(lang: Lang) -> &'static str {
         | Lang::TypeScript
         | Lang::Tsx
         | Lang::C
-        | Lang::Cpp => ";",
+        | Lang::Cpp
+        | Lang::CSharp => ";",
     }
 }
 
@@ -233,6 +234,17 @@ fn accepted(lang: Lang, stmt: Node<'_>, src: &str) -> bool {
                 ])
         }
         Lang::Kotlin => matches!(kind, "call_expression" | "assignment"),
+        Lang::CSharp => {
+            kind == "expression_statement"
+                && inner_ok(&[
+                    "invocation_expression",
+                    "assignment_expression",
+                    "postfix_unary_expression",
+                    "prefix_unary_expression",
+                    "object_creation_expression",
+                    "await_expression",
+                ])
+        }
     }
 }
 

@@ -1,0 +1,360 @@
+// TEMPLATE: not a standalone source. `dla harness gen` fills the placeholders.
+//
+// DLA loop driver. One process, one checkpoint record per round (x = units completed).
+// Fill the two hook bodies below and nothing else; keep the loop as it is.
+//
+// Keys: DLA_KEY_MODE=fresh uses key = i (every unit sees a new key); DLA_KEY_MODE=repeated
+// uses key = i % repeat (the key space is bounded). Rounds: DLA_WARMUP warm-up rounds, then
+// DLA_ROUNDS measured rounds of DLA_STEP units each (the defaults are baked in at generation:
+// step @@DLA_STEP@@, warm-up @@DLA_WARMUP@@, rounds @@DLA_ROUNDS@@, repeat @@DLA_REPEAT@@).
+//
+// The measurement is done by the DLA agent, which the runtime loads into this process
+// (DOTNET_STARTUP_HOOKS, DLA_MODE=driver). The driver only tells it when a round ends.
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Threading;
+
+public static class @@DLA_NAME@@
+{
+    /// <summary>Builds the object graph under test once, before the first round.</summary>
+    internal static void Setup()
+    {
+        // DLA-HOOK setup: construct the services, caches and pools the workload needs (public members of the project, or reflection for internal ones); keep references in static fields of this class if the unit needs them
+        throw new NotImplementedException("DLA-HOOK setup not filled");
+    }
+
+    // DLA-CHOICE-BEGIN
+    private static readonly int[] ChoiceN = new int[8]; // the n of each slot seen so far
+
+    /// <summary>
+    /// Choice number <paramref name="slot"/> of <paramref name="n"/> options, from the digits of
+    /// <paramref name="key"/> in mixed radix. Deterministic, no allocation and no state beyond the
+    /// n of each slot (8 slots): the combinations of the slots used in order 0, 1, 2, ... all occur
+    /// within n0*n1*... keys.
+    /// </summary>
+    internal static int Choice(int key, int slot, int n)
+    {
+        long div = 1;
+        for (int j = 0; j < slot && j < 8; j++)
+        {
+            div *= Math.Max(ChoiceN[j], 1);
+        }
+        if (slot < 8)
+        {
+            ChoiceN[slot] = n;
+        }
+        return (int)((key / div) % n);
+    }
+
+    private static string ChoicesNote(int done)
+    {
+        int slots = 0;
+        long product = 1;
+        foreach (int n in ChoiceN)
+        {
+            if (n > 0)
+            {
+                slots++;
+                product *= n;
+            }
+        }
+        if (slots == 0)
+        {
+            return null;
+        }
+        long took = Math.Min(product, done);
+        return "the units took " + took + " combinations of " + slots + " choices"
+            + (product > took ? " (of " + product + " possible)" : "");
+    }
+
+    private const int OnPoolSize = 4;
+    private static readonly HashSet<int> OnSeen = new HashSet<int>(); // managed ids of the threads that ran a task
+    private static readonly object OnGate = new object();
+    private static int onTasks;
+    private static int onReused;
+    private static BlockingCollection<Action>[] onPool;
+    private static int onNext;
+
+    private static void OnRecord()
+    {
+        lock (OnGate)
+        {
+            onTasks++;
+            if (!OnSeen.Add(Thread.CurrentThread.ManagedThreadId))
+            {
+                onReused++;
+            }
+        }
+    }
+
+    private static BlockingCollection<Action> OnPoolNext()
+    {
+        lock (OnGate)
+        {
+            if (onPool == null)
+            {
+                onPool = new BlockingCollection<Action>[OnPoolSize];
+                for (int i = 0; i < OnPoolSize; i++)
+                {
+                    BlockingCollection<Action> queue = new BlockingCollection<Action>();
+                    onPool[i] = queue;
+                    Thread t = new Thread(() =>
+                    {
+                        foreach (Action a in queue.GetConsumingEnumerable())
+                        {
+                            a();
+                        }
+                    });
+                    t.IsBackground = true;
+                    t.Name = "dla-on-pool";
+                    t.Start();
+                }
+            }
+            return onPool[onNext++ % OnPoolSize];
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="task"/> on the threads <paramref name="where"/> names, waits for it (a
+    /// unit stays one unit), re-throws its error, and counts the tasks and the threads they ran
+    /// on. <paramref name="where"/>: "caller" (this thread), "pool" (a fixed set of 4 threads kept
+    /// across units, used in turn), "shared" (the runtime's thread pool), "fresh" (a new thread
+    /// that ends, joined).
+    /// </summary>
+    internal static void On(string where, Action task)
+    {
+        Exception failed = null;
+        using (ManualResetEventSlim done = new ManualResetEventSlim(false))
+        {
+            Action run = () =>
+            {
+                OnRecord();
+                try
+                {
+                    task();
+                }
+                catch (Exception e)
+                {
+                    failed = e;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            };
+            switch (where)
+            {
+                case "caller":
+                    run();
+                    break;
+                case "pool":
+                    OnPoolNext().Add(run);
+                    done.Wait();
+                    break;
+                case "shared":
+                    ThreadPool.QueueUserWorkItem(_ => run());
+                    done.Wait();
+                    break;
+                case "fresh":
+                    Thread t = new Thread(() => run());
+                    t.IsBackground = true;
+                    t.Name = "dla-on-fresh";
+                    t.Start();
+                    t.Join();
+                    break;
+                default:
+                    throw new ArgumentException("On: where is caller, pool, shared or fresh, not " + where);
+            }
+        }
+        if (failed != null)
+        {
+            throw new InvalidOperationException("a task of On(\"" + where + "\") failed: " + failed.Message, failed);
+        }
+    }
+
+    private static string ThreadsNote()
+    {
+        lock (OnGate)
+        {
+            if (onTasks == 0)
+            {
+                return null;
+            }
+            return "the units ran " + onTasks + " tasks on " + OnSeen.Count + " threads, " + onReused + " on a reused thread";
+        }
+    }
+    // DLA-CHOICE-END
+
+    /// <summary>
+    /// One unit of work for the given key: the same call a request, job or event would make.
+    /// <paramref name="i"/> is the 1-based unit number; <paramref name="key"/> is already mapped
+    /// for the key mode.
+    /// </summary>
+    internal static void Unit(int i, int key)
+    {
+        // Choices: Choice(key, slot, n) is choice number slot of n options, taken from the digits of key in mixed radix (all combinations of the slots occur within n1*n2*... keys).
+        // Write the unit as choices (depth, which object gets the ending call, when intermediates are released, the order of releases, success or failure), not as one fixed sequence.
+        // Targets kept per thread: run the unit's work through On("caller" | "pool" | "shared" | "fresh", task); the tool counts the tasks, the threads and the tasks on a reused thread.
+        // DLA-HOOK unit: perform exactly one unit of the workload for this key (derive request ids, names and payloads from key so a repeated key reproduces an earlier request)
+        throw new NotImplementedException("DLA-HOOK unit not filled");
+    }
+
+    /// <summary>
+    /// Time limit of this process in seconds (`dla harness run` sets DLA_TIME_LIMIT_SECS from the
+    /// harness timeout; 0 or unset = no fitting). Once MinStep units of a round have run (inside
+    /// the first round, so one slow round cannot outlast the limit before the first look) and
+    /// after every round, the loop lowers the step of the round in progress and of the rounds left
+    /// when the units left would not fit (margin: 15 percent and 5 seconds), never below MinStep.
+    /// 10 units: with fewer, the per-round costs (the forced collection and the checkpoint) and
+    /// the heap noise swamp a leak of one entry per unit. The x axis stays the cumulative unit
+    /// count.
+    /// </summary>
+    private static readonly double LimitSecs = DoubleEnv("DLA_TIME_LIMIT_SECS");
+    private const int MinStep = 10;
+    private static int step;
+    private static int done;
+    private static bool warned;
+    private static readonly Stopwatch LoopClock = new Stopwatch();
+
+    /// <summary>Lowers <c>step</c> when the units left would not fit; <paramref name="inRound"/> units of the round have run.</summary>
+    private static void Fit(int round, int total, int inRound)
+    {
+        if (!(LimitSecs > 0) || done == 0)
+        {
+            return;
+        }
+        int left = total - round;
+        double perUnit = LoopClock.Elapsed.TotalSeconds / done;
+        double uptime = (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds;
+        double budget = LimitSecs * 0.85 - 5 - uptime;
+        double need = perUnit * ((double)step - inRound + (double)step * left);
+        if (need <= budget)
+        {
+            return;
+        }
+        int units = (int)(budget / perUnit);
+        int lowered = Math.Max(Math.Min(MinStep, step), Math.Min(step, (units + inRound) / (left + 1)));
+        if (lowered < step)
+        {
+            Limit(string.Format(CultureInfo.InvariantCulture,
+                "the driver lowered its step from {0} to {1} units per round in round {2} (after {3} units of it): one unit takes {4:F1} ms and the {5} s time limit would cut the process (the x axis is still the cumulative unit count)",
+                step, lowered, round, inRound, perUnit * 1000, LimitSecs));
+            step = lowered;
+        }
+        need = perUnit * ((double)step - inRound + (double)step * left);
+        if (!warned && need > budget)
+        {
+            warned = true;
+            Limit(string.Format(CultureInfo.InvariantCulture,
+                "the unit is too slow for a series: even {0} units per round (the floor) needs {1:F0} s for the units left and {2:F0} s remain; make the unit cheaper (one call, no sleeps, smaller payloads) or raise timeout_secs in harness.json",
+                step, need, Math.Max(0.0, budget)));
+        }
+    }
+
+    // The agent's two entry points, found in the AppDomain data (null when the agent is not loaded).
+    private static void Limit(string text)
+    {
+        Action<string> limit = AppDomain.CurrentDomain.GetData("DlaAgent.Limit") as Action<string>;
+        if (limit != null)
+        {
+            limit(text);
+        }
+    }
+
+    private static void Checkpoint(long x, bool last)
+    {
+        Action<long, bool> checkpoint = AppDomain.CurrentDomain.GetData("DlaAgent.Checkpoint") as Action<long, bool>;
+        if (checkpoint != null)
+        {
+            checkpoint(x, last);
+        }
+    }
+
+    /// <summary>Runs the rounds.</summary>
+    public static int Main(string[] args)
+    {
+        int code = 0;
+        try
+        {
+            Run();
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine(e);
+            code = 1;
+        }
+        // The process ends when the loop is done and the last checkpoint is written: threads and
+        // servers of the units must not hold it until the kill.
+        Console.Out.Flush();
+        Console.Error.Flush();
+        Environment.Exit(code);
+        return code;
+    }
+
+    private static void Run()
+    {
+        if (AppDomain.CurrentDomain.GetData("DlaAgent.Checkpoint") == null)
+        {
+            Console.Error.WriteLine("DLA driver: the DLA agent is not loaded (DOTNET_STARTUP_HOOKS, DLA_MODE=driver, DLA_ENTRY_ASSEMBLY=DlaDriver, DLA_HARNESS_OUT): no records are written");
+        }
+        int stepDefault = IntEnv("DLA_STEP", @@DLA_STEP@@);
+        int warmup = IntEnv("DLA_WARMUP", @@DLA_WARMUP@@);
+        int rounds = IntEnv("DLA_ROUNDS", @@DLA_ROUNDS@@);
+        int repeat = Math.Max(1, IntEnv("DLA_REPEAT", @@DLA_REPEAT@@));
+        bool repeated = Environment.GetEnvironmentVariable("DLA_KEY_MODE") == "repeated";
+
+        Setup();
+        int total = warmup + rounds;
+        step = stepDefault;
+        done = 0;
+        LoopClock.Restart();
+        for (int round = 1; round <= total; round++)
+        {
+            for (int k = 0; k < step; k++)
+            {
+                int i = ++done;
+                Unit(i, repeated ? i % repeat : i);
+                if (k + 1 == Math.Min(MinStep, stepDefault))
+                {
+                    Fit(round, total, k + 1);
+                }
+            }
+            if (round == total)
+            {
+                string line = ChoicesNote(done);
+                if (line != null)
+                {
+                    Limit(line);
+                }
+                string threads = ThreadsNote();
+                if (threads != null)
+                {
+                    Limit(threads);
+                }
+            }
+            Checkpoint(done, round == total);
+            if (round < total)
+            {
+                Fit(round + 1, total, 0);
+            }
+        }
+    }
+
+    private static double DoubleEnv(string name)
+    {
+        string v = Environment.GetEnvironmentVariable(name);
+        double d;
+        return !string.IsNullOrEmpty(v) && double.TryParse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
+    }
+
+    private static int IntEnv(string name, int fallback)
+    {
+        string v = Environment.GetEnvironmentVariable(name);
+        int n;
+        return !string.IsNullOrEmpty(v) && int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) ? n : fallback;
+    }
+}

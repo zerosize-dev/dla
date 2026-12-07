@@ -63,6 +63,12 @@ pub fn gate(est: &Estimate, free_disk: Option<u64>, memory: Option<u64>) -> Vec<
     reasons
 }
 
+/// The expected size of a `dotnet-dump --type Heap` file: 4 x the resident size (a dump of a
+/// small app was measured at about 2.7 x its resident size).
+pub fn dotnet_dump_estimate(resident: u64) -> u64 {
+    resident.saturating_mul(4).max(64 << 20)
+}
+
 /// `dump * 1.2 > free`, in integers.
 pub fn dump_exceeds_disk(dump: u64, free: u64) -> bool {
     u128::from(dump) * 12 > u128::from(free) * 10
@@ -278,6 +284,13 @@ mod tests {
         assert!(!dump_exceeds_disk(100, 120));
         assert!(dump_exceeds_disk(100, 119));
         assert!(!dump_exceeds_disk(0, 0));
+    }
+
+    #[test]
+    fn dotnet_dump_estimate_is_four_times_the_resident_size() {
+        assert_eq!(dotnet_dump_estimate(100 << 20), 400 << 20);
+        assert_eq!(dotnet_dump_estimate(1), 64 << 20);
+        assert_eq!(dotnet_dump_estimate(u64::MAX), u64::MAX);
     }
 
     #[test]

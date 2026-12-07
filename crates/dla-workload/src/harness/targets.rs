@@ -535,6 +535,17 @@ fn probe_text(project: &Path, a: &Asked, probes: &[ProbeSpec]) -> Option<String>
         ProbeTarget::JvmInstance { class, field } => format!(
             "instance field {class}.{field}, read on the live instances of {class} that a walk finds from the static fields of the project's classes, the thread-local values and this class's fields: keep the object that owns it in a static field of this class"
         ),
+        ProbeTarget::DotnetStatic { type_name, field } => {
+            format!(
+                "static field {type_name}.{field}, read by reflection (its size, count or length)"
+            )
+        }
+        ProbeTarget::DotnetClass { type_name } => {
+            format!("the static fields of {type_name}, read by reflection")
+        }
+        ProbeTarget::DotnetInstance { type_name } => format!(
+            "instance fields of {type_name}: not read by a probe (not supported for dotnet: instance probes need a heap walk; use the heap capture)"
+        ),
         ProbeTarget::GoVar { package_dir, name } => {
             format!("package variable {package_dir}.{name}")
         }
@@ -615,6 +626,9 @@ pub fn key_note(
             "a new allocation per unit when the key is a pointer or an id taken from one; a `static` is ONE for the whole run"
         }
         Runtime::Native => "a new object allocated per unit, not one shared object",
+        Runtime::Dotnet => {
+            "`new`, or a lambda that captures a local of the unit; a static lambda or a method group is ONE object (one delegate) for the whole run"
+        }
     };
     Some(format!(
         "the key comes from the caller (a parameter of the writer): the holder grows only when each unit passes a key it has not seen. A key compared by value (a string, a number, a value type): build it from the unit's key. A key compared by identity (a function, a lambda, a listener, a class, an object without its own equality) must be a fresh object per unit: {fresh}"
@@ -771,6 +785,7 @@ pub fn setup_hook(rt: dla_core::runtime::Runtime) -> &'static str {
         Runtime::Go => "`func dlaSetup()` in zz_dla_driver_test.go",
         Runtime::Rust => "`fn setup() -> State` in dla_harness.rs",
         Runtime::Native => "`static void setup(void)` in dla_harness.c",
+        Runtime::Dotnet => "`static void Setup()` in DlaHarness.cs",
     }
 }
 
@@ -1269,6 +1284,9 @@ pub fn thread_note(rt: dla_core::runtime::Runtime) -> String {
         }
         Runtime::Native => {
             "run units on a new thread per unit that ends, and on a few threads that live across units"
+        }
+        Runtime::Dotnet => {
+            "run units as tasks on the thread pool (Task.Run), on a few long-lived threads, and on a new Thread per unit that ends (start it and join it)"
         }
     };
     format!(

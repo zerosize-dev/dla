@@ -11,6 +11,7 @@ use crate::{
     parse::{Lang, tree_sitter::Node},
 };
 
+pub mod csharp;
 pub mod go;
 pub mod java;
 pub mod kotlin;
@@ -168,6 +169,7 @@ fn class_kinds(lang: Lang) -> &'static [&'static str] {
         Lang::Rust => &["impl_item", "trait_item"],
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &["class_declaration", "class"],
         Lang::Cpp => &["class_specifier", "struct_specifier"],
+        Lang::CSharp => csharp::CLASS_KINDS,
         _ => &[],
     }
 }
@@ -188,6 +190,7 @@ fn fn_kinds(lang: Lang) -> &'static [&'static str] {
         Lang::Python => &["function_definition"],
         Lang::C | Lang::Cpp => &["function_definition"],
         Lang::Kotlin => &[],
+        Lang::CSharp => csharp::FN_KINDS,
     }
 }
 

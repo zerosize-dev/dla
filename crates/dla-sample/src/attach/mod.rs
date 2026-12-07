@@ -1,5 +1,5 @@
 //! Attaching a tool to a process DLA did not start: `jcmd`, the Node.js inspector, `memray`,
-//! `heaptrack` and `goref`.
+//! `heaptrack`, `goref`, `bpftrace` and the .NET diagnostic tools.
 //!
 //! Every backend has two steps. [`plan`] only reads (the target's identity, which tools exist,
 //! a read-only size probe) and returns a [`Plan`]: the expected signal, the stopping condition,
@@ -11,6 +11,7 @@
 //! arguments of [`preflight`].
 
 mod bpftrace;
+mod dotnet;
 mod goref;
 mod heaptrack;
 mod jcmd;
@@ -58,6 +59,8 @@ pub enum Backend {
     Goref,
     /// `bpftrace` over the mmap, munmap and brk tracepoints, filtered to one process.
     Bpftrace,
+    /// The .NET diagnostic tools (`dotnet-gcdump`, `dotnet-dump`, `dotnet-counters`, `dotnet-trace`).
+    Dotnet,
 }
 
 /// An operation of a backend.
@@ -85,13 +88,14 @@ pub enum Op {
 
 impl Backend {
     /// All backends, in the order the help lists them.
-    pub const ALL: [Backend; 6] = [
+    pub const ALL: [Backend; 7] = [
         Backend::Jcmd,
         Backend::NodeInspector,
         Backend::Memray,
         Backend::Heaptrack,
         Backend::Goref,
         Backend::Bpftrace,
+        Backend::Dotnet,
     ];
 
     /// The name used on the command line.
@@ -103,6 +107,7 @@ impl Backend {
             Self::Heaptrack => "heaptrack",
             Self::Goref => "goref",
             Self::Bpftrace => "bpftrace",
+            Self::Dotnet => "dotnet",
         }
     }
 
@@ -124,6 +129,7 @@ impl Backend {
             Self::NodeInspector => &[Op::Memory, Op::HeapSnapshot],
             Self::Memray | Self::Heaptrack | Self::Bpftrace => &[Op::Record],
             Self::Goref => &[Op::HeapProfile],
+            Self::Dotnet => &[Op::Histogram, Op::HeapDump, Op::Memory, Op::Record],
         }
     }
 }
@@ -156,6 +162,13 @@ pub fn resolve(backend: &str, op: &str) -> Result<(Backend, Op), String> {
     };
     match b.ops().iter().find(|o| o.name() == op) {
         Some(o) => Ok((b, *o)),
+        None if b == Backend::Dotnet => {
+            let ops: Vec<_> = b.ops().iter().map(|o| o.name()).collect();
+            Err(format!(
+                "not supported for dotnet: {op}; its operations are {}",
+                ops.join(", ")
+            ))
+        }
         None => {
             let ops: Vec<_> = b.ops().iter().map(|o| o.name()).collect();
             Err(format!(
@@ -193,6 +206,7 @@ pub struct TierNeed {
 pub fn tier_for(backend: Backend, op: Op) -> TierNeed {
     let (tier, why) = match (backend, op) {
         (Backend::Jcmd, Op::HeapDump) => (4, "a heap dump captures memory contents"),
+        (Backend::Dotnet, Op::HeapDump) => (4, "a heap dump captures memory contents"),
         (Backend::NodeInspector, Op::HeapSnapshot) => {
             (4, "a heap snapshot captures memory contents")
         }
@@ -205,6 +219,10 @@ pub fn tier_for(backend: Backend, op: Op) -> TierNeed {
         (Backend::Heaptrack, _) => (3, "heaptrack injects a library through a debugger (ptrace)"),
         (Backend::Goref, _) => (3, "goref reads the process through a debugger (ptrace)"),
         (Backend::Bpftrace, _) => (3, "bpftrace loads eBPF programs into the kernel (root)"),
+        (Backend::Dotnet, _) => (
+            2,
+            "the .NET tools attach to a running process over its diagnostics socket",
+        ),
     };
     TierNeed { tier, why }
 }
@@ -271,6 +289,7 @@ pub(crate) enum Detail {
     Heaptrack(heaptrack::Prep),
     Goref(goref::Prep),
     Bpftrace(bpftrace::Prep),
+    Dotnet(dotnet::Prep),
 }
 
 /// Reads what is needed to plan the attach; changes nothing on the target (the Node
@@ -283,6 +302,7 @@ pub fn plan(req: &Request) -> Result<Plan, AttachError> {
         Backend::Heaptrack => heaptrack::plan(req),
         Backend::Goref => goref::plan(req),
         Backend::Bpftrace => bpftrace::plan(req),
+        Backend::Dotnet => dotnet::plan(req),
     }
 }
 
@@ -402,6 +422,7 @@ fn run_backend(
         Detail::Heaptrack(ref p) => heaptrack::run(p, plan, req, out_dir, t),
         Detail::Goref(ref p) => goref::run(p, plan, req, out_dir, t),
         Detail::Bpftrace(ref p) => bpftrace::run(p, plan, req, out_dir, t),
+        Detail::Dotnet(ref p) => dotnet::run(p, plan, req, out_dir, t),
     }
 }
 
@@ -597,6 +618,19 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_refuses_what_it_does_not_do_by_name() {
+        assert_eq!(
+            resolve("dotnet", "heap-dump").unwrap(),
+            (Backend::Dotnet, Op::HeapDump)
+        );
+        let e = resolve("dotnet", "thread-dump").unwrap_err();
+        assert!(
+            e.starts_with("not supported for dotnet: thread-dump"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn every_op_of_every_backend_has_a_name_that_resolves_back() {
         for b in Backend::ALL {
             for &o in b.ops() {
@@ -619,5 +653,9 @@ mod tests {
         assert_eq!(t(Backend::Heaptrack, Op::Record), 3);
         assert_eq!(t(Backend::Goref, Op::HeapProfile), 3);
         assert_eq!(t(Backend::Bpftrace, Op::Record), 3);
+        assert_eq!(t(Backend::Dotnet, Op::Histogram), 2);
+        assert_eq!(t(Backend::Dotnet, Op::Memory), 2);
+        assert_eq!(t(Backend::Dotnet, Op::Record), 2);
+        assert_eq!(t(Backend::Dotnet, Op::HeapDump), 4);
     }
 }

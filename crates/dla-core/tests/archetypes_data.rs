@@ -1,5 +1,5 @@
 //! Consistency of the shipped archetype data: `data/archetypes.toml`, the known-leak
-//! table and its generated reference, the six `<lang>-archetypes.md` tables, and the
+//! table and its generated reference, the seven `<lang>-archetypes.md` tables, and the
 //! fixtures' answer keys.
 
 use std::{
@@ -265,7 +265,7 @@ fn known_leaks_reference_is_generated_from_the_table() {
     );
 }
 
-// ---- the six prose tables ----------------------------------------------------------------
+// ---- the seven prose tables ----------------------------------------------------------------
 
 const OPENING: &str = "A row match opens a hypothesis and carries no verdict.";
 const HEADER: [&str; 5] = [
@@ -277,13 +277,14 @@ const HEADER: [&str; 5] = [
 ];
 
 /// The rows shipped per runtime: exactly the rows with a decoy/control pair (decision D1).
-const ROWS: [(&str, &[&str]); 6] = [
+const ROWS: [(&str, &[&str]); 7] = [
     ("jvm", &["L-COLLECT", "L-TLS", "L-UNLOAD", "L-STALE"]),
     ("go", &["L-WORKER"]),
     ("node", &["L-REGISTER", "L-CAPTURE"]),
     ("python", &["L-COLLECT"]),
     ("rust", &["L-CYCLE", "L-OWNERSHIP"]),
     ("native", &["L-HANDLE"]),
+    ("dotnet", &["L-COLLECT", "L-REGISTER", "L-WORKER"]),
 ];
 
 fn cells(line: &str) -> Vec<String> {

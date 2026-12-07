@@ -966,6 +966,7 @@ pub(crate) fn analyze(path: &Path, p: &Params) -> Result<HeapSummary, HprofError
         version: header.version.clone(),
         id_size: header.id_size,
         timestamp_ms: header.timestamp_ms,
+        taken: None,
     };
     let mut stats = Stats {
         file_bytes,

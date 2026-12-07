@@ -462,6 +462,26 @@ fn label_with_the_printed_fixes(
             o = label_call(fx, id, cause, Some(&ev), &note);
             continue;
         }
+        // `dla trend <S>`: the growth records of a series made by a summarize step (the
+        // heap-graph dumps) exist only after the series is trended.
+        if fix.contains("dla trend ") {
+            let mut trended = 0;
+            for s in fx
+                .run_dir()
+                .map(|d| untrended_series(&d))
+                .unwrap_or_default()
+            {
+                if narrowed.insert(format!("trend {s}")) {
+                    fx.call_quiet(&["trend", &s]);
+                    trended += 1;
+                }
+            }
+            if trended > 0 {
+                followed.push("trend".to_owned());
+                o = label_call(fx, id, cause, None, &note);
+                continue;
+            }
+        }
         let mut ran = 0;
         for op in summarize_ops_in(&fix) {
             if !narrowed.insert(op.clone()) {
@@ -491,6 +511,42 @@ fn label_with_the_printed_fixes(
         o = label_call(fx, id, cause, None, &note);
     }
     (o, followed)
+}
+
+/// The series of the run that no trend report covers yet, in id order.
+fn untrended_series(run_dir: &Path) -> Vec<String> {
+    let ids = |dir: &str, key: Option<&str>| -> Vec<String> {
+        let Ok(rd) = fs::read_dir(run_dir.join(dir)) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().is_none_or(|x| x != "json") {
+                    return None;
+                }
+                match key {
+                    None => path.file_stem().map(|n| n.to_string_lossy().into_owned()),
+                    Some(k) => fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .and_then(|v| v[k].as_str().map(str::to_owned)),
+                }
+            })
+            .collect()
+    };
+    let done = ids("trend", Some("series"));
+    let mut out: Vec<String> = ids("series", None)
+        .into_iter()
+        .filter(|s| !done.contains(s))
+        .collect();
+    out.sort_by_key(|s| {
+        (
+            s.trim_start_matches('S').parse::<u32>().unwrap_or(u32::MAX),
+            s.clone(),
+        )
+    });
+    out
 }
 
 /// For a label refused for missing evidence: the gate result and reasons of each summarize
@@ -1631,6 +1687,7 @@ case "$1 $2" in
   fi
   echo '{"ok":true}';;
 "summarize heap-graph") touch narrowed; echo '{"ok":true}';;
+"trend S9") touch narrowed; echo '{"ok":true}';;
 "ledger add") echo '{"ok":true,"id":"F12"}';;
 "ledger duplicate") echo '{"ok":true}';;
 "alloc-test H1")
@@ -1776,6 +1833,9 @@ cause = "{cause}"
         fs::create_dir_all(project.join(".dla/R1")).unwrap();
         fs::write(project.join(".dla/current"), "R1\n").unwrap();
         fs::write(project.join(".dla/R1/ledger.jsonl"), LEDGER).unwrap();
+        // A series that no trend covers: the summarize step made it.
+        fs::create_dir_all(project.join(".dla/R1/series")).unwrap();
+        fs::write(project.join(".dla/R1/series/S9.json"), "{}").unwrap();
         fs::write(project.join("gate1.json"), GATE1).unwrap();
         fs::write(project.join("gate2.json"), gate2).unwrap();
         let log = t.path().join("calls.log");
@@ -2011,6 +2071,22 @@ cause = "{cause}"
             row.policy.labels[0].result,
             "ok (after summarize heap-graph --finding)"
         );
+        // `dla trend <S>`: the series no trend covers is trended, then the label is tried.
+        let (row, calls) = drive_fake(
+            &e,
+            false,
+            &[(
+                "FAKE_LABEL_FIX",
+                "dla harness run <H>, dla trend <S>   (a passing column tied to F1)",
+            )],
+        );
+        let lines: Vec<&str> = calls.lines().collect();
+        let trended = lines
+            .iter()
+            .position(|l| *l == "trend S9")
+            .expect("trend S9");
+        assert!(lines[trended + 1..].contains(&"ledger label F1 --as L-COLLECT"));
+        assert_eq!(row.policy.labels[0].result, "ok (after trend)");
         // A fix that names nothing the policy can do stays a refusal.
         let (row, _) = drive_fake(
             &e,

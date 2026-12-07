@@ -31,6 +31,8 @@ pub mod alloc_json;
 pub mod alloc_stack;
 pub mod compat;
 pub mod dhat;
+pub mod dla_clrmd;
+pub mod dotnet_gcdump_types;
 pub mod emit;
 pub mod exec;
 pub mod go_goroutine;
@@ -374,6 +376,7 @@ pub trait Adapter: Sync {
 /// adapter is one line here.
 pub fn registry() -> &'static [&'static dyn Adapter] {
     static ALL: &[&dyn Adapter] = &[
+        &dla_clrmd::DlaClrmd,
         &hprof::DlaHprof,
         &vgdb::ValgrindVgdb,
         // Exact sniffers first: the HPROF reader takes any .gz.
@@ -405,6 +408,7 @@ pub fn registry() -> &'static [&'static dyn Adapter] {
         &py_memray::PyMemray,
         &py_retain::PyRetain,
         &py_types::PyTypes,
+        &dotnet_gcdump_types::DotnetGcdumpTypes,
         &py_resources::PyResources,
         &jfr::JfrOldObjectSample,
     ];

@@ -12,6 +12,7 @@
 //! | Node | the script text (`node load.js --iterations 2000`), quoted `"--iterations"`, an `iterations:` key of the argument defaults object, `.option('--iterations <n>')` |
 //! | JVM | `Integer.parseInt(args[0])` (positional), `"--iterations".equals(args[i])`; a `build.sh run` that forwards `$2` |
 //! | Rust | `a == "--iterations"` while walking `env::args()`, clap `#[arg(long)] iterations` |
+//! | C# | `int.Parse(args[0])`, `int.TryParse(args[0], ...)`, `Convert.ToInt32(args[0])`, `"--iterations"` compared with an argument |
 //! | C and C++ | `strcmp(argv[i], "--iterations")`, `getopt` with `case 'n'` |
 //!
 //! The result is a template with `{n}` (`--iterations {n}`, `-n {n}`, `{n}`) and, when the
@@ -356,6 +357,50 @@ fn jvm(text: &str, script: Option<&str>) -> Option<IterationArg> {
     })
 }
 
+static CS_POSITIONAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:(?:int|long|uint|ulong)\.(?:Parse|TryParse)|Convert\.ToU?Int(?:32|64))\(\s*args\[(\d)\]",
+    )
+    .expect("static regex")
+});
+static CS_DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"args\.Length\s*>\s*0\s*\?[^:\n]*:\s*([\d_]+)|args\.Length\s*(?:==|<)\s*[01]\s*\?\s*([\d_]+)",
+    )
+    .expect("static regex")
+});
+static CS_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:==|\.Equals\()\s*"(-{1,2}[A-Za-z][\w-]*)"|"(-{1,2}[A-Za-z][\w-]*)"\s*=="#)
+        .expect("static regex")
+});
+
+/// C#: a flag compared with an argument, else a positional `args[0]` parsed as a number.
+fn dotnet(text: &str) -> Option<IterationArg> {
+    let flags: Vec<Opt> = CS_FLAG
+        .captures_iter(text)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| Opt {
+            flag: m.as_str().to_owned(),
+            default: None,
+        })
+        .collect();
+    if let Some(o) = best(flags) {
+        return Some(arg(o));
+    }
+    let pos = CS_POSITIONAL.captures(text)?;
+    if &pos[1] != "0" {
+        return None;
+    }
+    let default = CS_DEFAULT
+        .captures(text)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .and_then(|m| number(m.as_str()));
+    Some(IterationArg {
+        template: "{n}".into(),
+        default,
+    })
+}
+
 static RUST_OPT_CMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"==\s*"(-{1,2}[A-Za-z][\w-]*)"|"(-{1,2}[A-Za-z][\w-]*)"\s*=="#)
         .expect("static regex")
@@ -543,6 +588,7 @@ pub fn detect(
         }
         Runtime::Rust => rust(&text),
         Runtime::Native => native(&text),
+        Runtime::Dotnet => dotnet(&text),
     }
 }
 
@@ -556,6 +602,19 @@ mod tests {
 
     fn t(arg: Option<IterationArg>) -> (Option<String>, Option<u64>) {
         arg.map_or((None, None), |a| (Some(a.template), a.default))
+    }
+
+    #[test]
+    fn dotnet_positional_and_flag() {
+        let pos = "var n = args.Length > 0 ? int.Parse(args[0]) : 500;";
+        assert_eq!(t(dotnet(pos)), (Some("{n}".into()), Some(500)));
+        assert_eq!(
+            t(dotnet("var n = int.Parse(args[0]);")),
+            (Some("{n}".into()), None)
+        );
+        assert_eq!(dotnet("var n = int.Parse(args[1]);"), None);
+        let flag = r#"if (args[i] == "--iterations") n = int.Parse(args[i + 1]);"#;
+        assert_eq!(t(dotnet(flag)), (Some("--iterations {n}".into()), None));
     }
 
     #[test]

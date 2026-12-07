@@ -1,0 +1,6 @@
+{
+  "op": "type-histogram-diff",
+  "inputs": ["types-1.txt", "types-2.txt", "types-3.txt"],
+  "secrets": ["AKIAIOSFODNN7EXAMPLE1"],
+  "note": "three real dotnet-gcdump report outputs (10.0.750501, runtime 8) of a tiny app that keeps adding byte arrays to a static list; one runtime type name is renamed to carry a planted key"
+}

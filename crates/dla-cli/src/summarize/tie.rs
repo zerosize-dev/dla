@@ -57,6 +57,14 @@ impl TieReason {
         }
     }
 
+    /// A tie of a thread holder to the finding of a via holder that holds the same set.
+    pub fn same_set(via_key: &str) -> Self {
+        Self {
+            rule: "holder",
+            key: format!("same set as {via_key}"),
+        }
+    }
+
     /// A tie by site identity.
     pub fn site(key: &str) -> Self {
         Self {
@@ -99,6 +107,7 @@ fn runtime_of_site(site: &str) -> Option<Runtime> {
         "py" => Some(Runtime::Python),
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some(Runtime::Node),
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Runtime::Native),
+        "cs" => Some(Runtime::Dotnet),
         _ => None,
     }
 }
@@ -431,7 +440,7 @@ fn passing_holder_keys(ledger: &Ledger) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for e in ledger.evidence() {
         if e.kind != EvidenceKind::GrowthSeries
-            || e.tool.name != "dla-hprof"
+            || !matches!(e.tool.name.as_str(), "dla-hprof" | "dla-clrmd")
             || e.result.get("gate").and_then(Value::as_str) != Some("pass")
         {
             continue;
@@ -457,7 +466,7 @@ fn passing_holder_keys(ledger: &Ledger) -> BTreeSet<String> {
 
 impl AccIndex {
     /// Reads `summaries/*.json` of the run directory: the accumulation class of each
-    /// holder that passed a dump series of the run (`holder:<key>` in a `dla-hprof`
+    /// holder that passed a dump series of the run (`holder:<key>` in a `dla-hprof` or `dla-clrmd`
     /// growth evidence). Files that are not heap summaries are skipped.
     pub fn load(ledger: &Ledger, run_dir: &Path) -> Self {
         let mut idx = Self::default();

@@ -35,6 +35,7 @@
 //! * `exec`: child processes with a timeout.
 
 mod build;
+pub mod dotnet_toolchain;
 mod exec;
 mod ffi;
 pub mod go_toolchain;
@@ -64,7 +65,7 @@ use dla_core::{
 };
 use serde_json::json;
 
-pub use registry::{BACKENDS, Backend};
+pub use registry::{BACKENDS, Backend, DOTNET_TOOLS_HINT, DotnetTools, resolve_dotnet_tools};
 pub use tier3::native_worker;
 
 /// Schema version of `probe.json`.
@@ -163,6 +164,15 @@ pub fn run_with(
         go: runtimes
             .contains(&Runtime::Go)
             .then(|| go_toolchain::probe(&ctx.project, opts.tool_timeout)),
+        dotnet: runtimes.contains(&Runtime::Dotnet).then(|| {
+            dotnet_toolchain::probe(
+                &ctx.project,
+                tree.files.iter().any(|f| f.ends_with(".slnx")),
+                tools_dir,
+                path_var,
+                opts.tool_timeout,
+            )
+        }),
         known_leaks,
         left_out,
     };
@@ -198,7 +208,7 @@ pub fn run_with(
     }
     let evidence = ctx.add_evidence(&mut ledger, spec)?;
 
-    record_coverage(ctx, &report)?;
+    record_coverage(ctx, &report, tools_dir)?;
 
     Ok(StageOutcome {
         evidence: vec![evidence.to_string()],
@@ -217,14 +227,21 @@ fn known_leak_verdicts(
     tree: &scan::Tree,
     detected: &[scan::Detected],
 ) -> (Vec<dla_core::probe::KnownLeakVerdict>, Option<String>) {
-    let Ok(dir) = ctx.data_files_dir() else {
-        return (Vec::new(), None);
+    let (verdicts, note) = match ctx.data_files_dir() {
+        Err(_) => (Vec::new(), None),
+        Ok(dir) => match known_leaks::load(&dir) {
+            Ok(Some(file)) => (known_leaks::evaluate(tree, detected, &file), None),
+            Ok(None) => (Vec::new(), None),
+            Err(e) => (Vec::new(), Some(format!("known leaks not checked: {e}"))),
+        },
     };
-    match known_leaks::load(&dir) {
-        Ok(Some(file)) => (known_leaks::evaluate(tree, detected, &file), None),
-        Ok(None) => (Vec::new(), None),
-        Err(e) => (Vec::new(), Some(format!("known leaks not checked: {e}"))),
-    }
+    // Runtimes without entries (dotnet) are said to have none, whether or not the data
+    // file was read.
+    let note = match (note, known_leaks::no_entries_note(detected)) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
+    (verdicts, note)
 }
 
 /// The known-leak IDs that hold or may hold, for the bounded summaries.
@@ -283,6 +300,9 @@ fn summarize(r: &ProbeReport) -> Summary {
         "go": go_summary(r),
         "known_leaks": known_leak_ids(r),
     });
+    if r.dotnet.is_some() {
+        evidence_result["dotnet"] = dotnet_summary(r);
+    }
     if !left_out.is_empty() {
         evidence_result["left_out"] = json!(left_out);
     }
@@ -312,6 +332,9 @@ fn summarize(r: &ProbeReport) -> Summary {
             "container": !r.privilege.container.is_empty(),
         },
     });
+    if r.dotnet.is_some() {
+        cli["dotnet"] = dotnet_summary(r);
+    }
     if !left_out.is_empty() {
         cli["left_out"] = json!(left_out);
         cli["left_out_note"] = json!(LEFT_OUT_NOTE);
@@ -349,6 +372,24 @@ fn go_summary(r: &ProbeReport) -> serde_json::Value {
     }
 }
 
+/// The .NET toolchain facts as a small JSON object (`null` for a project with no C#).
+fn dotnet_summary(r: &ProbeReport) -> serde_json::Value {
+    match &r.dotnet {
+        Some(d) => json!({
+            "sdks": d.sdks,
+            "runtimes": d.runtimes.len(),
+            "global_json": d.global_json.as_ref().map(|g| json!({
+                "sdk_version": g.sdk_version,
+                "roll_forward": g.roll_forward,
+                "resolves": g.resolves,
+            })),
+            "tools_missing": d.tools.iter().filter(|t| !t.available).map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            "notes": d.notes,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// `full` when it fits the evidence size limit, else the compact `counts` form.
 fn bounded(full: serde_json::Value, counts: &serde_json::Value) -> serde_json::Value {
     let limit = dla_core::MAX_RESULT_BYTES - 200;
@@ -364,7 +405,11 @@ fn bounded(full: serde_json::Value, counts: &serde_json::Value) -> serde_json::V
 /// The `sonar` row's reason before a sweep adds the backends that ran.
 const SONAR_REASON: &str = "server-only: S5164 and S2095 are evaluated on a SonarQube or SonarCloud server, which DLA does not query";
 
-fn record_coverage(ctx: &ToolCtx, r: &ProbeReport) -> Result<(), Refusal> {
+fn record_coverage(
+    ctx: &ToolCtx,
+    r: &ProbeReport,
+    tools_dir: Option<&Path>,
+) -> Result<(), Refusal> {
     CoverageManifest::update(&ctx.run_dir, |m| {
         m.left_out = r.left_out.clone();
         for t in &r.tools {
@@ -422,9 +467,46 @@ fn record_coverage(ctx: &ToolCtx, r: &ProbeReport) -> Result<(), Refusal> {
                 m.set_backend("go", "goroutineleak", go_leak_coverage(g));
             }
         }
+        // The .NET heap and allocation captures need the diagnostic tools and the helper
+        // that `dla install dotnet-diagnostics` puts in the tools directory.
+        if let Some(d) = &r.dotnet {
+            m.set_backend("dotnet", DOTNET_BACKEND, dotnet_coverage(d, tools_dir));
+        }
     })
     .map_err(|e: Error| e.to_refusal())?;
     Ok(())
+}
+
+/// The install target and coverage row name of the .NET diagnostic tools.
+pub const DOTNET_BACKEND: &str = "dotnet-diagnostics";
+
+/// The diagnostic tools the .NET heap and allocation captures run.
+const DOTNET_CAPTURE_TOOLS: [&str; 2] = ["dotnet-gcdump", "dotnet-dump"];
+
+/// The coverage row of the .NET diagnostic tools: `ran` when the capture tools and the
+/// helper assembly are installed, else `missing` with the install command.
+pub fn dotnet_coverage(
+    d: &dla_core::probe::DotnetProbe,
+    tools_dir: Option<&Path>,
+) -> BackendCoverage {
+    let mut absent: Vec<String> = d
+        .tools
+        .iter()
+        .filter(|t| !t.available && DOTNET_CAPTURE_TOOLS.contains(&t.name.as_str()))
+        .map(|t| t.name.clone())
+        .collect();
+    let helper = tools_dir.is_some_and(|t| t.join("dotnet/helper/DlaDotnetTools.dll").is_file());
+    if !helper {
+        absent.push("the DLA .NET helper".to_owned());
+    }
+    if absent.is_empty() {
+        BackendCoverage::ran(None, 0)
+    } else {
+        BackendCoverage::missing(
+            format!("not installed: {}", absent.join(", ")),
+            DOTNET_TOOLS_HINT,
+        )
+    }
 }
 
 /// The coverage row of the goroutineleak profile for a probed toolchain.
@@ -477,6 +559,7 @@ fn toolchain(d: &scan::Detected, timeout: Duration) -> Vec<ToolVersion> {
             }
         }
         Runtime::Python => q.push((build::python_program(), &["--version"], "")),
+        Runtime::Dotnet => q.push(("dotnet", &["--version"], "")),
         Runtime::Native => {
             q.push(("cc", &["--version"], ""));
             if d.build_files.iter().any(|f| f.ends_with("akefile")) {
@@ -538,8 +621,11 @@ fn tool_version(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    // `dotnet --version` fails with code 155 when global.json pins an SDK that is not
+    // installed, and prints an error text: that is no version (the dotnet probe says why).
+    let usable = o.success || (!text.is_empty() && name != "dotnet");
     match registry::version_line(&text) {
-        Some(v) if o.success || !text.is_empty() => ToolVersion {
+        Some(v) if usable => ToolVersion {
             name: name.to_owned(),
             version: Some(v),
             error: None,

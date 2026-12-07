@@ -1,7 +1,7 @@
 # DLA: Detect Leak Anywhere
 
 DLA is a Claude Code plugin that diagnoses memory leaks in JVM, Go, Rust, Node.js/TypeScript,
-Python and native code. It is built around one idea: a diagnosis must come with an explanation
+Python, C#/.NET and native code. It is built around one idea: a diagnosis must come with an explanation
 that rests on recorded evidence, and a diagnosis the evidence does not support must say so.
 
 - **Diagnosis with explanation.** Every finding cites the measurements that support it, names the
@@ -97,11 +97,11 @@ static sweep, the M1 benchmark and the M0 foundation). What exists today: the da
 JSON Schemas, the ledger and its state machine with the M3 rules (a finding is confirmed only from
 a passing growth series and a refuted non-leak explanation, and refuted only by a discriminating
 test), the probe, the static sweep, the DLA-owned rules, the holder census, workload discovery,
-analyzer installation, the loop harness for JVM, Go, Rust, Node.js, Python and native code,
+analyzer installation, the loop harness for JVM, Go, Rust, Node.js, Python, C# and native code,
 process sampling, trend statistics, the memory-gap split, the allocator tests, the four entry
 paths (repository, running process, heap dumps, symptom only), one worker per runtime with its own
 ledger slice and a merge that gates the result, run locking, budgets and abort, attaching to a
-running process (jcmd, the Node inspector, memray, heaptrack; goref unverified), the HPROF reader
+running process (jcmd, the Node inspector, memray, heaptrack, the .NET diagnostic tools; goref unverified), the HPROF reader
 with dump-series confirmation, the verifier bundle, the plugin skill and agents, the release
 pipeline and the benchmark in [bench/](bench/README.md). It also has archetype labels
 (`dla ledger label`), strong findings (`dla ledger strong`), checked explanations
@@ -126,7 +126,7 @@ Commands:
 | `dla census --lang <l>` | Adds every process-lifetime holder of one runtime as a candidate, with heuristic writers and removers |
 | `dla workload discover` | Lists the tests, entry points and dev servers a loop can run, ranked by entry points; unrunnable ones are recorded with a reason |
 | `dla harness gen --lang <l>` | Copies the project into a scratch worktree under the run directory and writes a loop harness for a workload (command mode: the workload's own command at growing iteration counts; `--driver`: a loop test with hooks to fill in). `--probe F<n>` (repeatable) and `--next [N]` (the next N pending ranked candidates, at most 8, and then every other pending candidate of the same owner, up to 16 targets in all, marked `sibling_of`) declare targets of the harness, at most 8 asked for per harness (`too-many-targets`); `summary.targets` and a comment block at the top of every driver file list for each target its site, holder, owner, writers, removers, probe and what a unit must do to reach it. Runs nothing and needs no consent |
-| `dla harness run <H>` | Builds the harness once, measures every point with a per-runtime agent, shim or driver, and writes one series per key mode (`--mode fresh\|repeated\|both`). `--capture <kinds>\|all` (JVM: heap, histogram, jfr, nonheap; Node: heap, alloc, nonheap; Go: alloc, nonheap; Python: histogram, alloc, nonheap) and `--tool valgrind\|heaptrack` (Rust and native) also write raw captures and print the `dla summarize` commands that read them. Tier 1 |
+| `dla harness run <H>` | Builds the harness once, measures every point with a per-runtime agent, shim or driver, and writes one series per key mode (`--mode fresh\|repeated\|both`). `--capture <kinds>\|all` (JVM: heap, histogram, jfr, nonheap; Node: heap, alloc, nonheap; Go: alloc, nonheap; Python: histogram, alloc, nonheap; C#: histogram, heap, alloc) and `--tool valgrind\|heaptrack` (Rust and native) also write raw captures and print the `dla summarize` commands that read them. Tier 1 |
 | `dla trend <series>` | Mann-Kendall, Theil-Sen and half-split statistics, the slope gate (counters: every delta at least 1) and a shape for every column; `--against` compares fresh and repeated keys. For every declared target of the harness it also prints a verdict (`grew`, `changed`, `constant`, `not_loaded`, `not_wired`, `executed`, `not_executed`, `unknown`) in `targets` |
 | `dla sample --pid <P>` | Samples a running process (memory, threads, descriptors, cgroup figures and runtime counters) into a time series. Tier 1 for a process DLA started, tier 2 for any other |
 | `dla gap [<series>]` | Splits process memory into runtime-accounted and unexplained; `--residual --all` writes the residual row of every series that has none (what `--residual` writes for each) and prints one summary; with `--residual`, totals each region's growth, subtracts what confirmed findings explain and opens an item for the rest |
@@ -161,9 +161,9 @@ covers a set of tiers, and tiers escalate by intrusiveness:
 | Tier | Covers | Used by |
 |---|---|---|
 | 1 | Build and run project code in a scratch copy under the run directory (builds, tests, harness loops, preload agents, allocator shims, in-process probes), and install analyzers | `dla probe --build`, `dla install`, `dla harness run`, `dla alloc-test`, `dla sample` of a process DLA started |
-| 2 | Observe a running local process DLA did not start (`/proc` sampling, jcmd attach, Node inspector, Python remote exec, a Go pprof endpoint) | `dla sample --pid` of another process, `dla attach` histograms, thread dumps, native-memory summaries, JFR and Node memory figures |
+| 2 | Observe a running local process DLA did not start (`/proc` sampling, jcmd attach, Node inspector, Python remote exec, a Go pprof endpoint, `dotnet-gcdump` and `dotnet-counters` attach) | `dla sample --pid` of another process, `dla attach` histograms, thread dumps, native-memory summaries, JFR and Node memory figures |
 | 3 | Debugger or kernel level (ptrace attach, eBPF, perf, valgrind on a foreign pid; `harness run --tool valgrind` is tier 1) | `dla attach` with memray, heaptrack, goref or bpftrace (Linux, root) |
-| 4 | Capture memory contents (heap dumps, heap snapshots, core dumps); outputs may hold secrets | `dla attach jcmd --op heap-dump`, `dla attach node-inspector --op heap-snapshot` |
+| 4 | Capture memory contents (heap dumps, heap snapshots, core dumps); outputs may hold secrets | `dla attach jcmd --op heap-dump`, `dla attach node-inspector --op heap-snapshot`, `dla attach dotnet --op heap-dump` (`dotnet-dump`, read by the ClrMD helper) |
 
 Seeing raw values in summaries is a separate consent (`--raw-values`). The details, including the
 effects statement `dla sample --pid` prints before it starts, are in

@@ -37,13 +37,14 @@ const DEFAULT_DURATION: &str = "30s";
 /// Flags of `dla attach`.
 #[derive(Args, Debug)]
 pub struct AttachArgs {
-    /// Backend: jcmd, node-inspector, memray, heaptrack, goref, bpftrace.
+    /// Backend: jcmd, node-inspector, memray, heaptrack, goref, bpftrace, dotnet.
     pub backend: String,
     /// Target process ID.
     #[arg(long)]
     pub pid: u32,
     /// Operation: jcmd histogram|heap-dump|thread-dump|nmt|jfr, node-inspector
-    /// memory|heap-snapshot, memray|heaptrack|bpftrace record, goref heap-profile.
+    /// memory|heap-snapshot, memray|heaptrack|bpftrace record, goref heap-profile, dotnet
+    /// histogram|heap-dump|memory|record.
     #[arg(long)]
     pub op: String,
     /// How long recording operations run (jfr, memray, heaptrack).
@@ -74,6 +75,7 @@ fn coverage_worker(b: Backend, run_dir: &Path) -> String {
         Backend::Memray => "python".to_owned(),
         Backend::Heaptrack => "rust".to_owned(),
         Backend::Goref => "go".to_owned(),
+        Backend::Dotnet => "dotnet".to_owned(),
         Backend::Bpftrace => bpftrace_worker(run_dir),
     }
 }
@@ -330,7 +332,12 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: AttachArgs) -> 
     if pre.unverified {
         out["unverified"] = Value::Bool(true);
     }
-    if let Some(f) = files.iter().find(|f| f.path.ends_with(".hprof")) {
+    let heap_file = if backend == Backend::Dotnet {
+        files.iter().find(|f| f.path.ends_with("heap.json"))
+    } else {
+        files.iter().find(|f| f.path.ends_with(".hprof"))
+    };
+    if let Some(f) = heap_file {
         out["next"] = json!(format!("dla summarize heap-graph {}", tc.pointer(&f.path)));
     }
     Ok(crate::out::bound(out))

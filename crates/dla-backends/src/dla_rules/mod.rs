@@ -18,6 +18,7 @@ use dla_core::{
 
 pub mod ast;
 mod chain;
+mod dotnet;
 mod go;
 mod jvm;
 mod native;
@@ -80,6 +81,7 @@ pub fn rules(rt: Runtime) -> &'static [RuleInfo] {
         Runtime::Rust => rust::RULES,
         Runtime::Python => python::RULES,
         Runtime::Native => native::RULES,
+        Runtime::Dotnet => dotnet::RULES,
     }
 }
 
@@ -105,8 +107,11 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
         matches!(
             d,
             "test" | "tests" | "__tests__" | "testdata" | "spec" | "specs"
-        )
-    }) || name.ends_with("_test.go")
+        ) || d.ends_with(".tests")
+            || d.ends_with(".test")
+    }) || name.ends_with("tests.cs")
+        || name.ends_with("test.cs")
+        || name.ends_with("_test.go")
         || name.contains(".test.")
         || name.contains(".spec.")
         || name == "conftest.py"
@@ -115,6 +120,19 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
         || stem.ends_with("test") && stem.len() > 4 && name.ends_with(".java")
         || stem.ends_with("tests") && name.ends_with(".java")
         || stem.ends_with("test") && name.ends_with(".kt")
+}
+
+/// True when `dir` holds a .NET project file.
+fn has_dotnet_project_file(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.filter_map(Result::ok).any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| matches!(x, "csproj" | "fsproj" | "vbproj"))
+        })
+    })
 }
 
 fn collect(
@@ -136,6 +154,11 @@ fn collect(
         let name = e.file_name().to_string_lossy().into_owned();
         if ft.is_dir() {
             if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            // Build output and generated sources of a .NET project sit in bin/ and obj/
+            // next to its project file.
+            if matches!(name.as_str(), "bin" | "obj") && has_dotnet_project_file(dir) {
                 continue;
             }
             // Vendored directories are left out (unless brought back).
@@ -169,6 +192,12 @@ fn collect(
             }
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
+            };
+            // The parser reads the text without a leading BOM, so the stored text must too:
+            // node offsets index into it.
+            let text = match text.strip_prefix('\u{feff}') {
+                Some(t) => t.to_owned(),
+                None => text,
             };
             if let Ok(tree) = parse(lang, &text) {
                 out.push(SrcFile {
@@ -210,6 +239,7 @@ pub fn analyze(files: &[SrcFile], rt: Runtime) -> Vec<StaticHit> {
         Runtime::Rust => rust::check(files),
         Runtime::Python => python::check(files),
         Runtime::Native => native::check(files),
+        Runtime::Dotnet => dotnet::check(files),
     };
     hits.sort_by(|a, b| (&a.file, a.line, &a.rule).cmp(&(&b.file, b.line, &b.rule)));
     hits.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.rule == b.rule);
@@ -246,7 +276,7 @@ pub(crate) fn sites(hits: &[StaticHit], rule: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const TABLES: [(Runtime, &str, &str); 6] = [
+    const TABLES: [(Runtime, &str, &str); 7] = [
         (
             Runtime::Jvm,
             "jvm",
@@ -276,6 +306,11 @@ mod tests {
             Runtime::Native,
             "native",
             include_str!("../../../../data/detectors/native.toml"),
+        ),
+        (
+            Runtime::Dotnet,
+            "dotnet",
+            include_str!("../../../../data/detectors/dotnet.toml"),
         ),
     ];
 
@@ -317,6 +352,54 @@ mod tests {
             rels(&Defaults::for_project(d.path(), &["vendor/lib".to_owned()])),
             ["app/a.py", "vendor/lib/c.py"]
         );
+    }
+
+    fn collect_dotnet(d: &Path) -> Vec<SrcFile> {
+        let defaults = Defaults::for_project(d, &[]);
+        let mut out = Vec::new();
+        collect(
+            d,
+            d,
+            &Lang::of_runtime(Runtime::Dotnet),
+            &|rel| defaults.excluded(rel).is_none(),
+            &defaults,
+            &mut out,
+        );
+        out
+    }
+
+    /// A file that starts with a byte order mark is analysed like one without.
+    #[test]
+    fn a_file_with_a_bom_gives_the_same_hits() {
+        let body = "using System.Collections.Generic;\npublic class C {\n static readonly List<int> L = new();\n public void P(int x){ L.Add(x); }\n}\n";
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("A.cs"), format!("\u{feff}{body}")).unwrap();
+        let files = collect_dotnet(d.path());
+        assert_eq!(files.len(), 1);
+        let hits = analyze(&files, Runtime::Dotnet);
+        assert_eq!(sites(&hits, "dotnet-unbounded-collection"), ["A.cs:3"]);
+    }
+
+    /// bin/ and obj/ are skipped when a project file sits beside them, and not otherwise.
+    #[test]
+    fn bin_and_obj_are_skipped_beside_a_project_file() {
+        let body = "public class X { }\n";
+        let d = tempfile::tempdir().unwrap();
+        for rel in ["T.csproj", "bin/G.cs", "obj/Debug/G.cs", "src/A.cs"] {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let mut rels: Vec<String> = collect_dotnet(d.path())
+            .into_iter()
+            .map(|f| f.rel)
+            .collect();
+        rels.sort();
+        assert_eq!(rels, ["src/A.cs"]);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("bin")).unwrap();
+        std::fs::write(d.path().join("bin/G.cs"), body).unwrap();
+        assert_eq!(collect_dotnet(d.path()).len(), 1);
     }
 
     /// Build logic (Gradle scripts, `buildSrc`) is not parsed at all, so no rule can fire there.
@@ -404,6 +487,9 @@ mod tests {
             "tests/test_a.py",
             "src/a.test.js",
             "src/FooTests.java",
+            "src/Shop.Tests/OrderTests.cs",
+            "src/Shop/CacheTest.cs",
+            "tests/Util.cs",
         ] {
             assert!(is_test_path(p), "{p}");
         }
@@ -412,6 +498,7 @@ mod tests {
             "pkg/a.go",
             "src/latest.py",
             "src/contest.ts",
+            "src/Shop/OrderCache.cs",
         ] {
             assert!(!is_test_path(p), "{p}");
         }

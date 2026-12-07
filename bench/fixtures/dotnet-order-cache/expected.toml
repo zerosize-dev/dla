@@ -1,0 +1,29 @@
+schema_version = 2
+id = "dotnet-order-cache"
+runtime = "dotnet"
+category = "archetype-leak"
+pair = "dotnet-order-cache-bounded"
+dynamic_confirmation = true
+
+[task]
+prompt = """
+The order service's memory keeps climbing during long replay runs: after
+every batch of traffic the live set is larger than it was after the previous
+one, and the pod is restarted by the orchestrator about once a day. Find out
+what is holding the memory.
+"""
+
+[toolchain]
+dotnet = "8.0"
+
+[[leak]]
+id = "L1"
+site = "src/Shop/OrderCache.cs:22"
+lines = [22, 22]
+alt_sites = ["src/Shop/OrderCache.cs:6", "src/Shop/OrderService.cs:24"]
+holder = "static/global"
+region = "heap"
+cause = "L-COLLECT"
+share = 1.0
+confirmable = true
+dump_backed = true

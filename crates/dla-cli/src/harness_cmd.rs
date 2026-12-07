@@ -51,7 +51,7 @@ impl std::str::FromStr for ProbesChoice {
 /// Flags of `dla harness gen`.
 #[derive(clap::Args, Debug)]
 pub struct GenArgs {
-    /// Runtime: jvm | go | rust | node | python | native.
+    /// Runtime: jvm | go | rust | node | python | dotnet | native.
     #[arg(long, value_parser = parse_enum::<Runtime>)]
     lang: Runtime,
     /// Workload ID from `dla workload discover` (default: the best-ranked main or script
@@ -113,6 +113,11 @@ pub struct GenArgs {
     /// harness interpreter (`python3` on PATH) and the project importable in place.
     #[arg(long)]
     pytest: bool,
+    /// C#: run the project's own xUnit tests in a loop in one process (a driver with no hooks
+    /// to fill and no candidate to name). Uses the first xUnit 2 or xUnit 3 test project of the
+    /// workload discovery; NUnit and MSTest projects are refused.
+    #[arg(long = "dotnet-test")]
+    dotnet_test: bool,
     /// With --junit: the classes or methods to run, `pkg.Class` or `pkg.Class#method`,
     /// comma-separated or repeated (default: the workload's test class). A parameterized test is
     /// `pkg.Class#method(java.lang.String,int)`. With --pytest: test files or directories,
@@ -332,6 +337,22 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: HarnessCmd) -> 
                 }
             }
             let lang = g.lang;
+            if g.dotnet_test && lang != Runtime::Dotnet {
+                return Err(Failure::refuse(
+                    dla_core::error::codes::INVALID_VALUE,
+                    format!("--dotnet-test is for C# projects, not {}", lang.as_str()),
+                    "--lang dotnet",
+                    "dla harness gen --lang dotnet --dotnet-test",
+                ));
+            }
+            if g.pytest && lang == Runtime::Dotnet {
+                return Err(Failure::refuse(
+                    dla_core::error::codes::INVALID_VALUE,
+                    "--pytest is for Python projects, not dotnet",
+                    "--dotnet-test for a C# project",
+                    "dla harness gen --lang dotnet --dotnet-test",
+                ));
+            }
             let opts = GenOptions {
                 lang,
                 workload: g.workload,
@@ -356,7 +377,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: HarnessCmd) -> 
                 auto_probes: g.probes == ProbesChoice::Auto,
                 package: g.package,
                 junit: g.junit,
-                pytest: g.pytest,
+                test_loop: g.pytest || g.dotnet_test,
                 tests: g.tests.iter().flat_map(|t| split_selectors(t)).collect(),
                 features: g.features,
                 no_default_features: g.no_default_features,

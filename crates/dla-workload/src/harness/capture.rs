@@ -181,6 +181,15 @@ pub fn supported(rt: Runtime) -> CaptureSet {
             nonheap: true,
             alloc: true,
         },
+        // .NET: type tables (histogram, `dotnet-gcdump`), heap graphs read from a dump by the
+        // helper (heap) and allocation stacks of the runtime's own trace (alloc).
+        Runtime::Dotnet => CaptureSet {
+            heap: true,
+            histogram: true,
+            jfr: false,
+            nonheap: false,
+            alloc: true,
+        },
         _ => CaptureSet::default(),
     }
 }
@@ -281,9 +290,15 @@ pub fn select_points(total: u32, warmup: u32, want: u32) -> BTreeSet<u32> {
     set
 }
 
-/// True for the half-written file of the Python agent (`py-<n>.<what>.json.tmp`).
+/// True for the half-written file of the Python agent (`py-<n>.<what>.json.tmp`) and the
+/// leftovers of the .NET agent (`dotnet-<n>.<what>.json.tmp`, `.txt.tmp`, `.dmp.tmp` and
+/// `.tmp.gcdump`; the dump holds object contents).
 fn is_agent_tmp(name: &str) -> bool {
-    name.starts_with("py-") && name.ends_with(".json.tmp")
+    (name.starts_with("py-") && name.ends_with(".json.tmp"))
+        || (name.starts_with("dotnet-")
+            && [".json.tmp", ".txt.tmp", ".dmp.tmp", ".tmp.gcdump"]
+                .iter()
+                .any(|t| name.ends_with(t)))
 }
 
 /// What a file in a capture directory is: kind, sequence number and role.
@@ -327,6 +342,28 @@ pub fn classify(name: &str) -> Option<(CaptureKind, u32, &'static str)> {
     }
     if let Some(n) = seq_of("go-", ".goroutineleak.txt") {
         return Some((CaptureKind::NonHeap, n, "goroutineleak profile (debug=2)"));
+    }
+    // .NET: dotnet-<n>.<what>
+    if let Some(n) = seq_of("dotnet-", ".types.txt") {
+        return Some((
+            CaptureKind::Histogram,
+            n,
+            "type table (dotnet-gcdump report)",
+        ));
+    }
+    if let Some(n) = seq_of("dotnet-", ".heap.json") {
+        return Some((
+            CaptureKind::Heap,
+            n,
+            "heap graph with holders and retention paths (ClrMD)",
+        ));
+    }
+    if let Some(n) = seq_of("dotnet-", ".alloc.json") {
+        return Some((
+            CaptureKind::Alloc,
+            n,
+            "allocation stacks (EventPipe trace; bytes allocated, not live)",
+        ));
     }
     // Python: py-<n>.<what>.json
     if let Some(n) = seq_of("py-", ".alloc.json") {
@@ -480,6 +517,195 @@ fn prune(base: &Path, keep: Option<u32>) -> Vec<PathBuf> {
     kept
 }
 
+/// The environment that makes a .NET process write an EventPipe trace of the runtime's
+/// allocation events for its whole life: `DOTNET_EnableEventPipe=1`, the output path
+/// `<capture_dir>/dotnet-{pid}.nettrace` (the runtime fills in the process id) and the config
+/// `Microsoft-Windows-DotNETRuntime:<keywords>:5`. The keywords are the GC keyword `0x1`
+/// (allocation ticks), plus `0x80000000000` (allocation sampling) only when the runtime that
+/// will run the process is 10 or newer (`runtime_major`); an unknown runtime gets `0x1` only.
+/// The runtime finishes the file when the process ends; [`gather`] converts it then. The
+/// capture directory is made here: the runtime writes no trace into a missing one.
+pub fn dotnet_eventpipe_env(
+    capture_dir: &Path,
+    runtime_major: Option<u32>,
+) -> Vec<(String, String)> {
+    let keywords = if runtime_major.is_some_and(|m| m >= 10) {
+        "0x80000000001"
+    } else {
+        "0x1"
+    };
+    // The runtime does not create the directory and writes no trace without it.
+    let _ = std::fs::create_dir_all(capture_dir);
+    let path = capture_dir.join("dotnet-{pid}.nettrace");
+    vec![
+        ("DOTNET_EnableEventPipe".to_owned(), "1".to_owned()),
+        (
+            "DOTNET_EventPipeOutputPath".to_owned(),
+            path.display().to_string(),
+        ),
+        (
+            "DOTNET_EventPipeConfig".to_owned(),
+            format!("Microsoft-Windows-DotNETRuntime:{keywords}:5"),
+        ),
+    ]
+}
+
+/// Where the .NET tools are and the variable that tells the agent: `DLA_DOTNET_TOOLS` is
+/// `<tools>/dotnet/tools`, the helper is `<tools>/dotnet/helper/DlaDotnetTools.dll`. The error
+/// names what is missing and `dla install dotnet-diagnostics`.
+pub fn dotnet_tools_env(tools: &Path) -> Result<Vec<(String, String)>, String> {
+    let t = dla_probe::resolve_dotnet_tools(tools)?;
+    Ok(vec![(
+        "DLA_DOTNET_TOOLS".to_owned(),
+        t.tool_dir.display().to_string(),
+    )])
+}
+
+/// The helper assembly [`gather`] converts traces with: next to the tool directory of
+/// `DLA_DOTNET_TOOLS`, else under `$DLA_DATA_DIR/tools`.
+fn dotnet_helper_from_env() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("DLA_DOTNET_TOOLS").filter(|d| !d.is_empty()) {
+        let h = Path::new(&d)
+            .parent()?
+            .join("helper")
+            .join("DlaDotnetTools.dll");
+        return h.is_file().then_some(h);
+    }
+    let data = std::env::var_os("DLA_DATA_DIR").filter(|d| !d.is_empty())?;
+    dla_probe::resolve_dotnet_tools(&Path::new(&data).join("tools"))
+        .ok()
+        .map(|t| t.helper_dll)
+}
+
+fn dotnet_host() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "dotnet.exe"
+    } else {
+        "dotnet"
+    };
+    let root = std::env::var_os("DOTNET_ROOT").filter(|r| !r.is_empty());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    root.iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&path))
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Runs `dotnet <helper> alloc <trace>` and writes its JSON to `out` through a temporary
+/// file. `Err` carries the reason (the helper's first error line, a timeout, a missing file).
+fn run_alloc_helper(host: &Path, helper: &Path, trace: &Path, out: &Path) -> Result<(), String> {
+    let tmp = out.with_extension("json.tmp");
+    let err_path = out.with_extension("err.tmp");
+    let result = (|| {
+        let stdout = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let stderr = fs::File::create(&err_path).map_err(|e| e.to_string())?;
+        let mut child = std::process::Command::new(host)
+            .arg(helper)
+            .arg("alloc")
+            .arg(trace)
+            .env(
+                "DOTNET_ROLL_FORWARD",
+                std::env::var("DOTNET_ROLL_FORWARD").unwrap_or_else(|_| "LatestMajor".to_owned()),
+            )
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_NOLOGO", "1")
+            .env_remove("DOTNET_STARTUP_HOOKS")
+            .env_remove("DOTNET_EnableEventPipe")
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .map_err(|e| format!("cannot start the helper: {e}"))?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if start.elapsed() > std::time::Duration::from_secs(300) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the helper did not finish in 300 s".to_owned());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        if !status.success() || fs::metadata(&tmp).map_or(true, |m| m.len() == 0) {
+            let text = fs::read_to_string(&err_path).unwrap_or_default();
+            let line = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no output");
+            return Err(format!("helper alloc: {line}"));
+        }
+        fs::rename(&tmp, out).map_err(|e| e.to_string())
+    })();
+    let _ = fs::remove_file(&err_path);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The step after a .NET process ended: for each allocation note of the agent whose file is
+/// not there, runs the helper `alloc` on `<base>/dotnet-<pid>.nettrace` and writes
+/// `<base>/<pid>/dotnet-<n>.alloc.json`. Every `dotnet-*.nettrace` of `base` is deleted
+/// afterwards. Returns the files that could not be made, as `<pid>/<file>: <reason>`.
+/// `helper` is `(dotnet host, helper assembly)`; without it nothing is converted and the
+/// reason says what to install.
+pub fn convert_dotnet_alloc(
+    base: &Path,
+    dirs: &[PathBuf],
+    notes: &AgentNotes,
+    helper: Option<(&Path, &Path)>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    let wanted: Vec<&str> = notes
+        .records
+        .iter()
+        .flat_map(|(_, caps)| caps)
+        .filter(|c| c.kind.as_deref() == Some("alloc") && c.error.is_none())
+        .filter_map(|c| c.file.as_deref())
+        .filter(|f| f.starts_with("dotnet-") && f.ends_with(".alloc.json"))
+        .collect();
+    for dir in dirs {
+        let pid_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let trace = base.join(format!("dotnet-{pid_name}.nettrace"));
+        for file in &wanted {
+            let out = dir.join(file);
+            if out.is_file() {
+                continue;
+            }
+            let why = match helper {
+                _ if !trace.is_file() => {
+                    "no EventPipe trace was written (the process was killed before the runtime finished it, or tracing was off)".to_owned()
+                }
+                None => format!(
+                    "the .NET helper is not installed; run: {}",
+                    dla_probe::DOTNET_TOOLS_HINT
+                ),
+                Some((host, h)) => match run_alloc_helper(host, h, &trace, &out) {
+                    Ok(()) => continue,
+                    Err(e) => e,
+                },
+            };
+            failed.push(format!("{pid_name}/{file}: {why}"));
+        }
+    }
+    if let Ok(rd) = fs::read_dir(base) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("dotnet-") && name.ends_with(".nettrace") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    failed
+}
+
 /// What the role of a retention file says when its round record was lost to the kill.
 pub const LOST_ROW_ROLE: &str = "written whole; its round record was lost to the kill";
 
@@ -514,7 +740,16 @@ pub fn gather(
     let base = label_dir.join(DIR);
     let mut out = Vec::new();
     let mut left_out = Vec::new();
-    for dir in prune(&base, pid) {
+    let dirs = prune(&base, pid);
+    // .NET: the runtime wrote an EventPipe trace; the allocation capture is made from it now.
+    let tools = dotnet_helper_from_env().zip(dotnet_host());
+    left_out.extend(convert_dotnet_alloc(
+        &base,
+        &dirs,
+        notes,
+        tools.as_ref().map(|(h, d)| (d.as_path(), h.as_path())),
+    ));
+    for dir in dirs {
         let pid_name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -578,14 +813,35 @@ pub fn gather(
                         .unwrap_or_else(|| role.to_owned())
                 }),
                 bytes: md.len(),
+                dump_bytes: note.and_then(|(_, c)| c.dump_bytes),
                 ms: note.and_then(|(_, c)| c.ms),
                 captured_at: rfc3339(md.modified().unwrap_or(std::time::UNIX_EPOCH)),
                 sha256: sha256_file(&e.path()),
                 pruned: false,
+                x_work: if kind == CaptureKind::Heap {
+                    let x = note.and_then(|(x, _)| x).or(x_default);
+                    note.and_then(|(_, c)| x_work(c, x))
+                } else {
+                    None
+                },
             });
         }
     }
     (out, left_out)
+}
+
+/// The iterations a .NET command-mode heap dump had done when it froze the process: the
+/// point's `x` times the share of the run's allocated bytes done by then, from the bytes
+/// allocated at the freeze (`alloc_frozen`), before `Main` (`alloc_start`) and by the
+/// calibration run (`alloc_cal`). `None` when a number is missing or out of range. One decimal.
+fn x_work(c: &DumpCapture, x: Option<f64>) -> Option<f64> {
+    let (frozen, start, cal) = (c.alloc_frozen?, c.alloc_start?, c.alloc_cal?);
+    if cal <= start || frozen < start {
+        return None;
+    }
+    let w = x? * (frozen - start) as f64 / (cal - start) as f64;
+    let w = (w * 10.0).round() / 10.0;
+    (w.is_finite() && w > 0.0).then_some(w)
 }
 
 /// The `dla summarize` commands that read `files`, most useful first. `pointer` turns a
@@ -619,12 +875,13 @@ pub fn summarize_commands(
             .iter()
             .copied()
             .filter(|f| {
-                // Python files have formats of their own: they are listed by their tail only.
+                // Python and .NET files have formats of their own: they are listed by their tail
+                // only.
                 let python = f
                     .path
                     .rsplit('/')
                     .next()
-                    .is_some_and(|n| n.starts_with("py-"));
+                    .is_some_and(|n| n.starts_with("py-") || n.starts_with("dotnet-"));
                 f.kind == kind
                     && if tail.is_empty() {
                         !python
@@ -659,6 +916,15 @@ pub fn summarize_commands(
     for (_, g) in &groups {
         // Python: the holder chains of one process (one file per process).
         push("heap-graph", CaptureKind::Heap, &[".retain.json"], g);
+        // .NET: the heap graphs of one process (driver) or of the points (command mode).
+        if !command_mode
+            || g.iter()
+                .filter(|f| f.kind == CaptureKind::Heap && f.path.ends_with(".heap.json"))
+                .count()
+                >= PER_POINT_MIN
+        {
+            push("heap-graph", CaptureKind::Heap, &[".heap.json"], g);
+        }
         if !command_mode {
             push("heap-graph", CaptureKind::Heap, &[], g);
             continue;
@@ -680,6 +946,13 @@ pub fn summarize_commands(
             "type-histogram-diff",
             CaptureKind::Histogram,
             &[".types.json"],
+            g,
+        );
+        // .NET: the type tables of `dotnet-gcdump report`.
+        push(
+            "type-histogram-diff",
+            CaptureKind::Histogram,
+            &[".types.txt"],
             g,
         );
         // Node: the class histogram of the snapshots (several processes are fine here).
@@ -1032,6 +1305,18 @@ pub fn fit(commands: &[String], budget: usize) -> (Vec<String>, usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_dotnet_trace_directory_exists_before_the_process_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("out/p1/capture");
+        assert!(!dir.exists());
+        let env = dotnet_eventpipe_env(&dir, Some(8));
+        assert!(dir.is_dir());
+        assert!(env.iter().any(
+            |(k, v)| k == "DOTNET_EventPipeOutputPath" && v.ends_with("dotnet-{pid}.nettrace")
+        ));
+    }
+
     use super::*;
 
     fn file(kind: CaptureKind, label: &str, seq: u32, x: f64, path: &str) -> CaptureFile {
@@ -1043,10 +1328,12 @@ mod tests {
             x: Some(x),
             role: None,
             bytes: 10,
+            dump_bytes: None,
             ms: None,
             captured_at: "2026-01-01T00:00:00Z".to_owned(),
             sha256: None,
             pruned: false,
+            x_work: None,
         }
     }
 
@@ -1312,8 +1599,10 @@ mod tests {
             file: Some(file.into()),
             role: None,
             bytes: Some(5),
+            dump_bytes: None,
             ms: Some(42),
             error: error.map(str::to_owned),
+            ..DumpCapture::default()
         };
         let notes = AgentNotes {
             records: vec![(
@@ -1357,6 +1646,60 @@ mod tests {
         );
         assert_eq!((heap.ms, heap.x, heap.bytes), (Some(42), Some(2000.0), 5));
         assert!(!label_dir.join(DIR).join("200").exists());
+    }
+
+    #[test]
+    fn gather_places_a_dotnet_heap_dump_by_the_work_done_when_it_froze() {
+        let dir = tempfile::tempdir().unwrap();
+        let label_dir = dir.path().join("p6-native");
+        let d = label_dir.join(DIR).join("100");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("dotnet-1.heap.json"), b"{}").unwrap();
+        let note = |frozen, start, cal| DumpCapture {
+            kind: Some("heap".into()),
+            file: Some("dotnet-1.heap.json".into()),
+            bytes: Some(2),
+            alloc_frozen: frozen,
+            alloc_start: start,
+            alloc_cal: cal,
+            ..DumpCapture::default()
+        };
+        let x_work = |n: DumpCapture, x: Option<f64>| {
+            let notes = AgentNotes {
+                records: vec![(x, vec![n])],
+            };
+            let (files, _) = gather(
+                &label_dir,
+                "harness/H1/out/p6-native",
+                "p6-native",
+                Some(100),
+                &notes,
+                None,
+                false,
+            );
+            assert_eq!(files.len(), 1, "{files:?}");
+            files[0].x_work
+        };
+        // n * (frozen - start) / (cal - start), one decimal: 5340 * 4 / 6 = 3560.
+        let x = Some(5340.0);
+        assert_eq!(
+            x_work(note(Some(4_500_000), Some(500_000), Some(6_500_000)), x),
+            Some(3560.0)
+        );
+        // 1000 * 1 / 3 = 333.33..: one decimal.
+        assert_eq!(
+            x_work(note(Some(2_000), Some(1_000), Some(4_000)), Some(1000.0)),
+            Some(333.3)
+        );
+        // A number missing, or out of range, or the file without an x: no x_work.
+        assert_eq!(x_work(note(None, Some(1), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), None, Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(1), None), x), None);
+        assert_eq!(x_work(note(Some(5), Some(10), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(10), Some(8)), x), None);
+        assert_eq!(x_work(note(Some(4), Some(5), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(5), Some(5), Some(10)), x), None);
+        assert_eq!(x_work(note(Some(8), Some(1), Some(10)), None), None);
     }
 
     #[test]
@@ -1705,5 +2048,189 @@ mod tests {
         // A process with no checkpoint of its own gets no driver reading.
         assert!(driver_reading(text, 99).is_none());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    fn dotnet_file(kind: CaptureKind, seq: u32, name: &str) -> CaptureFile {
+        let mut f = file(
+            kind,
+            "p1-fresh",
+            seq,
+            seq as f64 * 100.0,
+            &format!("p/capture/7/{name}"),
+        );
+        f.dump_bytes = None;
+        f
+    }
+
+    #[test]
+    fn dotnet_file_names_classify() {
+        let c = classify("dotnet-2.types.txt").unwrap();
+        assert_eq!((c.0, c.1), (CaptureKind::Histogram, 2));
+        let c = classify("dotnet-3.heap.json").unwrap();
+        assert_eq!((c.0, c.1), (CaptureKind::Heap, 3));
+        let c = classify("dotnet-4.alloc.json").unwrap();
+        assert_eq!((c.0, c.1), (CaptureKind::Alloc, 4));
+        assert!(classify("dotnet-x.heap.json").is_none());
+        assert!(classify("dotnet-7.nettrace").is_none());
+        assert!(is_agent_tmp("dotnet-1.heap.json.tmp"));
+        assert!(is_agent_tmp("dotnet-1.types.txt.tmp"));
+        assert!(is_agent_tmp("dotnet-1.dmp.tmp"));
+        assert!(is_agent_tmp("dotnet-1.tmp.gcdump"));
+        assert!(!is_agent_tmp("dotnet-1.heap.json"));
+    }
+
+    #[test]
+    fn dotnet_supports_heap_histogram_and_alloc() {
+        let s = supported(Runtime::Dotnet);
+        assert!(s.heap && s.histogram && s.alloc && !s.jfr && !s.nonheap);
+    }
+
+    #[test]
+    fn dotnet_series_print_one_command_per_format() {
+        let files = vec![
+            dotnet_file(CaptureKind::Heap, 1, "dotnet-1.heap.json"),
+            dotnet_file(CaptureKind::Heap, 2, "dotnet-2.heap.json"),
+            dotnet_file(CaptureKind::Histogram, 1, "dotnet-1.types.txt"),
+            dotnet_file(CaptureKind::Histogram, 2, "dotnet-2.types.txt"),
+            dotnet_file(CaptureKind::Alloc, 2, "dotnet-2.alloc.json"),
+        ];
+        let cmds = summarize_commands(&files, &|p| p.to_owned(), false);
+        let find = |op: &str| {
+            cmds.iter()
+                .find(|c| c.starts_with(&format!("dla summarize {op} ")))
+                .cloned()
+        };
+        let heap = find("heap-graph").unwrap();
+        assert!(
+            heap.contains("dotnet-1.heap.json") && heap.contains("dotnet-2.heap.json"),
+            "{cmds:?}"
+        );
+        assert!(!heap.contains("types.txt"), "{heap}");
+        let hist = find("type-histogram-diff").unwrap();
+        assert!(
+            hist.contains("dotnet-1.types.txt") && !hist.contains("heap.json"),
+            "{hist}"
+        );
+        let alloc = find("alloc-stack-diff").unwrap();
+        assert!(alloc.ends_with("dotnet-2.alloc.json"), "{alloc}");
+    }
+
+    #[test]
+    fn the_eventpipe_env_names_the_trace_and_the_keywords_of_the_runtime() {
+        let dir = Path::new("/c/capture");
+        let env = |major| -> std::collections::BTreeMap<String, String> {
+            dotnet_eventpipe_env(dir, major).into_iter().collect()
+        };
+        let e8 = env(Some(8));
+        assert_eq!(e8["DOTNET_EnableEventPipe"], "1");
+        assert!(e8["DOTNET_EventPipeOutputPath"].ends_with("dotnet-{pid}.nettrace"));
+        assert!(e8["DOTNET_EventPipeOutputPath"].starts_with("/c/capture"));
+        assert_eq!(
+            e8["DOTNET_EventPipeConfig"],
+            "Microsoft-Windows-DotNETRuntime:0x1:5"
+        );
+        assert_eq!(
+            env(None)["DOTNET_EventPipeConfig"],
+            e8["DOTNET_EventPipeConfig"]
+        );
+        assert_eq!(
+            env(Some(10))["DOTNET_EventPipeConfig"],
+            "Microsoft-Windows-DotNETRuntime:0x80000000001:5"
+        );
+    }
+
+    #[test]
+    fn the_tools_env_names_the_install_command_when_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let e = dotnet_tools_env(d.path()).unwrap_err();
+        assert!(e.contains("dla install dotnet-diagnostics"), "{e}");
+        fs::create_dir_all(d.path().join("dotnet/tools")).unwrap();
+        fs::create_dir_all(d.path().join("dotnet/helper")).unwrap();
+        fs::write(d.path().join("dotnet/helper/DlaDotnetTools.dll"), b"x").unwrap();
+        let env = dotnet_tools_env(d.path()).unwrap();
+        assert_eq!(env[0].0, "DLA_DOTNET_TOOLS");
+        assert!(env[0].1.ends_with("dotnet/tools") || env[0].1.ends_with("dotnet\\tools"));
+    }
+
+    fn alloc_note(file: &str, error: Option<&str>) -> AgentNotes {
+        AgentNotes {
+            records: vec![(
+                Some(900.0),
+                vec![DumpCapture {
+                    kind: Some("alloc".into()),
+                    file: Some(file.into()),
+                    error: error.map(str::to_owned),
+                    ..DumpCapture::default()
+                }],
+            )],
+        }
+    }
+
+    #[test]
+    fn a_missing_trace_or_helper_is_reported_and_traces_are_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join(DIR);
+        let dir = base.join("77");
+        fs::create_dir_all(&dir).unwrap();
+        let notes = alloc_note("dotnet-1.alloc.json", None);
+        // No trace at all.
+        let r = convert_dotnet_alloc(&base, std::slice::from_ref(&dir), &notes, None);
+        assert_eq!(r.len(), 1);
+        assert!(
+            r[0].starts_with("77/dotnet-1.alloc.json: no EventPipe trace"),
+            "{r:?}"
+        );
+        // A trace but no helper: says what to install; the trace is deleted either way.
+        fs::write(base.join("dotnet-77.nettrace"), b"trace").unwrap();
+        let r = convert_dotnet_alloc(&base, std::slice::from_ref(&dir), &notes, None);
+        assert!(r[0].contains("dla install dotnet-diagnostics"), "{r:?}");
+        assert!(!base.join("dotnet-77.nettrace").exists());
+        // A note with an error is not converted.
+        let bad = alloc_note("dotnet-1.alloc.json", Some("x"));
+        assert!(convert_dotnet_alloc(&base, std::slice::from_ref(&dir), &bad, None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_helper_output_becomes_the_alloc_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join(DIR);
+        let dir = base.join("77");
+        fs::create_dir_all(&dir).unwrap();
+        // A stand-in for `dotnet`: it prints the JSON for any arguments.
+        let host = d.path().join("fake-dotnet");
+        fs::write(
+            &host,
+            "#!/bin/sh\necho '{\"groups\":[],\"sampled\":true}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(base.join("dotnet-77.nettrace"), b"trace").unwrap();
+        let notes = alloc_note("dotnet-1.alloc.json", None);
+        let helper = d.path().join("DlaDotnetTools.dll");
+        let r = convert_dotnet_alloc(
+            &base,
+            std::slice::from_ref(&dir),
+            &notes,
+            Some((&host, &helper)),
+        );
+        assert!(r.is_empty(), "{r:?}");
+        let text = fs::read_to_string(dir.join("dotnet-1.alloc.json")).unwrap();
+        assert!(text.contains("\"sampled\""));
+        assert!(!base.join("dotnet-77.nettrace").exists());
+        assert!(!dir.join("dotnet-1.alloc.json.tmp").exists());
+        // A helper that fails leaves no file and says why.
+        fs::remove_file(dir.join("dotnet-1.alloc.json")).unwrap();
+        fs::write(&host, "#!/bin/sh\necho 'trace not found' >&2\nexit 2\n").unwrap();
+        fs::write(base.join("dotnet-77.nettrace"), b"trace").unwrap();
+        let r = convert_dotnet_alloc(
+            &base,
+            std::slice::from_ref(&dir),
+            &notes,
+            Some((&host, &helper)),
+        );
+        assert!(r[0].contains("helper alloc: trace not found"), "{r:?}");
+        assert!(!dir.join("dotnet-1.alloc.json").exists());
     }
 }

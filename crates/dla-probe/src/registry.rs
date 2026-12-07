@@ -212,6 +212,42 @@ pub const DYNAMIC_TOOLS: &[DynamicTool] = &[
         placeholder: false,
     },
     DynamicTool {
+        name: "dotnet-gcdump",
+        binaries: &["dotnet-gcdump"],
+        jdk: false,
+        version_args: Some(&["--version"]),
+        runtimes: &[Runtime::Dotnet],
+        install_hint: "run: dla install dotnet-diagnostics",
+        placeholder: false,
+    },
+    DynamicTool {
+        name: "dotnet-dump",
+        binaries: &["dotnet-dump"],
+        jdk: false,
+        version_args: Some(&["--version"]),
+        runtimes: &[Runtime::Dotnet],
+        install_hint: "run: dla install dotnet-diagnostics",
+        placeholder: false,
+    },
+    DynamicTool {
+        name: "dotnet-trace",
+        binaries: &["dotnet-trace"],
+        jdk: false,
+        version_args: Some(&["--version"]),
+        runtimes: &[Runtime::Dotnet],
+        install_hint: "run: dla install dotnet-diagnostics",
+        placeholder: false,
+    },
+    DynamicTool {
+        name: "dotnet-counters",
+        binaries: &["dotnet-counters"],
+        jdk: false,
+        version_args: Some(&["--version"]),
+        runtimes: &[Runtime::Dotnet],
+        install_hint: "run: dla install dotnet-diagnostics",
+        placeholder: false,
+    },
+    DynamicTool {
         name: "node",
         binaries: &["node"],
         jdk: false,
@@ -248,6 +284,42 @@ pub const DYNAMIC_TOOLS: &[DynamicTool] = &[
         placeholder: true,
     },
 ];
+
+/// The hint printed when the .NET diagnostic tools are not installed.
+pub const DOTNET_TOOLS_HINT: &str = "dla install dotnet-diagnostics";
+
+/// Where the .NET diagnostic tools live: the directory of the `dotnet-*` executables
+/// (`DLA_DOTNET_TOOLS`) and the helper assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotnetTools {
+    /// `<tools>/dotnet/tools`.
+    pub tool_dir: PathBuf,
+    /// `<tools>/dotnet/helper/DlaDotnetTools.dll`.
+    pub helper_dll: PathBuf,
+}
+
+/// Resolves the .NET tool directory and helper assembly under `tools`, or an error naming
+/// what is missing and the install command.
+pub fn resolve_dotnet_tools(tools: &Path) -> Result<DotnetTools, String> {
+    let tool_dir = tools.join("dotnet/tools");
+    let helper_dll = tools.join("dotnet/helper/DlaDotnetTools.dll");
+    if !tool_dir.is_dir() {
+        return Err(format!(
+            "dotnet tools missing: {} not found; run: {DOTNET_TOOLS_HINT}",
+            tool_dir.display()
+        ));
+    }
+    if !helper_dll.is_file() {
+        return Err(format!(
+            "dotnet helper missing: {} not found; run: {DOTNET_TOOLS_HINT}",
+            helper_dll.display()
+        ));
+    }
+    Ok(DotnetTools {
+        tool_dir,
+        helper_dll,
+    })
+}
 
 /// Finds a dynamic tool by name.
 pub fn dynamic_tool(name: &str) -> Option<&'static DynamicTool> {
@@ -398,6 +470,7 @@ pub fn tool_bin_dirs(tools: &Path) -> Vec<PathBuf> {
         tools.join("venv/Scripts"),
         tools.join("node/node_modules/.bin"),
         tools.join("codeql"),
+        tools.join("dotnet/tools"),
         tools.to_path_buf(),
     ]
 }
@@ -615,6 +688,21 @@ mod tests {
         assert!(!hint.contains("dla install"), "{hint}");
         let ruff = BACKENDS.iter().find(|b| b.name == "ruff").unwrap();
         assert_eq!(ruff.install_hint(), "dla install ruff");
+    }
+
+    #[test]
+    fn dotnet_tools_resolve_or_name_the_install_command() {
+        let d = tempfile::tempdir().unwrap();
+        let e = resolve_dotnet_tools(d.path()).unwrap_err();
+        assert!(e.contains("dla install dotnet-diagnostics"), "{e}");
+        fs::create_dir_all(d.path().join("dotnet/tools")).unwrap();
+        let e = resolve_dotnet_tools(d.path()).unwrap_err();
+        assert!(e.contains("helper missing"), "{e}");
+        fs::create_dir_all(d.path().join("dotnet/helper")).unwrap();
+        fs::write(d.path().join("dotnet/helper/DlaDotnetTools.dll"), b"x").unwrap();
+        let t = resolve_dotnet_tools(d.path()).unwrap();
+        assert!(t.helper_dll.ends_with("DlaDotnetTools.dll"));
+        assert!(tool_bin_dirs(d.path()).contains(&t.tool_dir));
     }
 
     #[test]

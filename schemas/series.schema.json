@@ -284,6 +284,11 @@
           "description": "C and C++.",
           "type": "string",
           "const": "native"
+        },
+        {
+          "description": "C# on .NET.",
+          "type": "string",
+          "const": "dotnet"
         }
       ]
     },

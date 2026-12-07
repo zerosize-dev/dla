@@ -452,6 +452,29 @@ fn targets_for(
         Runtime::Node => module.push(ProbeTarget::NodeModule {
             file: file.to_owned(),
         }),
+        Runtime::Dotnet => {
+            // The census owner is `<Namespace>.<Type>.<field>`: the type and its static field.
+            // A constructor owner (`<Namespace>.<Type>..ctor`) names the type only.
+            let split = match c
+                .owner
+                .strip_suffix("..ctor")
+                .or_else(|| c.owner.strip_suffix("..cctor"))
+            {
+                Some(t) => Some((t, "")),
+                None => c.owner.rsplit_once('.'),
+            };
+            if let Some((type_name, field)) = split {
+                if c.kind.contains("static") && !field.is_empty() {
+                    specific.push(ProbeTarget::DotnetStatic {
+                        type_name: type_name.to_owned(),
+                        field: field.to_owned(),
+                    });
+                }
+                module.push(ProbeTarget::DotnetClass {
+                    type_name: type_name.to_owned(),
+                });
+            }
+        }
         Runtime::Go => {
             let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
             if driver && c.kind == "package-var" {
@@ -979,6 +1002,44 @@ mod tests {
             removers: Vec::new(),
             facts: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_dotnet_constructor_owner_names_its_type_without_a_trailing_dot() {
+        let cand = |owner: &str, kind: &str| Cand {
+            finding: None,
+            owner: owner.into(),
+            kind: kind.into(),
+            site: "src/Market/WatchSession.cs:19".into(),
+        };
+        let (specific, module) = targets_for(
+            Path::new("."),
+            Runtime::Dotnet,
+            &cand("Market.WatchSession..ctor", "event-subscription"),
+            false,
+            None,
+        );
+        assert!(specific.is_empty(), "{specific:?}");
+        assert_eq!(
+            module,
+            [ProbeTarget::DotnetClass {
+                type_name: "Market.WatchSession".into()
+            }]
+        );
+        let (specific, _) = targets_for(
+            Path::new("."),
+            Runtime::Dotnet,
+            &cand("Shop.OrderCache.ById", "static-container"),
+            false,
+            None,
+        );
+        assert_eq!(
+            specific,
+            [ProbeTarget::DotnetStatic {
+                type_name: "Shop.OrderCache".into(),
+                field: "ById".into()
+            }]
+        );
     }
 
     #[test]

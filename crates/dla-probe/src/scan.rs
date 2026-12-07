@@ -268,7 +268,10 @@ fn classify(rel: &str) -> Option<(Runtime, Role)> {
         _ if lower.starts_with("requirements") && lower.ends_with(".txt") => {
             (Runtime::Python, Role::Build)
         }
+        "Directory.Packages.props" => (Runtime::Dotnet, Role::Build),
         _ => match ext {
+            "csproj" | "sln" | "slnx" => (Runtime::Dotnet, Role::Build),
+            "cs" => (Runtime::Dotnet, Role::Source),
             "java" | "kt" => (Runtime::Jvm, Role::Source),
             "go" => (Runtime::Go, Role::Source),
             "rs" => (Runtime::Rust, Role::Source),
@@ -326,10 +329,14 @@ pub fn detect(tree: &Tree) -> Vec<Detected> {
         if detected_by.is_empty() {
             detected_by = srcs.iter().take(3).cloned().collect();
         }
-        let declared = builds
-            .first()
-            .and_then(|b| tree.read(b).map(|t| (b.clone(), t)))
-            .and_then(|(b, t)| declared_version(rt, basename(&b), &t));
+        let declared = if rt == Runtime::Dotnet {
+            dotnet_declared(tree, &builds)
+        } else {
+            builds
+                .first()
+                .and_then(|b| tree.read(b).map(|t| (b.clone(), t)))
+                .and_then(|(b, t)| declared_version(rt, basename(&b), &t))
+        };
         let has_kotlin = srcs.iter().any(|s| s.ends_with(".kt"));
         out.push(Detected {
             probe: RuntimeProbe {
@@ -355,6 +362,61 @@ fn cap(re: &str, text: &str) -> Option<String> {
         .map(|m| m.as_str().trim().to_owned())
 }
 
+/// The `TargetFramework` or `TargetFrameworks` value of a project or props file.
+fn dotnet_frameworks(text: &str) -> Option<String> {
+    cap(
+        r"(?s)<TargetFrameworks(?:\s[^>]*)?>\s*([^<]*?)\s*</TargetFrameworks>",
+        text,
+    )
+    .or_else(|| {
+        cap(
+            r"(?s)<TargetFramework(?:\s[^>]*)?>\s*([^<]*?)\s*</TargetFramework>",
+            text,
+        )
+    })
+    .filter(|v| !v.is_empty())
+}
+
+/// The SDK version a `global.json` pins.
+pub fn global_json_sdk_version(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    v.pointer("/sdk/version")?.as_str().map(str::to_owned)
+}
+
+/// The target frameworks of every project file (first seen order, each once), then the SDK
+/// version of the shallowest `global.json`: `net8.0, sdk 8.0.100`.
+fn dotnet_declared(tree: &Tree, builds: &[String]) -> Option<String> {
+    let mut tfms: Vec<String> = Vec::new();
+    let mut files: Vec<&String> = builds.iter().filter(|b| b.ends_with(".csproj")).collect();
+    files.extend(
+        tree.files
+            .iter()
+            .filter(|f| basename(f) == "Directory.Build.props"),
+    );
+    for f in files.into_iter().take(40) {
+        if let Some(v) = tree.read(f).and_then(|t| dotnet_frameworks(&t)) {
+            for t in v.split(';').map(str::trim).filter(|t| !t.is_empty()) {
+                if !tfms.iter().any(|x| x == t) {
+                    tfms.push(t.to_owned());
+                }
+            }
+        }
+    }
+    let sdk = tree
+        .files
+        .iter()
+        .filter(|f| basename(f) == "global.json")
+        .min_by_key(|f| (depth(f), f.as_str()))
+        .and_then(|f| tree.read(f))
+        .and_then(|t| global_json_sdk_version(&t));
+    match (tfms.is_empty(), sdk) {
+        (true, None) => None,
+        (true, Some(v)) => Some(format!("sdk {v}")),
+        (false, None) => Some(tfms.join(";")),
+        (false, Some(v)) => Some(format!("{}, sdk {v}", tfms.join(";"))),
+    }
+}
+
 /// The version a build file declares for its runtime.
 pub fn declared_version(rt: Runtime, file: &str, text: &str) -> Option<String> {
     match rt {
@@ -374,6 +436,8 @@ pub fn declared_version(rt: Runtime, file: &str, text: &str) -> Option<String> {
         Runtime::Python => cap(r#"(?m)^\s*requires-python\s*=\s*["']([^"']+)["']"#, text)
             .or_else(|| cap(r"(?m)^\s*python_requires\s*=\s*([^\n]+)", text))
             .map(|v| format!("python {v}")),
+        // A project file: its target framework (or frameworks, `net8.0;net10.0`).
+        Runtime::Dotnet => dotnet_frameworks(text),
         Runtime::Jvm => {
             if file == "pom.xml" {
                 cap(
@@ -488,6 +552,30 @@ const RULES: &[Rule] = &[
         name: "unittest",
         re: r"(?m)^\s*import\s+unittest\b|^\s*from\s+unittest\s+import|unittest\.TestCase",
         sel: Sel::Ext("py"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
+        rt: Runtime::Dotnet,
+        name: "xunit",
+        re: r#"(?i)Include\s*=\s*"xunit(\.v3)?[".]"#,
+        sel: Sel::Suffix(".csproj"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
+        rt: Runtime::Dotnet,
+        name: "nunit",
+        re: r#"(?i)Include\s*=\s*"nunit""#,
+        sel: Sel::Suffix(".csproj"),
+        flags: &[],
+        library: false,
+    },
+    Rule {
+        rt: Runtime::Dotnet,
+        name: "mstest",
+        re: r#"(?i)Include\s*=\s*"mstest[".]"#,
+        sel: Sel::Suffix(".csproj"),
         flags: &[],
         library: false,
     },
@@ -888,10 +976,15 @@ mod tests {
             ),
             ("c/Makefile", "CFLAGS=-std=c11\n"),
             ("c/a.c", ""),
+            (
+                "App/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+            ),
+            ("App/Program.cs", "class P {}"),
         ]);
         let d = detect(&t);
         let by: BTreeMap<_, _> = d.iter().map(|x| (x.probe.runtime, x)).collect();
-        assert_eq!(by.len(), 6);
+        assert_eq!(by.len(), 7);
         assert_eq!(
             by[&Runtime::Jvm].probe.declared_version.as_deref(),
             Some("17")
@@ -919,6 +1012,61 @@ mod tests {
         );
         assert_eq!(by[&Runtime::Native].root, "c");
         assert_eq!(by[&Runtime::Jvm].probe.detected_by, vec!["pom.xml"]);
+        assert_eq!(
+            by[&Runtime::Dotnet].probe.declared_version.as_deref(),
+            Some("net8.0")
+        );
+        assert_eq!(by[&Runtime::Dotnet].root, "App");
+    }
+
+    #[test]
+    fn dotnet_framework_tag_may_carry_attributes() {
+        let (_d, t) = tree(&[(
+            "A/A.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework Condition=\"$(X)==''\">net8.0</TargetFramework></PropertyGroup></Project>",
+        )]);
+        assert_eq!(
+            detect(&t)[0].probe.declared_version.as_deref(),
+            Some("net8.0")
+        );
+    }
+
+    #[test]
+    fn dotnet_declares_its_frameworks_and_the_pinned_sdk() {
+        let proj = |tf: &str| format!("<Project><PropertyGroup>{tf}</PropertyGroup></Project>");
+        let (_d, t) = tree(&[
+            (
+                "A/A.csproj",
+                &proj("<TargetFrameworks>net8.0;net10.0</TargetFrameworks>"),
+            ),
+            (
+                "B/B.csproj",
+                &proj("<TargetFramework>net8.0</TargetFramework>"),
+            ),
+            ("global.json", "{\"sdk\": {\"version\": \"8.0.100\"}}"),
+        ]);
+        let d = detect(&t);
+        assert_eq!(
+            d[0].probe.declared_version.as_deref(),
+            Some("net8.0;net10.0, sdk 8.0.100")
+        );
+        // A solution file alone detects the runtime and declares nothing.
+        let (_d, t) = tree(&[("All.slnx", "<Solution />")]);
+        let d = detect(&t);
+        assert_eq!(d[0].probe.runtime, Runtime::Dotnet);
+        assert_eq!(d[0].probe.declared_version, None);
+        // The framework may come from Directory.Build.props.
+        let (_d, t) = tree(&[
+            ("A/A.csproj", "<Project />"),
+            (
+                "Directory.Build.props",
+                &proj("<TargetFramework>net10.0</TargetFramework>"),
+            ),
+        ]);
+        assert_eq!(
+            detect(&t)[0].probe.declared_version.as_deref(),
+            Some("net10.0")
+        );
     }
 
     #[test]
@@ -1019,6 +1167,36 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_test_runners_come_from_the_package_references() {
+        let pkg = |n: &str| {
+            format!(
+                "<Project><ItemGroup><PackageReference Include=\"{n}\" Version=\"1\" /></ItemGroup></Project>"
+            )
+        };
+        let (_d, t) = tree(&[
+            ("a/A.Tests.csproj", &pkg("xunit.v3")),
+            ("b/B.Tests.csproj", &pkg("NUnit")),
+            ("c/C.Tests.csproj", &pkg("MSTest.TestFramework")),
+            ("d/D.csproj", &pkg("Newtonsoft.Json")),
+        ]);
+        let rts: Vec<_> = runtimes_of(&detect(&t)).into_iter().collect();
+        let f = find_runners_and_libraries(&t, &rts);
+        let got: Vec<(&str, &str)> = f
+            .test_runners
+            .iter()
+            .map(|t| (t.name.as_str(), t.evidence.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("mstest", "c/C.Tests.csproj"),
+                ("nunit", "b/B.Tests.csproj"),
+                ("xunit", "a/A.Tests.csproj")
+            ]
+        );
+    }
+
+    #[test]
     fn test_runners_from_build_files_and_imports() {
         let (_d, t) = tree(&[
             (
@@ -1035,6 +1213,10 @@ mod tests {
                 "{\"scripts\":{\"test\":\"node --test test/\"}}",
             ),
             ("x/test/a.test.js", "const t = require('node:test');"),
+            (
+                "t/T.Tests.csproj",
+                "<Project><ItemGroup><PackageReference Include=\"xunit\" Version=\"2.9.3\" /></ItemGroup></Project>",
+            ),
             ("Cargo.toml", "[package]\nname=\"a\"\n"),
             ("src/lib.rs", "#[cfg(test)]\nmod tests {}\n"),
             ("Makefile", "all:\n\tcc a.c\ntest: all\n\t./a\n"),
@@ -1050,6 +1232,7 @@ mod tests {
             "node --test",
             "cargo test",
             "make test",
+            "xunit",
         ] {
             assert!(names.contains(n), "{n} missing from {names:?}");
         }

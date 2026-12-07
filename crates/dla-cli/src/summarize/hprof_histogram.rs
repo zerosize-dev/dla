@@ -21,6 +21,10 @@ use super::{
 use crate::fail::{Failure, Res};
 
 /// The class histogram of heap dumps.
+///
+/// Only HPROF dumps: the `dla-hprof` names below are the evidence tool of that reader. A
+/// ClrMD heap summary (`dotnet-<n>.heap.json`) is not sniffed here, and .NET type
+/// histograms come from `dotnet-gcdump-types`.
 pub struct HprofHistogram;
 
 /// A summary an earlier `dla summarize heap-graph` of this run wrote for the same dump.

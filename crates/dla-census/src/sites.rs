@@ -1,7 +1,7 @@
 //! What the syntax tree says of each holder and of each writer and remover site.
 //!
 //! [`crate::usage`] finds, by name, the lines that may write to or remove from a holder. This
-//! pass reads each of those lines in its syntax tree (Go, Java, Python, JavaScript and
+//! pass reads each of those lines in its syntax tree (Go, Java, C#, Python, JavaScript and
 //! TypeScript; other languages keep the name matches and get no facts):
 //!
 //! - the enclosing function, its parameters, whether it is an initialiser, whether callers
@@ -37,6 +37,7 @@ use crate::{
     parse::{Lang, parse, tree_sitter::Node},
     pyimports::{Bind, Imports},
     usage::Usage,
+    vocab,
 };
 
 /// Calls up the call graph a start-up-only function is looked for.
@@ -53,6 +54,7 @@ enum Fam {
     Java,
     Python,
     Js,
+    CSharp,
 }
 
 fn fam_of(l: Lang) -> Option<Fam> {
@@ -61,6 +63,7 @@ fn fam_of(l: Lang) -> Option<Fam> {
         Lang::Java => Some(Fam::Java),
         Lang::Python => Some(Fam::Python),
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => Some(Fam::Js),
+        Lang::CSharp => Some(Fam::CSharp),
         _ => None,
     }
 }
@@ -178,6 +181,8 @@ fn blank(src: &str, root: Node<'_>, lang: Lang) -> Vec<String> {
                 | "character_literal"
                 | "rune_literal"
                 | "text_block"
+                | "verbatim_string_literal"
+                | "interpolated_string_expression"
         ) || (lang == Lang::Python && k == "concatenated_string");
         if !comment && !string {
             return;
@@ -350,6 +355,105 @@ fn java_frame(n: Node<'_>, src: &str) -> Option<Frame> {
             .and_then(|p| p.parent())
             .is_some_and(|c| c.kind() == "interface_declaration");
         if !(m.contains("public") || m.contains("protected") || nested_in_interface) {
+            all_public = false;
+        }
+    }
+    f.private_class = !all_public;
+    Some(f)
+}
+
+fn cs_modifiers<'a>(n: Node<'_>, src: &'a str) -> Vec<&'a str> {
+    let mut c = n.walk();
+    n.children(&mut c)
+        .filter(|m| m.kind() == "modifier")
+        .map(|m| text(m, src).trim())
+        .collect()
+}
+
+fn cs_frame(n: Node<'_>, src: &str) -> Option<Frame> {
+    let mut f = Frame {
+        start: line_of(n),
+        end: ast::end_line(n),
+        ..Frame::default()
+    };
+    let params_of = |p: Node<'_>, out: &mut Vec<String>| {
+        if matches!(p.kind(), "identifier" | "implicit_parameter") {
+            out.push(text(p, src).to_owned());
+            return;
+        }
+        let mut c = p.walk();
+        for q in p.named_children(&mut c) {
+            match q.kind() {
+                "parameter" | "implicit_parameter" => {
+                    if let Some(nm) = q.child_by_field_name("name") {
+                        out.push(text(nm, src).to_owned());
+                    } else {
+                        out.push(text(q, src).to_owned());
+                    }
+                }
+                "identifier" => out.push(text(q, src).to_owned()),
+                _ => {}
+            }
+        }
+    };
+    let mut mods: Vec<&str> = Vec::new();
+    match n.kind() {
+        "lambda_expression" | "anonymous_method_expression" => {
+            f.lit = true;
+            if let Some(p) = n.child_by_field_name("parameters") {
+                params_of(p, &mut f.params);
+            }
+        }
+        "accessor_declaration" => {
+            // The runtime method of a property: named like the property.
+            f.name = n
+                .parent()
+                .and_then(|a| a.parent())
+                .and_then(|p| p.child_by_field_name("name"))
+                .map(|c| text(c, src).to_owned());
+            mods = cs_modifiers(n.parent()?.parent()?, src);
+            n.child_by_field_name("body")?;
+        }
+        "property_declaration" => {
+            n.child_by_field_name("value")
+                .filter(|v| v.kind() == "arrow_expression_clause")?;
+            f.name = n
+                .child_by_field_name("name")
+                .map(|c| text(c, src).to_owned());
+            mods = cs_modifiers(n, src);
+        }
+        _ => {
+            f.name = n
+                .child_by_field_name("name")
+                .map(|c| text(c, src).to_owned());
+            mods = cs_modifiers(n, src);
+            if n.kind() == "constructor_declaration" {
+                f.ctor = true;
+                f.clinit = mods.contains(&"static");
+            }
+            if let Some(p) = n.child_by_field_name("parameters") {
+                params_of(p, &mut f.params);
+            }
+        }
+    }
+    let in_interface = n
+        .parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|c| c.kind() == "interface_declaration");
+    f.public = mods.contains(&"public") || mods.contains(&"protected") || in_interface;
+    let mut all_public = true;
+    for a in ancestors(n).filter(|a| crate::lang::csharp::CLASS_KINDS.contains(&a.kind())) {
+        if f.class.is_none() {
+            f.class = a
+                .child_by_field_name("name")
+                .map(|c| text(c, src).to_owned());
+        }
+        let m = cs_modifiers(a, src);
+        let nested_in_interface = a
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|c| c.kind() == "interface_declaration");
+        if !(m.contains(&"public") || m.contains(&"protected") || nested_in_interface) {
             all_public = false;
         }
     }
@@ -535,8 +639,37 @@ fn callee_parts(f: Node<'_>, src: &str, fam: Fam) -> Option<(String, Option<Stri
             f.child_by_field_name("object")
                 .map(|o| text(o, src).to_owned()),
         )),
+        (Fam::CSharp, "member_access_expression") => Some((
+            cs_simple_name(f.child_by_field_name("name")?, src)?,
+            f.child_by_field_name("expression")
+                .map(|o| text(o, src).to_owned()),
+        )),
+        (Fam::CSharp, "generic_name") => Some((cs_simple_name(f, src)?, None)),
         _ => None,
     }
+}
+
+/// The name of an identifier or a generic name (`Add<T>` gives `Add`).
+fn cs_simple_name(n: Node<'_>, src: &str) -> Option<String> {
+    if n.kind() == "identifier" {
+        return Some(text(n, src).to_owned());
+    }
+    let mut c = n.walk();
+    let id = n
+        .named_children(&mut c)
+        .find(|k| k.kind() == "identifier")?;
+    Some(text(id, src).to_owned())
+}
+
+/// `Dictionary` of `System.Collections.Generic.Dictionary<string, Order>`.
+fn cs_base_type(t: &str) -> String {
+    let head = t.split('<').next().unwrap_or(t);
+    head.rsplit('.')
+        .next()
+        .unwrap_or(head)
+        .trim()
+        .trim_end_matches('?')
+        .to_owned()
 }
 
 fn build_file(sf: &SourceFile) -> Option<FileCtx> {
@@ -575,6 +708,21 @@ fn build_file(sf: &SourceFile) -> Option<FileCtx> {
                 java_frame(n, src)
             }
             Fam::Python if matches!(k, "function_definition" | "lambda") => py_frame(n, src),
+            Fam::CSharp
+                if matches!(
+                    k,
+                    "method_declaration"
+                        | "constructor_declaration"
+                        | "destructor_declaration"
+                        | "local_function_statement"
+                        | "lambda_expression"
+                        | "anonymous_method_expression"
+                        | "accessor_declaration"
+                        | "property_declaration"
+                ) =>
+            {
+                cs_frame(n, src)
+            }
             Fam::Js
                 if matches!(
                     k,
@@ -621,6 +769,29 @@ fn build_file(sf: &SourceFile) -> Option<FileCtx> {
                     calls.push(Call {
                         name,
                         qual,
+                        line: line_of(n),
+                    });
+                }
+            }
+            (Fam::CSharp, "invocation_expression") => {
+                if let Some((name, qual)) = n
+                    .child_by_field_name("function")
+                    .and_then(|f| callee_parts(f, src, fam))
+                {
+                    calls.push(Call {
+                        name,
+                        qual,
+                        line: line_of(n),
+                    });
+                }
+            }
+            (Fam::CSharp, "object_creation_expression") => {
+                if let Some(t) = n.child_by_field_name("type") {
+                    let name = cs_base_type(text(t, src));
+                    creations.push((name.clone(), line_of(n)));
+                    calls.push(Call {
+                        name,
+                        qual: None,
                         line: line_of(n),
                     });
                 }
@@ -809,6 +980,7 @@ impl<'a> Project<'a> {
             }
             Fam::Python => matches!(n, "main" | "setup" | "setUp"),
             Fam::Java => n == "main",
+            Fam::CSharp => n == "Main",
             Fam::Js => false,
         }
     }
@@ -838,7 +1010,7 @@ impl<'a> Project<'a> {
                 }
                 !n.is_empty() && (!n.starts_with('_') || (n.starts_with("__") && n.ends_with("__")))
             }
-            Fam::Java => f.public && !f.private_class && !f.lit,
+            Fam::Java | Fam::CSharp => f.public && !f.private_class && !f.lit,
             Fam::Js => !n.is_empty() && !n.starts_with(['_', '#']),
         }
     }
@@ -854,7 +1026,7 @@ impl<'a> Project<'a> {
         };
         let godir = (fc.fam == Fam::Go && f.recv_type.is_none()).then(|| fc.dir().to_owned());
         let private_here = match fc.fam {
-            Fam::Java => false,
+            Fam::Java | Fam::CSharp => false,
             Fam::Python | Fam::Js => name.starts_with('_') && !name.starts_with("__"),
             Fam::Go => false,
         };
@@ -1168,12 +1340,15 @@ fn classify_decl(fc: &FileCtx, raw: &Raw, name: &str, dtext: &str, longtext: &st
     let t = dtext;
     let mut cont: i8 = 0;
     let kind = raw.kind.as_str();
-    if matches!(kind, "registration" | "static-init-registration") {
+    if matches!(
+        kind,
+        "registration" | "static-init-registration" | "event-subscription"
+    ) {
         cont = 1;
     }
     if matches!(
         kind,
-        "registry-field" | "static-registry" | "package-registry"
+        "registry-field" | "static-registry" | "package-registry" | "event-field" | "static-event"
     ) {
         cont = 2;
     }
@@ -1240,6 +1415,17 @@ fn classify_decl(fc: &FileCtx, raw: &Raw, name: &str, dtext: &str, longtext: &st
                 cont = -1;
             }
         }
+        Fam::CSharp => {
+            let ty = t.split(name).next().unwrap_or(t).trim_end();
+            let init = t.split_once('=').map_or("", |(_, r)| r.trim_start());
+            let init = init.trim_start_matches("new").trim_start();
+            if vocab::cs_container().is_match(ty)
+                || (init.starts_with(|c: char| c.is_uppercase())
+                    && vocab::cs_container().is_match(init.split('(').next().unwrap_or(init)))
+            {
+                cont = 2;
+            }
+        }
         Fam::Js => {
             if rx(
                 &JS_CONT,
@@ -1291,6 +1477,20 @@ fn classify_decl(fc: &FileCtx, raw: &Raw, name: &str, dtext: &str, longtext: &st
             Bound::Bounded
         };
     }
+    if fc.fam == Fam::CSharp && bound == Bound::None {
+        static CS_BOUND: OnceLock<Regex> = OnceLock::new();
+        static CS_WEAK: OnceLock<Regex> = OnceLock::new();
+        if rx(&CS_WEAK, r"ConditionalWeakTable").is_match(&both) {
+            bound = Bound::WeakKeys;
+        } else if rx(
+            &CS_BOUND,
+            r"\bSizeLimit\b|CreateBounded|BoundedChannelOptions|\b(?:MaxSize|MaxCount|MaxCapacity|MaxEntries)\b",
+        )
+        .is_match(&both)
+        {
+            bound = Bound::Bounded;
+        }
+    }
     if fc.fam == Fam::Go && rx(&CHAN, r"make\(\s*chan\b[^,)]*,\s*[\w.]+").is_match(t) {
         bound = Bound::Bounded;
     }
@@ -1310,6 +1510,13 @@ fn classify_decl(fc: &FileCtx, raw: &Raw, name: &str, dtext: &str, longtext: &st
         Fam::Python => name.starts_with('_') && !(name.starts_with("__") && name.ends_with("__")),
         Fam::Java => {
             Regex::new(r"\bprivate\b").is_ok_and(|r| r.is_match(t.split(name).next().unwrap_or(t)))
+        }
+        Fam::CSharp => {
+            let before = t.split(name).next().unwrap_or(t);
+            let word = |w: &str| before.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+            let site_kind = matches!(raw.kind.as_str(), "event-subscription" | "timer" | "thread");
+            word("private")
+                || (!site_kind && !(word("public") || word("internal") || word("protected")))
         }
         Fam::Js => {
             if raw.member_access {
@@ -1339,6 +1546,7 @@ fn literal_table(fam: Fam, t: &str) -> bool {
     static GO: OnceLock<Regex> = OnceLock::new();
     static PY: OnceLock<Regex> = OnceLock::new();
     static JAVA: OnceLock<Regex> = OnceLock::new();
+    static CS: OnceLock<Regex> = OnceLock::new();
     match fam {
         Fam::Go => {
             rx(
@@ -1356,6 +1564,11 @@ fn literal_table(fam: Fam, t: &str) -> bool {
         Fam::Java => rx(
             &JAVA,
             r"\b(?:Map|Set|List)\.(?:of|copyOf)\(|Arrays\.asList|Immutable(?:Map|Set|List)|Collections\.(?:unmodifiable|empty|singleton)",
+        )
+        .is_match(t),
+        Fam::CSharp => rx(
+            &CS,
+            r"\b(?:Immutable|Frozen)\w*\.(?:Create|From|Empty)|\.ToFrozen\w*\(|\.ToImmutable\w*\(|=\s*new\s*(?:\w+(?:<[^>]*>)?\s*)?(?:\(\s*\)\s*)?\{\s*[^}\s]|=\s*new\s*\[\s*\]\s*\{",
         )
         .is_match(t),
         Fam::Js => false,
@@ -1381,6 +1594,11 @@ fn site_parts(s: &str) -> Option<(&str, u32)> {
 }
 
 /// Units: census kinds whose entry is the creation of something that must be released.
+/// C#: the kinds that name an event, whose sites are subscriptions through any instance.
+fn event_like(kind: &str) -> bool {
+    matches!(kind, "event-field" | "static-event" | "event-subscription")
+}
+
 fn is_unit_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -1421,6 +1639,7 @@ fn lifetime_of(raw: &Raw) -> Lifetime {
                 | "cache-decorator"
                 | "module-pointer"
                 | "static-closure"
+                | "static-event"
         )
     {
         return Lifetime::Process;
@@ -1566,6 +1785,26 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
                     ))
                     .is_ok_and(|r| r.is_match(text)))
             }
+            Fam::CSharp => {
+                // Another part of a partial class names a private member bare.
+                let own_class = {
+                    let p: Vec<&str> = raw.owner.split('.').collect();
+                    (p.len() >= 2).then(|| p[p.len() - 2])
+                };
+                same || own_class
+                    .is_some_and(|c| chain.iter().any(|f| f.class.as_deref() == Some(c)))
+                    || (!decl.private
+                        && (raw.member_access || event_like(&raw.kind) || {
+                            let p: Vec<&str> = raw.owner.split('.').collect();
+                            p.len() >= 2
+                                && Regex::new(&format!(
+                                    r"\b{}\s*\.\s*{}\b",
+                                    regex::escape(p[p.len() - 2]),
+                                    regex::escape(&name)
+                                ))
+                                .is_ok_and(|r| r.is_match(text))
+                        }))
+            }
             Fam::Js => same || !decl.private,
         }
     };
@@ -1598,7 +1837,11 @@ fn analyse_one(proj: &Project<'_>, raw: &Raw, usage: &Usage) -> Option<Analysis>
             dropped = true;
             continue;
         }
-        let evs = events(&stmt, &name);
+        let evs = if fam == Fam::CSharp {
+            crate::events::events_cs(&stmt, &name)
+        } else {
+            events(&stmt, &name)
+        };
         let in_writers = usage.writers.contains(site);
         let outer = proj.outer(&chain);
         let init = proj.is_init(fam, outer);
@@ -2078,7 +2321,9 @@ fn receiver_of(fc: &FileCtx, raw: &Raw, name: &str) -> Option<Receiver> {
     let n = regex::escape(name);
     let pat = match fc.fam {
         Fam::Go => format!(r"\b{n}\b[^=;]*:=|\bvar\s+{n}\b"),
-        Fam::Java => format!(r"\b[A-Za-z_][\w<>\[\],.? ]*\s+{n}\s*=(?:[^=]|$)"),
+        Fam::Java | Fam::CSharp => {
+            format!(r"\b[A-Za-z_][\w<>\[\],.? ]*\s+{n}\s*=(?:[^=]|$)")
+        }
         Fam::Python => format!(r"^\s*{n}\s*=(?:[^=]|$)|\bas\s+{n}\b|\bfor\s+{n}\b"),
         Fam::Js => format!(r"\b(?:const|let|var)\s+{n}\b"),
     };

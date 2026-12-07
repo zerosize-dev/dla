@@ -670,6 +670,20 @@ fn one(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId) -> TargetVerdict {
                 }
                 class.clone()
             }
+            dla_core::harness::ProbeTarget::DotnetStatic { type_name, field } => {
+                format!("{type_name}.{field}")
+            }
+            dla_core::harness::ProbeTarget::DotnetClass { type_name } => type_name.clone(),
+            dla_core::harness::ProbeTarget::DotnetInstance { type_name } => {
+                // The agent reads no instance field: the coverage speaks and the detail says
+                // why the field was not read.
+                let mut v = coverage_verdict(inp, f);
+                v.detail = format!(
+                    "the instance fields of {type_name} were not measured (not supported for dotnet: instance probes need a heap walk; use the heap capture); {}",
+                    v.detail
+                );
+                return v;
+            }
             dla_core::harness::ProbeTarget::GoVar { package_dir, name } => {
                 format!("{package_dir}.{name}")
             }
@@ -1578,7 +1592,7 @@ fn add_counts(
 /// the rule that ends the wait: two threads or more and a tenth of the tasks on a reused thread
 /// ([`dla_core::trend::threads_reused`]); otherwise the reading stays a miss. A JVM or Python
 /// run that counted no thread (the unit never called the helper) is that miss too; the other
-/// runtimes have no helper and read as before.
+/// runtimes have no helper and read as before. A .NET run is the same (`On(...)`).
 fn thread_reading(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId, v: &mut TargetVerdict) {
     let kept = inp.ledger.finding(f).is_some_and(|x| {
         dla_core::census::thread_keyed(x.holder, inp.ledger.annotation(f).map(|a| &a.facts))
@@ -1596,7 +1610,7 @@ fn thread_reading(inp: &Inputs<'_>, m: &HarnessManifest, f: &FindingId, v: &mut 
     if !m.is_second_look() || v.verdict != Verdict::Constant {
         return;
     }
-    let helper = matches!(m.runtime.as_str(), "jvm" | "python");
+    let helper = matches!(m.runtime.as_str(), "jvm" | "python" | "dotnet");
     let why = match counted {
         Some(t) if dla_core::trend::threads_reused(t.tasks, t.distinct, t.reused) => return,
         Some(t) => dla_core::trend::threads_miss_text(t.tasks, t.distinct, m.runtime),
@@ -2402,6 +2416,17 @@ mod tests {
             "{jvm_none}"
         );
         assert!(!jvm_none.contains("dla_on"), "{jvm_none}");
+        m.runtime = dla_core::runtime::Runtime::Dotnet;
+        let net = flat_with_threads(&s, &m, &[line]).detail;
+        assert!(
+            net.contains(r#"route the unit through On("pool") and On("shared")"#),
+            "{net}"
+        );
+        let net_none = flat_with_threads(&s, &m, &[]).detail;
+        assert!(
+            net_none.contains("the helper On(...) is how the tool counts threads"),
+            "{net_none}"
+        );
     }
 
     #[test]

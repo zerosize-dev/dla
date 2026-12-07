@@ -56,11 +56,13 @@ impl Adapter for HarnessTypes {
         // text matches it; the first dump with types that names a parsable runtime decides, none
         // leaves it unset.
         let mut runtime: Option<Runtime> = None;
+        let mut saw_dotnet = false;
         for i in inputs {
             let text = i.read_text(MAX_BYTES)?;
             let (dumps, _bad) = HarnessDump::parse_lines(&text);
             let mut k = 0;
             for d in dumps {
+                saw_dotnet |= d.runtime.as_deref() == Some("dotnet");
                 let Some(types) = d.types.filter(|t| !t.is_empty()) else {
                     continue;
                 };
@@ -89,6 +91,16 @@ impl Adapter for HarnessTypes {
                     sha256: i.sha256.clone(),
                 });
             }
+        }
+        if captures.is_empty() && saw_dotnet {
+            // The .NET agent writes no `types` rows: its type counts are the gcdump report
+            // texts next to the dump file.
+            return Err(Failure::refuse(
+                "malformed-artifact",
+                "the dotnet harness dump files hold no `types` rows: the .NET agent writes its type counts as dotnet-<n>.types.txt".to_owned(),
+                "the dotnet-<n>.types.txt captures of a harness run",
+                "dla harness run <H> --capture histogram   then dla summarize type-histogram-diff <the dotnet-<n>.types.txt files>",
+            ));
         }
         if captures.is_empty() {
             return Err(Failure::refuse(

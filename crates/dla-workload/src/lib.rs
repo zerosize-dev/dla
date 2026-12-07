@@ -35,6 +35,7 @@
 //! * Rank = number of entry points exercised; workloads are sorted by rank, then kind
 //!   (test, main, dev-server, script), then id.
 
+mod dotnet;
 mod go;
 pub mod harness;
 pub mod iteration;
@@ -132,6 +133,7 @@ pub fn build_report(
         (Runtime::Node, node::discover),
         (Runtime::Python, python::discover),
         (Runtime::Native, native::discover),
+        (Runtime::Dotnet, dotnet::discover),
     ] {
         if wanted(rt) {
             raws.extend(found(scan).into_iter().filter(|r| scan.includes(&r.file)));
@@ -227,6 +229,15 @@ pub fn build_report(
             .then(a.id.cmp(&b.id))
     });
     workloads.dedup_by(|a, b| a.id == b.id);
+    // A test project whose framework the test loop does not run says so.
+    for w in &mut workloads {
+        if w.runtime == Runtime::Dotnet
+            && w.kind == WorkloadKind::Test
+            && w.not_exercisable.is_none()
+        {
+            w.not_exercisable = dotnet::refusal(scan, &w.file);
+        }
+    }
 
     let mut not_exercisable = Vec::new();
     for (i, (rt, id, _)) in entries.iter().enumerate() {

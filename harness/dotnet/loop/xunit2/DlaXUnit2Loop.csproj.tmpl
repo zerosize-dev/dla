@@ -1,0 +1,27 @@
+<!-- TEMPLATE: not a standalone project. `dla harness gen` with the dotnet test option fills the
+     placeholders and writes the loop driver outside the work copy. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>@@DLA_TFM@@</TargetFramework>
+    <AssemblyName>@@DLA_NAME@@</AssemblyName>
+    <RootNamespace>@@DLA_NAME@@</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- The project may use central package versions; this one names its own. -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="@@DLA_NAME@@.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.runner.utility" Version="2.9.3" />
+    <ProjectReference Include="@@DLA_PROJECT_REF@@" />
+  </ItemGroup>
+
+</Project>

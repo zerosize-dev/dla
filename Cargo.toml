@@ -47,6 +47,7 @@ tree-sitter-typescript = "0.23"
 tree-sitter-python = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.24.0"
 
 [workspace.lints.rust]
 # Denied, not forbidden: dla-sample opts in for libproc and Win32 calls in its
@@ -88,4 +89,6 @@ opt-level = 3
 [profile.dev.package.tree-sitter-c]
 opt-level = 3
 [profile.dev.package.tree-sitter-cpp]
+opt-level = 3
+[profile.dev.package.tree-sitter-c-sharp]
 opt-level = 3

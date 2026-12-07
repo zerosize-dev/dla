@@ -47,6 +47,65 @@ pub const NATIVE_DRIVER: &str = include_str!("../../../../harness/native/dla_har
 /// Rust driver template.
 pub const RUST_DRIVER: &str = include_str!("../../../../harness/rust/dla_harness.rs");
 
+/// .NET driver project template (`DlaDriver.csproj`).
+pub const DOTNET_DRIVER_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/driver/DlaDriver.csproj.tmpl");
+/// .NET driver source template (hooks to fill).
+pub const DOTNET_DRIVER: &str =
+    include_str!("../../../../harness/dotnet/driver/DlaHarness.cs.tmpl");
+/// .NET xUnit v2 loop project template.
+pub const DOTNET_XUNIT2_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/loop/xunit2/DlaXUnit2Loop.csproj.tmpl");
+/// .NET xUnit v2 loop driver source template (no hooks).
+pub const DOTNET_XUNIT2_LOOP: &str =
+    include_str!("../../../../harness/dotnet/loop/xunit2/DlaXUnit2Loop.cs.tmpl");
+/// .NET agent start-up hook.
+pub const DOTNET_AGENT_HOOK: &str = include_str!("../../../../harness/dotnet/agent/StartupHook.cs");
+/// .NET agent measurement code (compiled into the agent only; the driver reads it through
+/// the agent's published delegates).
+pub const DOTNET_AGENT_VALUES: &str = include_str!("../../../../harness/dotnet/agent/Values.cs");
+/// .NET agent heap and stack dump code.
+pub const DOTNET_AGENT_DUMP: &str = include_str!("../../../../harness/dotnet/agent/Dump.cs");
+/// .NET agent probe code.
+pub const DOTNET_AGENT_PROBE: &str = include_str!("../../../../harness/dotnet/agent/Probe.cs");
+/// .NET agent coverage code.
+pub const DOTNET_AGENT_COVER: &str = include_str!("../../../../harness/dotnet/agent/Cover.cs");
+/// .NET agent in-process capture code.
+pub const DOTNET_AGENT_CAPTURE: &str = include_str!("../../../../harness/dotnet/agent/Capture.cs");
+/// .NET agent in-run sampler of command mode.
+pub const DOTNET_AGENT_SAMPLER: &str = include_str!("../../../../harness/dotnet/agent/Sampler.cs");
+/// .NET agent in-run captures of command mode.
+pub const DOTNET_AGENT_CAPTURE_IN_RUN: &str =
+    include_str!("../../../../harness/dotnet/agent/CaptureInRun.cs");
+/// .NET agent request for a heap dump to the runtime's own diagnostics endpoint.
+pub const DOTNET_AGENT_DIAG_IPC: &str = include_str!("../../../../harness/dotnet/agent/DiagIpc.cs");
+/// .NET agent phase file: the step the process is in, for the note of a point killed at its timeout.
+pub const DOTNET_AGENT_PHASE: &str = include_str!("../../../../harness/dotnet/agent/Phase.cs");
+/// .NET agent test-loop code (xUnit v3).
+pub const DOTNET_AGENT_LOOP: &str = include_str!("../../../../harness/dotnet/agent/LoopHook.cs");
+/// .NET agent project file.
+pub const DOTNET_AGENT_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/agent/DlaAgent.csproj");
+/// Every .NET agent source file, by file name; the project file is [`DOTNET_AGENT_PROJECT`].
+pub const DOTNET_AGENT_FILES: &[(&str, &str)] = &[
+    ("StartupHook.cs", DOTNET_AGENT_HOOK),
+    ("Values.cs", DOTNET_AGENT_VALUES),
+    ("Dump.cs", DOTNET_AGENT_DUMP),
+    ("Probe.cs", DOTNET_AGENT_PROBE),
+    ("Cover.cs", DOTNET_AGENT_COVER),
+    ("Capture.cs", DOTNET_AGENT_CAPTURE),
+    ("CaptureInRun.cs", DOTNET_AGENT_CAPTURE_IN_RUN),
+    ("Sampler.cs", DOTNET_AGENT_SAMPLER),
+    ("DiagIpc.cs", DOTNET_AGENT_DIAG_IPC),
+    ("Phase.cs", DOTNET_AGENT_PHASE),
+    ("LoopHook.cs", DOTNET_AGENT_LOOP),
+];
+/// .NET helper project file (reads dumps and traces).
+pub const DOTNET_TOOLS_PROJECT: &str =
+    include_str!("../../../../harness/dotnet/tools/DlaDotnetTools.csproj");
+/// .NET helper program.
+pub const DOTNET_TOOLS_PROGRAM: &str = include_str!("../../../../harness/dotnet/tools/Program.cs");
+
 /// File name of the Go wrapper test written next to a `package main`.
 pub const GO_WRAPPER_FILE: &str = "zz_dla_harness_test.go";
 /// File name of the Go driver test written into the package under test.
@@ -133,6 +192,34 @@ mod tests {
         }
     }
 
+    // A source file of the agent that is not embedded builds in the repository and fails in every
+    // generated harness ("the name ... does not exist").
+    #[test]
+    fn every_dotnet_agent_source_is_embedded() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/dotnet/agent");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".cs"))
+            .collect();
+        on_disk.sort();
+        let mut embedded: Vec<String> = DOTNET_AGENT_FILES
+            .iter()
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        embedded.sort();
+        assert_eq!(embedded, on_disk);
+        for (name, text) in DOTNET_AGENT_FILES {
+            assert_eq!(
+                *text,
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn empty_package_drops_the_line() {
         let t = "package @@DLA_PACKAGE@@;\n\nclass A {}\n";
@@ -160,6 +247,9 @@ mod tests {
             ("UNSAFE_EXTERN", ""),
             ("SELECT", "\"shop.CartTest\""),
             ("TESTS", "[\"tests/test_a.py\"]"),
+            ("NAME", "DlaHarness"),
+            ("TFM", "net8.0"),
+            ("PROJECT_REF", "../work/Shop/Shop.csproj"),
         ];
         for t in [
             JVM_DRIVER,
@@ -172,6 +262,10 @@ mod tests {
             GO_DRIVER,
             NATIVE_DRIVER,
             RUST_DRIVER,
+            DOTNET_DRIVER_PROJECT,
+            DOTNET_DRIVER,
+            DOTNET_XUNIT2_PROJECT,
+            DOTNET_XUNIT2_LOOP,
             JVM_AGENT,
             JVM_DUMP,
             PY_AGENT,
@@ -181,6 +275,44 @@ mod tests {
         ] {
             fill(t, &all).unwrap();
         }
+    }
+
+    #[test]
+    fn the_dotnet_templates_render_with_their_placeholders_replaced() {
+        let vars = [
+            ("NAME", "DlaHarness"),
+            ("TFM", "net8.0"),
+            ("PROJECT_REF", "../work/Shop/Shop.csproj"),
+            ("STEP", "100"),
+            ("WARMUP", "2"),
+            ("ROUNDS", "8"),
+            ("REPEAT", "64"),
+        ];
+        let project = fill(DOTNET_DRIVER_PROJECT, &vars).unwrap();
+        assert!(project.contains("<TargetFramework>net8.0</TargetFramework>"));
+        assert!(project.contains("<Compile Include=\"DlaHarness.cs\" />"));
+        assert!(project.contains("../work/Shop/Shop.csproj"));
+        let driver = fill(DOTNET_DRIVER, &vars).unwrap();
+        assert!(driver.contains("public static class DlaHarness"));
+        assert!(!driver.contains("@@DLA_"));
+        // The two hooks of a driver, each followed by the failing stub.
+        assert_eq!(hooks(&driver), vec!["setup", "unit"]);
+        for name in ["setup", "unit"] {
+            assert!(
+                driver.contains(&format!(
+                    "throw new NotImplementedException(\"DLA-HOOK {name} not filled\");"
+                )),
+                "{name}"
+            );
+        }
+        // The xUnit v2 loop has nothing to fill in.
+        let loop_src = fill(DOTNET_XUNIT2_LOOP, &vars).unwrap();
+        assert!(hooks(&loop_src).is_empty());
+        let loop_project = fill(DOTNET_XUNIT2_PROJECT, &vars).unwrap();
+        assert!(loop_project.contains("xunit.runner.utility"));
+        assert!(loop_project.contains("<AssemblyName>DlaHarness</AssemblyName>"));
+        // Without its placeholders the template is refused, never half written.
+        assert!(fill(DOTNET_DRIVER, &[]).is_err());
     }
 
     /// The text between the engine markers of a Go template.

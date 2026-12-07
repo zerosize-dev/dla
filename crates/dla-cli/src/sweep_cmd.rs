@@ -11,7 +11,7 @@ use crate::{ctx::Ctx, fail::Res, parse::parse_enum, stage};
 /// Flags of `dla sweep`.
 #[derive(Args, Debug)]
 pub struct SweepArgs {
-    /// Runtime to sweep: jvm | go | rust | node | python | native.
+    /// Runtime to sweep: jvm | go | rust | node | python | dotnet | native.
     #[arg(long, value_parser = parse_enum::<Runtime>)]
     lang: Runtime,
 }

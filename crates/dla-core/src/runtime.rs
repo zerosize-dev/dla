@@ -16,6 +16,8 @@ string_enum! {
         Python = "python",
         /// C and C++.
         Native = "native",
+        /// C# on .NET.
+        Dotnet = "dotnet",
     }
 }
 

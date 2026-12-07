@@ -144,7 +144,7 @@ fn opts() -> GenOptions {
         auto_probes: true,
         package: None,
         junit: false,
-        pytest: true,
+        test_loop: true,
         tests: Vec::new(),
         features: Vec::new(),
         no_default_features: false,

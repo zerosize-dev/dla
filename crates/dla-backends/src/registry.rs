@@ -125,6 +125,7 @@ pub fn install_hint(name: &str) -> String {
     match name {
         "sonar" => "nothing to install: Sonar rules are evaluated on a SonarQube or SonarCloud server, which DLA does not query".to_owned(),
         "govet" => "install the Go toolchain (https://go.dev/dl/); go vet ships with it".to_owned(),
+        "dotnet-diagnostics" => "dla install dotnet-diagnostics (needs the .NET SDK on PATH and nuget.org)".to_owned(),
         other => format!("dla install {other}"),
     }
 }

@@ -194,7 +194,7 @@ fn counted_in_coverage(run_dir: &Path, harness: &str, remover: &str) -> Result<C
 /// |---|---|
 /// | Rust, Go, Node | the `lines` of `harness/<H>/executed.json` (coverage regions, blocks, ranges), written by `dla alloc-test`; no record is [`RemoverRun::NoRecord`] |
 /// | Python | `harness/<H>/lines-<S>.json`, the agent's `line_counts` per point; no record is [`RemoverRun::NoRecord`]; a record that says the agent could not count lines (`unavailable`) is [`RemoverRun::NotShown`] |
-/// | JVM, native | not counted: [`RemoverRun::NotShown`] |
+/// | JVM, native, .NET | not counted: [`RemoverRun::NotShown`] |
 ///
 /// A record that says the tool could not count the line is [`RemoverRun::NotShown`]; a missing
 /// record, or one from a run before the sibling named the line ([`RemoverRun::NotAsked`]), shows
@@ -257,6 +257,10 @@ pub fn remover_run(
                 }
             }
         }
+        "dotnet" => RemoverRun::NotShown(
+            "the dotnet harness records which methods were JIT-compiled, not how often a line ran"
+                .to_owned(),
+        ),
         other => RemoverRun::NotShown(format!(
             "the {other} harness records which classes loaded, not how often a line ran"
         )),

@@ -49,6 +49,10 @@ pub fn check(earlier: &HeapSummary, later: &HeapSummary) -> Result<(), String> {
             a.timestamp_ms
         ));
     }
+    // The ClrMD helper writes no class sets: its summaries are checked by header and time.
+    if a.version == "dotnet-clrmd" {
+        return Ok(());
+    }
     let app_total = earlier.app_class_hashes.len();
     let app_common = shared(&earlier.app_class_hashes, &later.app_class_hashes);
     if app_total > 0 && (app_common as f64) < CLASS_OVERLAP * app_total as f64 {
@@ -75,18 +79,31 @@ pub fn check(earlier: &HeapSummary, later: &HeapSummary) -> Result<(), String> {
     Ok(())
 }
 
+/// The positions of a per-point series, one per input, in input order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerPoint {
+    /// The x each dump is placed at: the iterations done when it froze (`work`), else `n`.
+    pub xs: Vec<f64>,
+    /// The iteration count `n` of each point.
+    pub n: Vec<f64>,
+    /// `xs` are the iterations done when each dump froze (`x_work` of captures.json), estimated
+    /// from the bytes the process had allocated then. Else `xs` equal `n`.
+    pub work: bool,
+}
+
 /// Whether `inputs` are the heap files of one command-mode harness run, one process per
 /// point, and at which `x` (the iteration count `n`) each was taken.
 ///
 /// `Ok(None)` means the inputs are not such a set and the one-process rules apply
 /// unchanged: fewer than three inputs, an input that `captures.json` of no harness lists
 /// as a heap capture (an artifact run, an attach dump), or driver-mode captures (several
-/// dumps of one process). `Ok(Some(xs))` gives one `x` per input, in input order, for a
+/// dumps of one process). `Ok(Some(p))` gives one `x` per input (`p.xs`), in input order, for a
 /// set that is all command-mode captures of one harness with distinct points and
-/// distinct `x`. `Err` is a set of harness captures that cannot be that series: other
+/// distinct `x`. The series is placed by the work done when each dump froze (`x_work`) when
+/// every input has it and the values are distinct, else by `x`. `Err` is a set of harness captures that cannot be that series: other
 /// harnesses, command mode mixed with driver mode, a point listed twice, a missing or
 /// repeated `x`.
-pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<Vec<f64>>, String> {
+pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<PerPoint>, String> {
     if inputs.len() < 3 {
         return Ok(None);
     }
@@ -94,6 +111,7 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<Vec<f64>>, S
         harness: String,
         label: String,
         x: Option<f64>,
+        x_work: Option<f64>,
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let mut known: Vec<(PathBuf, Cap)> = Vec::new();
@@ -130,6 +148,7 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<Vec<f64>>, S
                     harness: harness.clone(),
                     label: label.to_owned(),
                     x: f.get("x").and_then(|x| x.as_f64()),
+                    x_work: f.get("x_work").and_then(|x| x.as_f64()),
                 },
             ));
         }
@@ -188,7 +207,24 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<Vec<f64>>, S
         }
         xs.push(x);
     }
-    Ok(Some(xs))
+    let work: Option<Vec<f64>> = caps
+        .iter()
+        .map(|c| c.x_work.filter(|w| w.is_finite() && *w > 0.0))
+        .collect();
+    if let Some(w) = work
+        && w.iter().enumerate().all(|(i, a)| !w[..i].contains(a))
+    {
+        return Ok(Some(PerPoint {
+            xs: w,
+            n: xs,
+            work: true,
+        }));
+    }
+    Ok(Some(PerPoint {
+        n: xs.clone(),
+        xs,
+        work: false,
+    }))
 }
 
 /// The format checks that hold for dumps of separate processes: the same HPROF version

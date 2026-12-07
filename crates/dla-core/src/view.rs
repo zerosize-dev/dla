@@ -466,6 +466,8 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
     };
     let lead = if test_batch {
         format!(" {}.", q.test_loop.sentence())
+    } else if let Some(why) = &q.dotnet_refusal {
+        format!(" The project's own tests do not run in a loop: {why}.")
     } else {
         String::new()
     };
@@ -492,7 +494,7 @@ pub fn queue_item(q: &crate::queue::RuntimeQueue) -> BlockingItem {
             format!(
                 "dla harness run {h} (the project's own tests in a loop; nothing to fill), dla trend S<n>"
             )
-        } else if let Some(first) = &q.py_loop {
+        } else if let Some(first) = q.first_loop() {
             format!(
                 "{first}{}, dla trend S<n>   (first the project's own tests in a loop, nothing to write; a line of the project that grows there gets a finding, the trend prints the command; then, for the candidates: {}, fill the hooks, dla harness run <H> --mode both, dla trend S<n>)",
                 if first.starts_with("dla harness run") {
@@ -586,7 +588,7 @@ pub fn status_for(view: &RunView, worker: Option<&str>) -> ReportStatus {
     };
     for q in loop_queues
         .iter()
-        .filter(|q| q.open() && q.py_loop.is_some())
+        .filter(|q| q.open() && q.first_loop().is_some())
     {
         loops.insert(q.runtime.clone(), queue_item(q).fix);
     }

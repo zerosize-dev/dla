@@ -774,7 +774,7 @@ fn rapx_needs_build_consent_because_cargo_runs_build_scripts() {
 fn shipped_detector_tables_are_valid_and_complete() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/detectors");
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for lang in ["go", "jvm", "rust", "node", "python", "native"] {
+    for lang in ["go", "jvm", "rust", "node", "python", "native", "dotnet"] {
         let text = fs::read_to_string(root.join(format!("{lang}.toml"))).unwrap();
         let t =
             dla_core::detectors::DetectorFile::parse(&text, &format!("data/detectors/{lang}.toml"))

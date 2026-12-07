@@ -22,7 +22,7 @@ use crate::{
     finding::{Region, Shape},
     fsutil::{to_pretty_json, write_atomic},
     ids::FindingId,
-    series::{ColumnKind, SeriesRegion, Unit, numbered},
+    series::{ColumnKind, IN_RUN_LIVE_HEAP_COLUMNS, SeriesRegion, Unit, numbered},
     version::{SchemaError, SchemaErrorKind, read_version},
 };
 
@@ -127,18 +127,19 @@ pub struct TrendReport {
 /// The live heap columns of a series, in the order an alloc-test summarizes the heap region by
 /// (the first one the series has): the bytes a runtime holds right now, never a high-water mark
 /// (`native.peak_bytes`, `os.vm_hwm`) or a process column (`os.rss`, `os.vm_data`).
-pub const LIVE_HEAP_COLUMNS: [&str; 5] = [
+pub const LIVE_HEAP_COLUMNS: [&str; 6] = [
     "jvm.heap_used",
     "go.heap_live",
     "node.heap_used",
     "py.traced",
     "native.live_bytes",
+    "dotnet.heap_used",
 ];
 
-/// True for a live heap column ([`LIVE_HEAP_COLUMNS`], and the Go heap read while the workload
-/// ran).
+/// True for a live heap column ([`LIVE_HEAP_COLUMNS`], and the runtime heap read while the
+/// workload ran, [`IN_RUN_LIVE_HEAP_COLUMNS`]).
 pub fn is_live_heap_column(name: &str) -> bool {
-    name == "go.heap_live.in_run" || LIVE_HEAP_COLUMNS.contains(&name)
+    IN_RUN_LIVE_HEAP_COLUMNS.contains(&name) || LIVE_HEAP_COLUMNS.contains(&name)
 }
 
 /// How far a column leads in a passed list: a live heap column first, then the other heap
@@ -252,10 +253,13 @@ pub fn counts_of(detail: &str) -> Option<(u64, u64)> {
 }
 
 /// How a driver of `runtime` spells the thread helper: Python `dla_on("pool")` and
-/// `dla_on("fresh")`, the others `on("pool")` and `on("shared")`.
+/// `dla_on("fresh")`, .NET `On("pool")` and `On("shared")`, the others `on("pool")` and
+/// `on("shared")`.
 fn thread_helper_names(runtime: crate::runtime::Runtime) -> (&'static str, &'static str) {
     if runtime == crate::runtime::Runtime::Python {
         (r#"dla_on("pool") and dla_on("fresh")"#, "dla_on(...)")
+    } else if runtime == crate::runtime::Runtime::Dotnet {
+        (r#"On("pool") and On("shared")"#, "On(...)")
     } else {
         (r#"on("pool") and on("shared")"#, "on(...)")
     }
