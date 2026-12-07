@@ -665,6 +665,47 @@ Defects the five runs showed, all open in this release:
 | A .NET command-mode dump series was ordered by each point's n, but the dumps froze at different shares of their work | corrected | On macOS CI (`dotnet-price-feed`, command mode, `--capture heap`) the runs of a point last 40 to 100 ms. The request of p6 went out at 4,387,816 bytes for a target of 3,419,668 (28% past it), the others within 3% of theirs, and the runtime freezes some ms after the request. The dump of p9 (n=8010) held less than the dump of p6 (n=5340): "thread:managed-1: retained bytes do not increase from dump 2 to 3", the gate failed and the documented leak was not confirmed. The same fixture failed its heap-graph gate once on Ubuntu CI as well | The agent now measures the freeze (a spinning witness thread sees the pause of its clock while the dump is written, and the bytes allocated before it) and the harness places each dump at `x_work`, the iterations done when it froze. `dla summarize heap-graph` orders the series by it, and falls back to n when any freeze was not seen; the record then says why (the witness did not run or stop, gave up after 10 s, or its largest pause was under 100 ms). Tests in `harness/dotnet/tests` and in `crates/dla-workload` and `crates/dla-cli` |
 | A command-mode exit record with no in-run histogram can take one with `dotnet-gcdump collect` at exit | corrected | The runtime closes its diagnostics port before the exit handlers run. On Linux the exit attempt failed within 150 ms (exit 255); on the Windows CI machines it wrote no file at any point of two fixtures, and at one point of `dotnet-price-feed` it did not return: the harness killed the point at its 300 s limit with no exit record and the fixture failed. The agent's phase file named the step (`running dotnet-gcdump collect`, the exit capture, not the in-run one). | The exit record starts no `dotnet-gcdump`: its histogram note carries an `error` with the in-run failure, the missing tools, or the closed port (`harness/dotnet/agent/CaptureInRun.cs` `HistogramAtExit`). A test runs a stand-in tool of two minutes and checks that the exit starts none and ends in seconds; with the old exit attempt it took 120 s and failed. |
 | The freeze of a .NET in-run dump is seen on Windows, and a point whose in-run dump froze after Main returned is run again | corrected | CI Windows run 47710062959, fixture `dotnet-price-feed`, 4 heap points (p1, p4, p6, p9). The witness saw the Windows freeze as a pause of 62 to 88 ms (13 dumps: 62, 66, 69, 69, 71, 72, 72, 73, 75, 76, 81, 88 ms; a few were 315 and 355 ms), under the 100 ms bar, so nearly every Windows dump said the freeze was not seen and the series fell back to `n`. Linux pauses were 160 to 181 ms; macOS in-run dump writes take 0.5 to 1.7 s. Two of the four points froze after Main returned ("heap dump requested in the run at 31 ms but frozen after Main returned (an exit dump)"; p4 reached its bytes target 2,419,424 only at 150 ms, with 4,565,680 bytes at the request, on a loaded runner). With only 2 in-run dumps the exit dumps were kept, the holder was "absent from dump 1, 2", the heap-graph gate failed and the documented leak was not confirmed. | The freeze is the longest pause of 30 ms or more with no allocation progress across it; when none has that, the longest pause of 30 ms or more is used and the limitation line says how many bytes were allocated across it; the freeze is not seen only when no pause reaches 30 ms. The first form (allocation across a pause rules it out) counted a real freeze as not seen on a loaded machine (194 ms with 204,976 bytes across it, the ticker app), so it is a preference now. The note of a dump frozen after Main returned says `after_main`, and the point runs once more with the dump requested at 10% of its work, so three or more in-run dumps remain and heap-graph leaves the exit dumps out; the retry runs only when twice a run's length is left before the deadline. |
+| On macOS a short point's in-run dump can still freeze after Main returns, also on its retry | open | CI run 47927882400 on the commit that added C# support, macOS, `dotnet-price-feed`: in the first harness run 3 of 4 points froze after Main returned (requests at 24, 35 and 56 ms) and ran again at 10% of their work; one retry froze after Main again (request at 20 ms). The freezes that were seen began 13 to 41 ms after the request (20 to 39, 23 to 36, 30 to 71 ms) and lasted 514 to 678 ms, so on macOS the time from the request to the freeze is about the length of Main at these points. In a second harness run all 4 points froze after Main (requests at 37 to 68 ms). F2 stayed under test and the final gate failed. The same tree passed on macOS in CI run 47725387019, and the same code with the version raised passed in CI run 47935018422 | Not fixed in this release. A point too short for its dump to freeze while Main runs needs more work per point on macOS, not an earlier request |
+
+## C# on a real project
+
+One unattended run, `csharp-real-1`, of the code released as 1.0.0-rc.2 (built from the commit
+before the version bump, so it reports 1.0.0-rc.1) on an open-source C# library for ASP.NET Core
+that DLA had never been run on or tuned for, at the last release before the upstream fix of one
+reported memory leak. A separate agent wrote the answer key (holder, adder, missing removal,
+trigger, other places) from the public issue and fix; it was not read until the run had ended.
+The run: the plugin's skill invoked by name in a headless Claude Code session (2.1.339) with the
+task "Find memory leaks in this project." and the unattended note of the held-out runs, entry path
+repository, the budget DLA set (3 hours: 1 runtime, 159 candidates), a 3.5-hour wall limit, alone
+on the machine. It exited 0 after 1,712 s. The grading rules were those of the held-out runs. Two
+graders worked independently and agreed on every value; the grade was then checked against the key
+and the ledger events.
+
+| Hit | Found | Confirmed | Top 3 | Verifier |
+|---|---|---|---|---|
+| yes | yes: F2 names the key's holder (`:122`) and adder (`:131`), removal never | yes: under test from E21 (22:18), confirmed from E23 (22:19, a unit-count series of harness H2, slope 1 per iteration, gate pass) | yes, second | agrees (site `:131`, holder static/global, L-COLLECT) |
+
+The driver of H2 called the method that holds the adding line by reflection with a new value per
+iteration. The driver of H3 sent one request per iteration through the public middleware with a
+new placeholder value, and the holder's count grew 1 per iteration there too (E31, gate pass). The
+report ranks three confirmed findings first (the key's holder second); a fourth is confirmed but
+disputed by the verifier (N-INTENT). One of the key's other places (a per-template regex cache) was
+found, grew 1 per iteration in H2, whose driver builds a new template each iteration, and was
+refuted by an alloc test in H3 (E33, the column a plateau). The report: 169
+findings enumerated, 58 dispositioned; leak hypotheses confirmed 3, confirmed but disputed 1,
+refuted 1, suspected 47, unresolved 1; 9 harness runs, 26 series, 0 captures; 128 of 754 entry
+points exercised; 15 of 117 ranked candidates targeted. The run ended aborted at the classify
+stage, 28 minutes into its 3-hour budget.
+
+The test sandbox did not allow writes to the plugin's data directory (Claude Code keeps it under
+its configuration directory, which the test's sandbox left read-only), so `dla install dotnet-diagnostics`
+failed with "cannot lock the tools directory: Read-only file system". That is a defect of the test
+setup, not of DLA. What DLA did with it:
+
+| Item | Status | Evidence | Resolution |
+|---|---|---|---|
+| A failed install of the capture tools stops the rest of the run | open | The heap of H1's series S1 grew 16,962,924 bytes per iteration that no finding explained (O1). `dla harness gen --driver --next` was then refused `capture-first` (a summarized capture of that harness is needed), but the capture wrote 0 files because the .NET tools were not installed, and the install could not succeed. The run aborted with blocker refusal at 28 of 180 minutes, with 102 of 117 ranked candidates never targeted | Not fixed in this release. When the capture failed because its tools are missing, `capture-first` should let the run record the residual as unexplained, with that cause, and go on with drivers |
+| An alloc test may refute a finding in a harness that never drives its writer | open | F4 grew 1 per iteration in H2 (a new template each iteration); its alloc test ran in H3, whose driver never builds a template, the column was flat and `dla ledger refute` accepted it | Not fixed in this release. A refuting alloc test should run in a harness whose series showed the finding's growth, or say that it did not |
 
 ## Verification backlog
 

@@ -39,7 +39,7 @@ Memory leaks in open-source projects that were found with DLA, with their upstre
 ## Find rate on held-out projects
 
 How often one unattended run finds a real, documented leak, measured with 0.9.0-preview.24,
-whose code this release keeps unchanged apart from the version number. The test used five
+before C# support was added (the C# run is in the next section). The test used five
 open-source projects that DLA had never been run on or tuned for: three in Python, one in Go and
 one in TypeScript on Node.js. Each was checked out at the last release before an upstream fix of
 one reported memory leak. The answer key for each leak
@@ -87,6 +87,44 @@ confirmed. A longer budget (each report states how many more minutes the finding
 lack of time would need) and the open items at the top of the report are where to look next. The
 runs, the grading and the defects they showed are in
 [docs/VERIFY.md](docs/VERIFY.md#held-out-find-rate).
+
+## C# on a real project
+
+C# support was checked once on a real project, in the same way: one unattended run of the code
+released as 1.0.0-rc.2 on an open-source C# library for ASP.NET Core that DLA had never been run on
+or tuned for, checked out at the last release before the upstream fix of a reported memory leak.
+The answer key was written from public sources by a separate agent and nobody working on DLA read
+it until the run had ended. The run had the same task, unattended note, entry path and grading rules
+as the runs above, the budget DLA sets by itself (3 hours for this project) and a 3.5-hour wall limit.
+
+| Measure | Result |
+|---|---|
+| Hit: the documented leak found, confirmed and among the report's first three findings | **yes** |
+| Found: a finding names the documented leak, in any state | yes |
+| Found and confirmed | yes |
+| Hit that the blind verifier also agrees with | yes |
+
+- The second finding in the report is the documented holder: a static dictionary that keeps one
+  compiled regular expression for every distinct value a request puts into a route placeholder
+  and removes none. A driver that called the method holding the adding line directly, with a new
+  value each time, made it grow by one entry per call, and it was confirmed 16 minutes into the
+  run. A second driver then showed the same growth through the library's public middleware, with
+  a new placeholder value per request. The verifier agrees.
+- A second place the key lists, a cache of one regular expression per route template, was found
+  and grew by one entry per new template in the first driver. It was then refuted by an alloc test
+  run in the second driver, which varies placeholder values and not templates, so the cache stayed
+  flat there.
+- Three other holders were confirmed, one of them disputed by the verifier, which reads it as
+  intended. They were not checked against the project's history.
+- The run did not finish. It ended after 28 minutes, marked aborted with 102 of 117 ranked
+  candidates never targeted. The test sandbox did not allow writes to the plugin's data directory,
+  so `dla install dotnet-diagnostics` failed and no heap capture could be taken; DLA then refused
+  new drivers until a capture explained an unattributed heap growth. The sandbox setting was a
+  defect of the test setup. That one failed install stops the rest of the run is a defect of DLA,
+  open in this release.
+
+One run is one sample: it shows that the C# path works end to end on a real project, not a find
+rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
 
 ## Status
 
