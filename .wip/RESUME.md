@@ -4562,3 +4562,9 @@ unattended run at a time and no builder beside it.
 - CI 47710062959 (snapshot 5a6dbcc = 10aad7f): macOS dotnet fixtures PASS; Windows dotnet fixtures FAIL (price-feed): Windows freezes 62-88 ms (< 100 ms bar) and 2 of 4 price-feed points froze after Main returned (p1 at 31 ms; p4 poll reached target only at 150 ms). Log: u196/win-dotnet.log.
 - FW2 builder running (workflow wf_0cb88122-cf1, brief u196/brief.md): PickFreeze (30 ms + no allocation across the pause), after_main note, one retry of a point whose dump froze after Main (request at 10% of the work).
 - Local full Rust tests on 10aad7f: all pass (139 binaries); dotnet test 136/136.
+
+## 2026-12-07
+- CI 47710062959 final: Linux dynamic acceptance: all 6 dotnet fixtures pass; only go-buffer-pool FAILED (non-leak, "no rule-out"; passed in the 4 runs before; its code did not change -> flake candidate, watch). Windows clippy-and-test failed only on dotnet test (a): the 78 ms freeze under the 100 ms bar (FW2 fixes).
+- FW2 design change (FW2b, brief u196/brief2.md): the no-progress rule is a preference, not a filter (it rejected a real 194 ms freeze under load); else the longest pause >= 30 ms is used and flagged in the line; not seen only with no pause >= 30 ms. Test (b) becomes a two-outcome consistency check. Retry runs only when 2x a run's length is left after counting the first run.
+- Workflow wf_3e81a107-33d (task wryi30v6p): sonnet builder -> 2 sonnet reviewers -> sonnet fixer.
+- Disk cleanup: deleted u195/spike (spike RESULT files gone), u195/rev-p3, u195/rv7b, u190/dla-ad, u191/dla-ae-bin, /tmp/dla-bench-dynamic-4524, -7455, two dla-dotnet-it dirs.

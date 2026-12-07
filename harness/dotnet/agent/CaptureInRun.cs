@@ -65,6 +65,9 @@ namespace DlaAgent
             /// <summary>How long the agent's clock stood still for the freeze, and when it began (ms into the run).</summary>
             internal double GapMs;
             internal double GapAt;
+            /// <summary>True when bytes were allocated across the pause; Across is how many.</summary>
+            internal bool Moved;
+            internal long Across;
             /// <summary>Why the freeze was not seen (empty when it was).</summary>
             internal string FreezeWhy = "";
         }
@@ -74,6 +77,10 @@ namespace DlaAgent
         {
             internal double GapMs;
             internal double GapAt;
+            /// <summary>True when bytes were allocated across the pause (it may have been a stall of the agent's thread).</summary>
+            internal bool Moved;
+            /// <summary>Bytes allocated across the pause.</summary>
+            internal long Across;
             /// <summary>Bytes allocated just before the pause; -1 when the freeze was not seen.</summary>
             internal long Bytes = -1;
             /// <summary>Why the freeze was not seen (empty when it was).</summary>
@@ -109,17 +116,19 @@ namespace DlaAgent
         internal const long FreezeSlackBytes = 16384;
 
         /// <summary>
-        /// Picks the freeze among the pauses a witness saw: the longest one that is at least 30 ms and has no allocation
-        /// progress across it. A real freeze stops every thread, so the bytes do not move across it (at most 16 KB
-        /// and a quarter of what the rate outside it would add); a stall of the witness thread alone lets the other
-        /// threads allocate. Returns the index in <paramref name="gaps"/>, or -1 and the reason in <paramref name="why"/>.
+        /// Picks the freeze among the pauses a witness saw. It prefers the longest pause of at least 30 ms with no
+        /// allocation progress across it: a real freeze stops every thread, so the bytes do not move across it (at most
+        /// 16 KB and a quarter of what the rate outside it would add). When none is like that it takes the longest pause
+        /// of at least 30 ms anyway and sets <paramref name="moved"/>: when the process resumes, the other threads can
+        /// run before the witness reads again, so a real freeze can show bytes across it. The pause lies inside the dump
+        /// request, so a wrong pick is off by at most the bytes allocated during the request. Returns the index in
+        /// <paramref name="gaps"/>, or -1 (only when no pause reaches 30 ms) and the reason in <paramref name="why"/>.
         /// </summary>
-        internal static int PickFreeze(ReadOnlySpan<Gap> gaps, double windowMs, long windowBytes, out string why)
+        internal static int PickFreeze(ReadOnlySpan<Gap> gaps, double windowMs, long windowBytes, out bool moved, out string why)
         {
             int best = -1;
-            double largest = 0;
             int longestAny = -1;
-            double longestAnyExpected = 0;
+            double largest = 0;
             for (int i = 0; i < gaps.Length; i++)
             {
                 Gap g = gaps[i];
@@ -142,24 +151,24 @@ namespace DlaAgent
                         best = i;
                     }
                 }
-                else if (longestAny < 0 || g.Ms > gaps[longestAny].Ms)
+                if (longestAny < 0 || g.Ms > gaps[longestAny].Ms)
                 {
                     longestAny = i;
-                    longestAnyExpected = expected;
                 }
             }
+            why = "";
             if (best >= 0)
             {
-                why = "";
+                moved = false;
                 return best;
             }
-            if (longestAny < 0)
+            if (longestAny >= 0)
             {
-                why = "no pause of the agent's clock of " + Ms0(MinFreezeGapMs) + " ms or more while it was written (the largest was " + Ms0(largest) + " ms)";
-                return -1;
+                moved = true;
+                return longestAny;
             }
-            Gap l = gaps[longestAny];
-            why = "every pause of the agent's clock of " + Ms0(MinFreezeGapMs) + " ms or more had allocation across it (the longest, " + Ms0(l.Ms) + " ms, had " + (l.After - l.Before) + " bytes allocated across it, about " + Ms0(longestAnyExpected) + " at the rate outside it), so the other threads ran and it was not the freeze";
+            moved = false;
+            why = "no pause of the agent's clock of " + Ms0(MinFreezeGapMs) + " ms or more while it was written (the largest was " + Ms0(largest) + " ms)";
             return -1;
         }
 
@@ -304,13 +313,13 @@ namespace DlaAgent
                         // stopped; a pause seen before is not taken for it.
                         return Freeze.NotSeen("the freeze witness stopped at its " + Ms0(LimitMs / 1000) + " s limit before the dump request returned, so the freeze may have come later; the largest pause of the agent's clock until then, " + Ms0(largest) + " ms, is not used");
                     }
-                    int pick = PickFreeze(new ReadOnlySpan<Gap>(gaps, 0, kept), lastMs - firstMs, lastBytes - firstBytes, out string why);
+                    int pick = PickFreeze(new ReadOnlySpan<Gap>(gaps, 0, kept), lastMs - firstMs, lastBytes - firstBytes, out bool moved, out string why);
                     if (pick < 0)
                     {
                         return Freeze.NotSeen(why);
                     }
                     Gap g = gaps[pick];
-                    return new Freeze { GapMs = g.Ms, GapAt = g.At, Bytes = g.Before };
+                    return new Freeze { GapMs = g.Ms, GapAt = g.At, Bytes = g.Before, Moved = moved, Across = g.After - g.Before };
                 }
                 catch (Exception e)
                 {
@@ -960,6 +969,8 @@ namespace DlaAgent
                     h2.AllocFrozen = froze.Bytes;
                     h2.GapMs = froze.GapMs;
                     h2.GapAt = froze.GapAt;
+                    h2.Moved = froze.Moved;
+                    h2.Across = froze.Across;
                 }
                 else
                 {
@@ -1162,7 +1173,7 @@ namespace DlaAgent
             foreach (HeldDump k in held)
             {
                 limitations.Add(k.AllocFrozen >= 0
-                    ? "dotnet command mode: the in-run heap dump froze when the run had allocated " + k.AllocFrozen + " bytes (the agent's clock stood still for " + Ms0(k.GapMs) + " ms from " + Ms0(k.GapAt) + " ms)"
+                    ? "dotnet command mode: the in-run heap dump froze when the run had allocated " + k.AllocFrozen + " bytes (the agent's clock stood still for " + Ms0(k.GapMs) + " ms from " + Ms0(k.GapAt) + " ms" + (k.Moved ? "; " + k.Across + " bytes were allocated across that pause, so it may have been a stall of the agent's thread and not the freeze, which came in the same request" : "") + ")"
                     : "dotnet command mode: the freeze of the in-run heap dump was not seen (" + k.FreezeWhy + "); the dump series it belongs to is ordered by the points' n");
             }
             long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);

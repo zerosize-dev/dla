@@ -24,8 +24,12 @@ macOS and Windows. .NET Framework, F# and Visual Basic are not covered.
 A command-mode heap dump series is ordered by the work each point had
 done when its dump froze the process, not by the point's n: a witness
 thread in the agent sees the freeze as a pause of its clock and reads the
-bytes allocated just before it. When a freeze is not seen, the record
-says why and the series falls back to n.
+bytes allocated just before it. A pause counts from 30 ms (Windows
+freezes showed as 62 to 88 ms), and one with no bytes allocated across
+it is preferred. When no freeze is seen, the record says why and the
+series falls back to n. A point whose in-run dump froze after Main
+returned runs once more, with the dump asked for at 10% of its work,
+when twice its run time is left.
 
 A point killed at its time limit now says which step it was in: the agent
 writes its current step to a phase file that the harness reads when it
