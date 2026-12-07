@@ -4568,3 +4568,15 @@ unattended run at a time and no builder beside it.
 - FW2 design change (FW2b, brief u196/brief2.md): the no-progress rule is a preference, not a filter (it rejected a real 194 ms freeze under load); else the longest pause >= 30 ms is used and flagged in the line; not seen only with no pause >= 30 ms. Test (b) becomes a two-outcome consistency check. Retry runs only when 2x a run's length is left after counting the first run.
 - Workflow wf_3e81a107-33d (task wryi30v6p): sonnet builder -> 2 sonnet reviewers -> sonnet fixer.
 - Disk cleanup: deleted u195/spike (spike RESULT files gone), u195/rev-p3, u195/rv7b, u190/dla-ad, u191/dla-ae-bin, /tmp/dla-bench-dynamic-4524, -7455, two dla-dotnet-it dirs.
+
+## 2026-12-07 (new container)
+- CI 47725387019 (snapshot a449741 = csharp-work 88acdf8) green 15/15 after re-running the macOS JVM flake job (attempt 2).
+- Container replaced (scratchpad, /root/dla-real, local csharp-work branch, .NET SDKs lost). New scratchpad /tmp/claude-0/s/534427872574/scratchpad.
+- main = 8421f3b (C# support, tree of a449741, message commit-message-56.txt); pushed to main and dev/wonderful-mccarthy-algc5s.
+- Owner chose "Recreate same" for the real C# run. Rig rebuilt: /root/dla-real/run.py (from .wip/run.py, 2026-11-22 version: the newer one is lost; added NuGet hosts, /root/.nuget and /root/.dotnet, NUGET_PACKAGES in the run cache), prompt-generic.txt re-created as "Find memory leaks in this project." (the task text README gives), plugin = git archive 8421f3b without marketplace.json, start-run.sh with the new SP.
+- .NET SDK 8.0.134 + 10.0.115 reinstalled (apt). Release build of dla from main running.
+- Blind pick re-created by workflow wf_974d8539-763 (sonnet researcher + 2 auditors). Do NOT read csharp-pick/answer-key.md or that workflow's journal/transcripts until grading. Read only csharp-pick/pick.md.
+- Blind pick (wf_974d8539-763): pick.md = Ocelot tag 23.4.2, commit bbf7e2c, net6.0;net7.0;net8.0, src/Ocelot/Ocelot.csproj (Ocelot.sln). Auditor B 8/8 pass; auditor A 7/8 (rule 3 "could not verify", report pages unreachable; fix seen in code at the next tag). Key NOT read.
+- Library and solution build with SDK 8/10 (scratch copy, deleted). Sandbox smoke: dotnet + NuGet restore work; added /root/.templateengine, /root/.aspnet, digicert CRL/OCSP hosts to run.py.
+- 22:03 csharp-real-1 STARTED (start-run.sh csharp-real-1 csharp-real-1; TIMEOUT 12600, budget auto), pid 7704, alone. Claude Code 2.1.339, model claude-sonnet-5-5, builtin plugins of the CLI also loaded. Waiter b5z5wuq2z (2 h; re-arm). CI on main 8421f3b: run 47927882400 (waiter bc0xd4n71).
+- After the run: grade with two graders (sonnet) against csharp-pick/answer-key.md, README entry (synthetic name), redact kept transcript, bump to 1.0.0-rc.2 (bump script lost: recreate), release, wait for the owner's go-ahead for 1.0.0.
