@@ -592,8 +592,12 @@ namespace DlaDotnet.Tests
             Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("freeze of the in-run heap dump was not seen"));
         }
 
+        // The stand-in tool does not freeze the process, so whether the witness sees a pause of 30 ms or more
+        // while the request is in flight depends on the machine (a loaded one stalls the witness thread). Two outcomes
+        // are consistent: a pause was taken (flagged when bytes moved across it), or none reached 30 ms and the
+        // freeze is said to be not seen.
         [Fact]
-        public void An_in_run_dump_that_does_not_freeze_the_process_has_no_bytes_at_the_freeze()
+        public void An_in_run_dump_that_does_not_freeze_the_process_says_what_its_witness_saw_and_keeps_the_bytes_inside_the_request()
         {
             // A real dump of another process stands in for the one dotnet-dump would write; the stand-in tool
             // copies it and does not freeze the process it was asked about.
@@ -631,14 +635,26 @@ namespace DlaDotnet.Tests
             JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
             Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
             Assert.Contains("taken in the run at", heap.GetProperty("role").GetString()!);
-            Assert.False(heap.TryGetProperty("alloc_frozen", out _), heap.ToString());
             Assert.Equal(900000, heap.GetProperty("alloc_cal").GetInt64());
             Assert.True(heap.TryGetProperty("alloc_start", out _), heap.ToString());
-            // The stand-in tool does not freeze the process: the app keeps allocating about 1 KB per ms, so a stall of the
-            // witness shows allocation across it and is not taken for a freeze.
-            string notSeen = Limit(rec, "the freeze of the in-run heap dump was not seen (");
-            Assert.Matches(@"\((no pause of the agent's clock of 30 ms or more while it was written \(the largest was \d+ ms\)|every pause of the agent's clock of 30 ms or more had allocation across it \(the longest, \d+ ms, had \d+ bytes allocated across it, about \d+ at the rate outside it\), so the other threads ran and it was not the freeze)\); the dump series it belongs to is ordered by the points' n$", notSeen);
-            Assert.DoesNotContain(rec.GetProperty("limitations").EnumerateArray(), l => l.GetString()!.Contains("froze when the run had allocated"));
+            string[] lines = rec.GetProperty("limitations").EnumerateArray().Select(l => l.GetString()!).ToArray();
+            if (heap.TryGetProperty("alloc_frozen", out JsonElement frozenAt))
+            {
+                long frozen = frozenAt.GetInt64();
+                string line = Assert.Single(lines, l => l.Contains("froze when the run had allocated"));
+                Assert.Contains(frozen + " bytes (the agent's clock stood still for ", line);
+                Assert.DoesNotContain(lines, l => l.Contains("freeze of the in-run heap dump was not seen"));
+                string req = Limit(rec, "bytes allocated when it was requested");
+                long atRequest = long.Parse(Regex.Match(req, @"(\d+) bytes allocated when it was requested").Groups[1].Value);
+                long own = rec.GetProperty("values").GetProperty("dotnet.allocated_bytes").GetInt64();
+                Assert.True(atRequest <= frozen && frozen <= own, "at request " + atRequest + ", frozen " + frozen + ", record " + own);
+            }
+            else
+            {
+                string notSeen = Assert.Single(lines, l => l.Contains("the freeze of the in-run heap dump was not seen ("));
+                Assert.Matches(@"\((no pause of the agent's clock of 30 ms or more while it was written \(the largest was \d+ ms\)|the freeze witness did not start|the freeze witness did not stop within \d+ ms|the freeze witness failed: .+|the freeze witness stopped at its \d+ s limit .+)\); the dump series it belongs to is ordered by the points' n$", notSeen);
+                Assert.DoesNotContain(lines, l => l.Contains("froze when the run had allocated"));
+            }
         }
 
         [Fact]

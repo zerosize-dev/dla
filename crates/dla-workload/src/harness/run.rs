@@ -2424,6 +2424,14 @@ fn retry_after_main(
     })
 }
 
+/// Whether the rerun of a point whose in-run heap dump froze after `Main` returned may run:
+/// at least twice the first run's length must be left before the deadline. `usable_secs` is
+/// read after the first run, so the clock has already counted it. With no deadline (`None`)
+/// it always may.
+fn retry_has_time(usable_secs: Option<f64>, first_run_secs: f64) -> bool {
+    usable_secs.is_none_or(|u| u >= 2.0 * first_run_secs)
+}
+
 /// The environment of the rerun of a point whose in-run heap dump froze after `Main` returned:
 /// the dump is asked for at a tenth of the calibration run's work (counted from the bytes
 /// allocated before `Main` started, when the note has them) and of its time.
@@ -2597,34 +2605,43 @@ fn run_command_mode(
             && let Some((cal_ms, cal_bytes)) = cal_run
             && let Some(am) = retry_after_main(&early_file, manifest.runtime, n)
         {
-            // The first run's log is kept apart: the rerun writes the log of the same label.
-            let first_log = spec.log.with_file_name(format!("{label}-first.log"));
-            if fs::rename(&spec.log, &first_log).is_ok() {
-                run.logs.push(paths.rel(ctx, &first_log));
-                run.scan_logs.push((label.clone(), first_log));
-            } else {
-                run.logs.push(paths.rel(ctx, &spec.log));
-                run.scan_logs.push((label.clone(), spec.log.clone()));
-            }
-            if let Some(a) = allow {
-                spent += res.wall_ms as f64 / 1000.0;
-                (timeout, capped) = a.cap(base_timeout);
-            }
+            let first_secs = res.wall_ms as f64 / 1000.0;
             let at = am
                 .requested_ms
                 .map_or_else(|| capture_at_ms(cal_ms).to_string(), |ms| ms.to_string());
-            run.limitations.push(format!(
-                "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point ran again with the dump requested at {:.0}% of its work",
-                RETRY_AT_FRACTION * 100.0
-            ));
-            let retry = retry_env(cal_ms, cal_bytes, am.alloc_start);
-            let _ = fs::remove_file(&dump);
-            clear_phase(&dump);
-            clear_stale_capture_files(paths, &label, capturing);
-            spec = pe.exec_spec(timeout, &command, &retry);
-            res = exec(ctx, &spec)?;
-            run.processes += 1;
-            early_file = dumps::read_dumps(&dump);
+            if !retry_has_time(allow.map(Allowance::usable), first_secs) {
+                // Not enough time for another run: the first run's point stands as it is.
+                run.limitations.push(format!(
+                    "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point was not run again: one run of it took {first_secs:.1} s and {:.1} s remain before the {}",
+                    allow.map_or(0.0, Allowance::usable),
+                    allow.map_or("run deadline", |a| a.deadline.as_str())
+                ));
+            } else {
+                // The first run's log is kept apart: the rerun writes the log of the same label.
+                let first_log = spec.log.with_file_name(format!("{label}-first.log"));
+                // When the rename fails the rerun writes over the first log, which is then
+                // listed once, as the rerun's, below.
+                if fs::rename(&spec.log, &first_log).is_ok() {
+                    run.logs.push(paths.rel(ctx, &first_log));
+                    run.scan_logs.push((label.clone(), first_log));
+                }
+                if let Some(a) = allow {
+                    spent += first_secs;
+                    (timeout, capped) = a.cap(base_timeout);
+                }
+                run.limitations.push(format!(
+                    "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point ran again with the dump requested at {:.0}% of its work",
+                    RETRY_AT_FRACTION * 100.0
+                ));
+                let retry = retry_env(cal_ms, cal_bytes, am.alloc_start);
+                let _ = fs::remove_file(&dump);
+                clear_phase(&dump);
+                clear_stale_capture_files(paths, &label, capturing);
+                spec = pe.exec_spec(timeout, &command, &retry);
+                res = exec(ctx, &spec)?;
+                run.processes += 1;
+                early_file = dumps::read_dumps(&dump);
+            }
         }
         let log_rel = paths.rel(ctx, &spec.log);
         run.logs.push(log_rel.clone());
@@ -6093,6 +6110,15 @@ mod tests {
                 "3419668".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn the_retry_runs_only_when_twice_the_first_run_is_left() {
+        assert!(super::retry_has_time(Some(20.0), 10.0));
+        assert!(super::retry_has_time(Some(25.0), 10.0));
+        assert!(!super::retry_has_time(Some(19.9), 10.0));
+        assert!(!super::retry_has_time(Some(0.0), 10.0));
+        assert!(super::retry_has_time(None, 10_000.0));
     }
 
     #[test]
