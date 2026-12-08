@@ -5155,7 +5155,8 @@ fn record_capture_coverage(
     let dotnet = dla_core::tool_failed::DOTNET_DIAGNOSTICS;
     let dotnet_blocked = !blocked.is_empty()
         && dla_core::tool_failed::capture_backends(manifest.runtime, &blocked).contains(&dotnet);
-    let tools_found = capture::dotnet_tools_env(&ctx.tools_search()).is_ok();
+    // Looked up only for a failed .NET kind: the search can probe the data directory.
+    let tools_found = dotnet_blocked && capture::dotnet_tools_env(&ctx.tools_search()).is_ok();
     for name in blocked {
         out.limitations
             .push(dla_core::tool_failed::capture_no_file_line(name));
