@@ -4589,3 +4589,15 @@ unattended run at a time and no builder beside it.
 - FINDING: Claude Code 2.1.339 sandbox keeps the config dir (CLAUDE_CONFIG_DIR or ~/.claude) read-only to Bash even with plugins/data on allowWrite (probes: sandbox-probe.py, both variants EROFS; control dir writable). So `dla install` fails in every sandboxed session. Recorded open in VERIFY "C# on a real project". Not fixed (owner: no fix rounds after the real run). Candidate fix for later: a tools dir outside the config dir in sandboxed sessions (project .dla/ or TMPDIR), and capture-first must not block when tools are missing.
 - real-run.py / real-start-run.sh / redact.py copies in .wip (container loss protection).
 - Owner said "Yes" to fixing both sandbox defects before 1.0.0 as rc.3. Workflow wf_1604c376-613 (builder A tools dir, builder B capture-first parking, 2 reviewers, fixer) done; 12 minor findings fixed. I added: run record line "--capture: the tools it needs were not installed (dla install dotnet-diagnostics)" (run.rs record_capture_coverage) and tool_failed skips such runs (test runs_made_without_the_tools_do_not_count_toward_parking, seen failing). Full suite running (b16b7afz0). Next: sandbox E2E (sbx-e2e-run.py, haiku), commit main, CI, bump rc.3, release.
+
+## 2026-12-08: 1.0.0-rc.3 released
+- main = dev = d8a3fb8 "Version 1.0.0-rc.3" (after dede5d0 sandbox fixes, ffabb99 VERIFY flake rows).
+- Release run 48142813833 success; tag v1.0.0-rc.3 on d8a3fb8, prerelease. Verified: linux-musl asset checksum OK,
+  `--version` 1.0.0-rc.3, and hooks/fetch-dla.sh into an empty CLAUDE_PLUGIN_DATA installs and runs it.
+- Owner chose "Release rc.3 now" with CI red on two pre-existing flakes (both open in VERIFY):
+  dotnet-price-feed (Linux naming under conservative scan; macOS freeze after Main) and go-buffer-pool
+  (alloc-test widening past the 900 s command limit). CI for d8a3fb8: runs 48142793175 (main), 48142802150 (dev).
+- Release notes could not be edited from this session (403); text in scratchpad rc3-check/release-notes-v1.0.0-rc.3.md.
+- Sandbox facts: plugin data dir read-only; project .gitmodules placeholder unreadable (dotnet builds need
+  -p:EnableSourceControlManagerQueries=false); Unix sockets blocked on Linux unless sandbox.network.allowAllUnixSockets.
+- Next: 1.0.0 only on the owner's go-ahead; before it, decide on fixing the two CI flakes.
