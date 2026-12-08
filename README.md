@@ -212,6 +212,14 @@ Seeing raw values in summaries is a separate consent (`--raw-values`). The detai
 effects statement `dla sample --pid` prints before it starts, are in
 [safety-and-effects.md](skills/detect-leak-anywhere/references/safety-and-effects.md).
 
+In a sandboxed Claude Code session on Linux or WSL2, a .NET capture of a harness writes no file.
+The .NET diagnostic tools reach the process over a Unix socket, and the sandbox blocks Unix sockets.
+The run record then says so. Setting `sandbox.network.allowAllUnixSockets` to `true` in Claude
+Code's settings lets the capture work. It also lets every sandboxed command connect to any Unix
+socket, which weakens the sandbox, so the choice is yours. Without it, the capture is parked after
+two runs that write no file, and the run goes on. This was checked with a heap capture on Linux;
+macOS was not checked.
+
 `dla harness gen` never edits project source: it writes a scratch copy of the project and the
 harness (manifest, probes, agent files, generated driver) under `.dla/<run>/harness/H<n>/`, and
 `dla harness run` writes the logs, raw agent output and series there and under
