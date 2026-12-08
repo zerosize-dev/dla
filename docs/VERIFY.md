@@ -697,13 +697,13 @@ refuted 1, suspected 47, unresolved 1; 9 harness runs, 26 series, 0 captures; 12
 points exercised; 15 of 117 ranked candidates targeted. The run ended aborted at the classify
 stage, 28 minutes into its 3-hour budget.
 
-The test sandbox did not allow writes to the plugin's data directory (Claude Code keeps it under
-its configuration directory, which the test's sandbox left read-only), so `dla install dotnet-diagnostics`
-failed with "cannot lock the tools directory: Read-only file system". That is a defect of the test
-setup, not of DLA. What DLA did with it:
+The session ran with Claude Code's sandbox on, and `dla install dotnet-diagnostics` failed with
+"cannot lock the tools directory: Read-only file system". The first version of this section put
+that down to the test setup; it is not:
 
 | Item | Status | Evidence | Resolution |
 |---|---|---|---|
+| With Claude Code's sandbox on, `dla install` cannot write its tools directory | open | DLA installs into `$DLA_DATA_DIR/tools`, the plugin's data directory, which Claude Code keeps under its configuration directory. Two probes with Claude Code 2.1.339, each a sandboxed Bash command with `<configuration directory>/plugins/data` and a second directory outside it on `sandbox.filesystem.allowWrite`: creating a directory or file under `plugins/data` failed with "Read-only file system", both with the configuration directory set by `CLAUDE_CONFIG_DIR` and at its default place `~/.claude` under `HOME`, while the second directory was writable. So the sandbox keeps the configuration directory read-only to commands whatever `allowWrite` lists inside it, and every `dla install` in a sandboxed session fails the same way | Not fixed in this release. In a sandboxed session DLA needs a tools directory outside Claude Code's configuration directory |
 | A failed install of the capture tools stops the rest of the run | open | The heap of H1's series S1 grew 16,962,924 bytes per iteration that no finding explained (O1). `dla harness gen --driver --next` was then refused `capture-first` (a summarized capture of that harness is needed), but the capture wrote 0 files because the .NET tools were not installed, and the install could not succeed. The run aborted with blocker refusal at 28 of 180 minutes, with 102 of 117 ranked candidates never targeted | Not fixed in this release. When the capture failed because its tools are missing, `capture-first` should let the run record the residual as unexplained, with that cause, and go on with drivers |
 | An alloc test may refute a finding in a harness that never drives its writer | open | F4 grew 1 per iteration in H2 (a new template each iteration); its alloc test ran in H3, whose driver never builds a template, the column was flat and `dla ledger refute` accepted it | Not fixed in this release. A refuting alloc test should run in a harness whose series showed the finding's growth, or say that it did not |
 

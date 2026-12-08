@@ -117,11 +117,13 @@ as the runs above, the budget DLA sets by itself (3 hours for this project) and 
 - Three other holders were confirmed, one of them disputed by the verifier, which reads it as
   intended. They were not checked against the project's history.
 - The run did not finish. It ended after 28 minutes, marked aborted with 102 of 117 ranked
-  candidates never targeted. The test sandbox did not allow writes to the plugin's data directory,
-  so `dla install dotnet-diagnostics` failed and no heap capture could be taken; DLA then refused
-  new drivers until a capture explained an unattributed heap growth. The sandbox setting was a
-  defect of the test setup. That one failed install stops the rest of the run is a defect of DLA,
-  open in this release.
+  candidates never targeted. The session ran with Claude Code's sandbox on, and sandboxed commands
+  cannot write to the plugin's data directory, where DLA installs its tools: Claude Code keeps its
+  configuration directory, which holds it, read-only to them, even when the sandbox settings allow
+  writes to a folder inside it. So `dla install dotnet-diagnostics` failed and no heap capture
+  could be taken, and DLA then refused new drivers until a capture explained an unattributed heap
+  growth. Both are defects of DLA, open in this release: with the sandbox on, `dla install` has
+  nowhere to install, and one failed install stops the rest of the run.
 
 One run is one sample: it shows that the C# path works end to end on a real project, not a find
 rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
