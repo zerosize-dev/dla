@@ -48,6 +48,13 @@ pub fn capture_tools_missing_line(backend: &str) -> String {
     format!("{TOOLS_MISSING_LEAD} (dla install {backend})")
 }
 
+/// The limitation line a capture run writes when a .NET capture got no file, its tools were
+/// found, and this environment cannot create a Unix socket, which the runtime's diagnostics
+/// server and the tools need. The two-run rule still counts such a run: the capture fails here.
+pub fn capture_sockets_blocked_line() -> String {
+    "--capture: this environment blocks Unix sockets, which the .NET diagnostic tools need (in a sandboxed Claude Code session, set sandbox.network.allowAllUnixSockets to true, or run the capture outside the sandbox)".to_owned()
+}
+
 /// A capture the tool failed at twice with the current driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {

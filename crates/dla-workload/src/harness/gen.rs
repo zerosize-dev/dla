@@ -1387,7 +1387,7 @@ fn build_dotnet_agent(agent: &Path) -> Result<(), Refusal> {
     })
 }
 
-/// `dotnet build <project> -c Release -o <out>`; `Err` carries the tail of its output.
+/// The `dotnet build <project> -c Release -o <out>` command for the agent.
 fn dotnet_build_command(project: &Path, out: &Path) -> Command {
     let dir = project.parent().unwrap_or(Path::new("."));
     let mut cmd = Command::new("dotnet");
@@ -1406,6 +1406,7 @@ fn dotnet_build_command(project: &Path, out: &Path) -> Command {
     cmd
 }
 
+/// `dotnet build <project> -c Release -o <out>`; `Err` carries the tail of its output.
 fn run_dotnet_build(project: &Path, out: &Path) -> Result<(), String> {
     let result = dotnet_build_command(project, out)
         .output()

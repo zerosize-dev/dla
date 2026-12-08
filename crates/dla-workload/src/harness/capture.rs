@@ -562,6 +562,29 @@ pub fn dotnet_tools_env(tools: &[PathBuf]) -> Result<Vec<(String, String)>, Stri
     )])
 }
 
+/// True when this environment refuses to create a Unix socket (a sandbox that blocks them): the
+/// bind fails with `PermissionDenied`. Any other error, or success, is false; always false off
+/// unix. The probe socket file is removed again.
+pub fn unix_sockets_blocked() -> bool {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "dla-socket-probe-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let r = std::os::unix::net::UnixListener::bind(&path);
+        let _ = std::fs::remove_file(&path);
+        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// The helper assembly [`gather`] converts traces with: next to the tool directory of
 /// `DLA_DOTNET_TOOLS`, else in the first of `tools_dirs` that has the .NET tools (the
 /// process's own tools directories when the caller knows none).
@@ -1316,6 +1339,23 @@ pub fn fit(commands: &[String], budget: usize) -> (Vec<String>, usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_socket_probe_is_false_where_sockets_work_and_leaves_no_file() {
+        let count = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("dla-socket-probe-{}-", std::process::id()))
+                })
+                .count()
+        };
+        assert!(!unix_sockets_blocked());
+        assert_eq!(count(), 0);
+    }
+
     #[test]
     fn the_dotnet_trace_directory_exists_before_the_process_starts() {
         let d = tempfile::tempdir().unwrap();
