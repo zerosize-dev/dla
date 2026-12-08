@@ -177,10 +177,26 @@ impl ToolCtx {
         paths::data_files_dir(self.data_flag.as_deref())
     }
 
-    /// `$DLA_DATA_DIR/tools`, where `dla install` puts analyzers; `None` when
-    /// `$DLA_DATA_DIR` is unset.
+    /// The tools directories for this project (see [`paths::resolve_tools_dirs`]): where
+    /// `dla install` writes, every directory a reader searches, and a note when the
+    /// install directory is not the default.
+    pub fn tools_dirs(&self) -> paths::ToolsDirs {
+        paths::tools_dirs(Some(&self.project))
+    }
+
+    /// The directories a reader searches for installed tools, in order. Unlike
+    /// [`ToolCtx::tools_dirs`] it creates nothing, so read-only commands leave no tools
+    /// directory behind.
+    pub fn tools_search(&self) -> Vec<PathBuf> {
+        paths::tools_search(Some(&self.project))
+    }
+
+    /// The directory `dla install` puts analyzers in: `$DLA_DATA_DIR/tools`, or the
+    /// project's `.dla/tools` when the plugin data directory is not writable, or
+    /// `$DLA_TOOLS_DIR`; `None` when neither variable is set. Readers use
+    /// [`ToolCtx::tools_search`] and search all of it.
     pub fn tools_dir(&self) -> Option<PathBuf> {
-        paths::tools_dir()
+        self.tools_dirs().install
     }
 
     /// `.dla/<run>/<rel>`, project-relative with `/` separators (what `raw` and

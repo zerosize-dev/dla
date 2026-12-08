@@ -451,10 +451,10 @@ impl Env {
     }
 }
 
-/// Checks `a`'s tool in `env` and the tools tree `tools`, asking for its version when `with_version`.
+/// Checks `a`'s tool in `env` and the tools trees `tools`, asking for its version when `with_version`.
 pub fn availability(
     a: &dyn Adapter,
-    tools: Option<&std::path::Path>,
+    tools: &[std::path::PathBuf],
     env: &Env,
     with_version: bool,
 ) -> Availability {
@@ -532,7 +532,7 @@ pub fn runtimes() -> Vec<&'static str> {
 /// operation and runtime, which stays within the output bound as the registry grows, and the
 /// adapters whose tool is missing here.
 pub fn list(
-    tools: Option<&std::path::Path>,
+    tools: &[std::path::PathBuf],
     env: &Env,
     op: Option<Op>,
     runtime: Option<&str>,
@@ -715,7 +715,7 @@ pub fn select_in(
                 )));
             }
             if let Availability::Missing { reason, hint } =
-                availability(a, tc.tools_dir().as_deref(), env, false)
+                availability(a, &tc.tools_search(), env, false)
             {
                 let row = CoverageRow {
                     worker: worker_key(a, tc),
@@ -781,8 +781,9 @@ pub fn select_in(
                 ));
             }
             let mut skipped = Vec::new();
+            let search = tc.tools_search();
             for a in eligible {
-                match availability(a, tc.tools_dir().as_deref(), env, false) {
+                match availability(a, &search, env, false) {
                     Availability::Ready { .. } => {
                         return Ok(Ok(Selected {
                             adapter: a,
@@ -880,7 +881,7 @@ pub fn execute_in(
         max_objects: req.max_objects,
         top: req.top,
     };
-    let version = match availability(a, tc.tools_dir().as_deref(), env, true) {
+    let version = match availability(a, &tc.tools_search(), env, true) {
         Availability::Ready { version } => version,
         Availability::Missing { .. } => None,
     };

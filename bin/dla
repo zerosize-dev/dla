@@ -12,7 +12,8 @@
 #
 # Before every exec the shim exports DLA_PLUGIN_ROOT (the plugin root it resolved) and
 # DLA_DATA_DIR (the plugin data directory it resolved, or its best guess). The binary reads
-# plugin data files from $DLA_PLUGIN_ROOT/data and installs analyzers into $DLA_DATA_DIR/tools.
+# plugin data files from $DLA_PLUGIN_ROOT/data and installs analyzers into $DLA_DATA_DIR/tools
+# (or $DLA_TOOLS_DIR when set, or <project>/.dla/tools when the data directory is not writable).
 #
 # Environment: DLA_BIN, DLA_TARGET (override of target detection),
 # CLAUDE_PLUGIN_DATA, CLAUDE_CONFIG_DIR, CLAUDE_CODE_PLUGIN_CACHE_DIR.

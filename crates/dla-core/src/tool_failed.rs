@@ -9,12 +9,21 @@
 //! record has a `partial` list) is no failure of the capture: a rerun with more time can change
 //! it. Only run records are read: nothing else is kept, so an older run or a merged worker run
 //! that has no record asks again.
+//!
+//! A capture whose tools `dla install` could not install is parked without a run: it can never
+//! succeed. The coverage manifest says so (the row of the backend is `missing` with a reason that
+//! starts `install failed: `), and the item asks again once `dla install` of that backend
+//! succeeds and the row is `ran`.
 
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::harness::{HarnessManifest, driver_digest};
+use crate::{
+    coverage::{BackendStatus, CoverageManifest},
+    harness::{HarnessManifest, driver_digest},
+    runtime::Runtime,
+};
 
 /// How many trailing capture runs with the same driver and no file park an item.
 pub const TWICE: usize = 2;
@@ -28,6 +37,17 @@ pub fn capture_no_file_line(kind: &str) -> String {
     format!("--capture {kind}: no file was written")
 }
 
+/// The start of the line a capture run writes when it got no file and the tools its capture needs
+/// were not installed (see [`capture_tools_missing_line`]).
+const TOOLS_MISSING_LEAD: &str = "--capture: the tools it needs were not installed";
+
+/// The limitation line a capture run writes when it got no file and `backend`, which its capture
+/// needs, was not installed. Such a run says nothing of the capture as the harness stands once the
+/// tools are there, so the two-run rule does not count it.
+pub fn capture_tools_missing_line(backend: &str) -> String {
+    format!("{TOOLS_MISSING_LEAD} (dla install {backend})")
+}
+
 /// A capture the tool failed at twice with the current driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
@@ -37,9 +57,46 @@ pub struct Failed {
     pub cut_runs: usize,
     /// The kinds the item needs, as asked.
     pub kinds: Vec<String>,
+    /// Set when the tools the capture needs could not be installed; `runs` and `cut_runs` are
+    /// zero then, since no run decided it.
+    pub install: Option<InstallFailure>,
+}
+
+/// A backend a capture needs whose `dla install` failed in this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallFailure {
+    /// The backend (`dotnet-diagnostics`).
+    pub backend: String,
+    /// The first line of the failure.
+    pub why: String,
 }
 
 impl Failed {
+    /// The sentence that says when the item is asked for again.
+    pub fn again(&self) -> String {
+        match &self.install {
+            Some(i) => format!(
+                "It is not asked for again until `dla install {}` succeeds.",
+                i.backend
+            ),
+            None => {
+                "It is not asked for again unless the driver, the mode or timeout_secs changes."
+                    .to_owned()
+            }
+        }
+    }
+
+    /// The fix of the parked item: the install that asks again, or nothing to run.
+    pub fn fix(&self) -> String {
+        match &self.install {
+            Some(i) => format!(
+                "dla install {}; the capture is asked for again once it succeeds",
+                i.backend
+            ),
+            None => "none to run. A changed driver (shorter units, another hook), another mode or a new timeout_secs asks again.".to_owned(),
+        }
+    }
+
     /// Why it failed, in a few words.
     pub fn cause(&self) -> &'static str {
         if self.cut_runs == 0 {
@@ -53,6 +110,15 @@ impl Failed {
 
     /// The sentence that names the failure and what was seen.
     pub fn text(&self, harness: &str) -> String {
+        if let Some(i) = &self.install {
+            return format!(
+                "the capture of {} needs {}, and `dla install {}` failed in this run: {}",
+                self.kinds.join(","),
+                i.backend,
+                i.backend,
+                i.why.trim_end_matches('.')
+            );
+        }
         format!(
             "{} (a run made with a --timeout override is not counted)",
             self.what_was_seen(harness)
@@ -103,6 +169,8 @@ struct Seen {
     /// limit cut: no capture, and the run counts as one that was cut at the time limit.
     walk_cut: bool,
     asked: bool,
+    /// The run got no file because the tools its capture needs were not installed.
+    tools_missing: bool,
 }
 
 /// True when the capture file at the run-relative `rel` is a retention record whose walk the time
@@ -216,6 +284,7 @@ fn read_record(run_dir: &Path, path: &Path, needs: &[&str]) -> Option<Seen> {
         wrote,
         walk_cut,
         asked: no_file > 0 || wrote,
+        tools_missing: lines.iter().any(|l| l.starts_with(TOOLS_MISSING_LEAD)),
     })
 }
 
@@ -283,6 +352,11 @@ pub fn capture_failure(
             // A cut run that still wrote a file shows the capture can work.
             break;
         }
+        // A run made before the tools were installed is skipped: it neither counts nor ends the
+        // count, so runs made without the tools cannot park the capture once they are installed.
+        if seen.tools_missing && !seen.wrote {
+            continue;
+        }
         if seen.hung || seen.partial || !seen.asked || !seen.modes.iter().any(|m| m == mode) {
             continue;
         }
@@ -296,6 +370,81 @@ pub fn capture_failure(
         runs,
         cut_runs,
         kinds: needs.iter().map(|k| (*k).to_owned()).collect(),
+        install: None,
+    })
+}
+
+/// The install target of the .NET diagnostic tools (`dla install dotnet-diagnostics`).
+pub const DOTNET_DIAGNOSTICS: &str = "dotnet-diagnostics";
+
+/// The backends `dla install` can install that a capture of `kinds` of a `runtime` harness needs.
+/// The agents of the JVM, Node, Go, Python and Rust captures ship with DLA; only a .NET capture
+/// runs tools installed beside it (`dotnet-gcdump`, `dotnet-dump` and the helper that reads
+/// their files, all from `dla install dotnet-diagnostics`).
+pub fn capture_backends(runtime: Runtime, kinds: &[&str]) -> Vec<&'static str> {
+    let dotnet = ["heap", "alloc", "histogram"];
+    if runtime == Runtime::Dotnet && kinds.iter().any(|k| dotnet.contains(k)) {
+        vec![DOTNET_DIAGNOSTICS]
+    } else {
+        Vec::new()
+    }
+}
+
+/// What the coverage manifest says of the backends a capture needs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallCheck {
+    /// Set when every backend the capture needs has a failed install recorded and none has
+    /// succeeded since: the capture is parked, whatever runs were made.
+    pub parked: Option<Failed>,
+    /// The backends the manifest records as not installed (never tried, or failed): the install
+    /// comes before the capture.
+    pub to_install: Vec<String>,
+}
+
+/// Reads the rows of the backends `kinds` of a `runtime` harness need in `cov`. A backend with no
+/// row is not judged (a manifest the probe never wrote says nothing), and one that `ran` is
+/// installed.
+pub fn install_check(cov: &CoverageManifest, runtime: Runtime, kinds: &[&str]) -> InstallCheck {
+    let needs = capture_backends(runtime, kinds);
+    let Some(worker) = cov.workers.get(runtime.as_str()) else {
+        return InstallCheck::default();
+    };
+    let mut check = InstallCheck::default();
+    for b in &needs {
+        if let Some(row) = worker.backends.get(*b)
+            && row.status != BackendStatus::Ran
+        {
+            check.to_install.push((*b).to_owned());
+        }
+    }
+    // The first failure names the cause; a capture that needs several backends is parked only
+    // when each of them failed.
+    let first = needs
+        .first()
+        .and_then(|b| Some((*b, worker.backends.get(*b)?.install_failure()?)));
+    if let Some((backend, why)) = first
+        && all_failed(worker, &needs)
+    {
+        check.parked = Some(Failed {
+            runs: 0,
+            cut_runs: 0,
+            kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+            install: Some(InstallFailure {
+                backend: backend.to_owned(),
+                why: why.to_owned(),
+            }),
+        });
+    }
+    check
+}
+
+/// True when the row of every backend in `needs` records a failed install.
+fn all_failed(worker: &crate::coverage::WorkerCoverage, needs: &[&str]) -> bool {
+    needs.iter().all(|b| {
+        worker
+            .backends
+            .get(*b)
+            .is_some_and(|r| r.install_failure().is_some())
     })
 }
 
@@ -330,6 +479,7 @@ mod tests {
         partial: &'a [&'a str],
         timeout: u64,
         overridden: bool,
+        tools_missing: bool,
     }
 
     fn rec<'a>(dir: &Path, first: u32, no_file: &'a [&'a str]) -> Rec<'a> {
@@ -344,6 +494,7 @@ mod tests {
             partial: &[],
             timeout: 600,
             overridden: false,
+            tools_missing: false,
         }
     }
 
@@ -351,7 +502,15 @@ mod tests {
         let doc = json!({
             "series": [format!("S{}", r.first)],
             "driver_digest": r.digest,
-            "limitations": r.no_file.iter().map(|k| capture_no_file_line(k)).collect::<Vec<_>>(),
+            "limitations": r
+                .no_file
+                .iter()
+                .map(|k| capture_no_file_line(k))
+                .chain(
+                    r.tools_missing
+                        .then(|| capture_tools_missing_line(DOTNET_DIAGNOSTICS)),
+                )
+                .collect::<Vec<_>>(),
             "captures": r.files.iter().map(|k| json!({"kind": k})).collect::<Vec<_>>(),
             "exits": [{"label": "p1-fresh", "code": if r.cut { Value::Null } else { json!(0) }}],
             "hung_at_exit": if r.hung { json!(["p1-fresh"]) } else { json!([]) },
@@ -367,6 +526,24 @@ mod tests {
     }
 
     const BOTH: [&str; 2] = ["alloc", "heap"];
+
+    #[test]
+    fn runs_made_without_the_tools_do_not_count_toward_parking() {
+        let dir = run_with_driver("a");
+        for first in [1, 2] {
+            let mut r = rec(dir.path(), first, &BOTH);
+            r.tools_missing = true;
+            write(dir.path(), &r);
+        }
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        // One run with the tools after them: still one run, nothing parks.
+        write(dir.path(), &rec(dir.path(), 3, &BOTH));
+        assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+        // A second run with the tools parks, as two runs always did.
+        write(dir.path(), &rec(dir.path(), 4, &BOTH));
+        let f = capture_failure(dir.path(), "H1", "fresh", &BOTH).unwrap();
+        assert_eq!(f.runs, 2);
+    }
 
     #[test]
     fn one_failed_capture_run_parks_nothing() {
@@ -703,5 +880,132 @@ mod tests {
         ok.files = &["heap"];
         write(dir.path(), &ok);
         assert_eq!(capture_failure(dir.path(), "H1", "fresh", &BOTH), None);
+    }
+
+    fn manifest_with(
+        runtime: Runtime,
+        row: Option<crate::coverage::BackendCoverage>,
+    ) -> CoverageManifest {
+        let mut m = CoverageManifest::new(None);
+        m.worker_mut(runtime.as_str());
+        if let Some(row) = row {
+            m.set_backend(runtime.as_str(), DOTNET_DIAGNOSTICS, row);
+        }
+        m
+    }
+
+    #[test]
+    fn only_a_dotnet_capture_needs_an_installed_backend() {
+        use Runtime::{Dotnet, Go, Jvm, Node, Python, Rust};
+        for kinds in [
+            &["heap"][..],
+            &["alloc"],
+            &["alloc", "heap"],
+            &["histogram"],
+        ] {
+            assert_eq!(
+                capture_backends(Dotnet, kinds),
+                [DOTNET_DIAGNOSTICS],
+                "{kinds:?}"
+            );
+        }
+        // The other kinds a .NET harness takes run no installed tool, and the agents of the
+        // other runtimes ship with DLA.
+        assert!(capture_backends(Dotnet, &["nonheap"]).is_empty());
+        for rt in [Jvm, Node, Go, Python, Rust] {
+            assert!(
+                capture_backends(rt, &["alloc", "heap"]).is_empty(),
+                "{rt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recorded_install_failure_parks_and_a_later_success_or_a_missing_row_does_not() {
+        use crate::coverage::BackendCoverage;
+        let failed =
+            BackendCoverage::install_failed("cannot lock", "dla install dotnet-diagnostics");
+        let check = install_check(
+            &manifest_with(Runtime::Dotnet, Some(failed)),
+            Runtime::Dotnet,
+            &BOTH,
+        );
+        let parked = check.parked.expect("parked");
+        assert_eq!(parked.runs, 0);
+        assert_eq!(parked.kinds, ["alloc", "heap"]);
+        let i = parked.install.as_ref().unwrap();
+        assert_eq!(
+            (i.backend.as_str(), i.why.as_str()),
+            (DOTNET_DIAGNOSTICS, "cannot lock")
+        );
+        assert_eq!(check.to_install, [DOTNET_DIAGNOSTICS]);
+        assert!(
+            parked
+                .text("H1")
+                .contains("`dla install dotnet-diagnostics` failed in this run: cannot lock")
+        );
+        assert!(
+            parked
+                .again()
+                .contains("until `dla install dotnet-diagnostics` succeeds")
+        );
+        assert!(parked.fix().starts_with("dla install dotnet-diagnostics;"));
+        // Installed since: the row is `ran`.
+        let ran = BackendCoverage::ran(Some("10".into()), 0);
+        assert_eq!(
+            install_check(
+                &manifest_with(Runtime::Dotnet, Some(ran)),
+                Runtime::Dotnet,
+                &BOTH
+            ),
+            InstallCheck::default()
+        );
+        // Never tried: asks for the install first, parks nothing.
+        let never = BackendCoverage::missing(
+            "not installed: dotnet-dump",
+            "dla install dotnet-diagnostics",
+        );
+        let check = install_check(
+            &manifest_with(Runtime::Dotnet, Some(never)),
+            Runtime::Dotnet,
+            &BOTH,
+        );
+        assert!(check.parked.is_none());
+        assert_eq!(check.to_install, [DOTNET_DIAGNOSTICS]);
+        // No row, and a runtime that needs nothing.
+        assert_eq!(
+            install_check(
+                &manifest_with(Runtime::Dotnet, None),
+                Runtime::Dotnet,
+                &BOTH
+            ),
+            InstallCheck::default()
+        );
+        let failed = BackendCoverage::install_failed("x", "h");
+        assert_eq!(
+            install_check(
+                &manifest_with(Runtime::Python, Some(failed)),
+                Runtime::Python,
+                &BOTH
+            ),
+            InstallCheck::default()
+        );
+    }
+
+    #[test]
+    fn the_two_run_rule_keeps_its_own_text() {
+        let dir = run_with_driver("a");
+        for n in [1, 2] {
+            let mut r = rec(dir.path(), n, &BOTH);
+            r.cut = false;
+            write(dir.path(), &r);
+        }
+        let f = capture_failure(dir.path(), "H1", "fresh", &BOTH).unwrap();
+        assert!(f.install.is_none());
+        assert_eq!(
+            f.again(),
+            "It is not asked for again unless the driver, the mode or timeout_secs changes."
+        );
+        assert!(f.fix().starts_with("none to run."));
     }
 }

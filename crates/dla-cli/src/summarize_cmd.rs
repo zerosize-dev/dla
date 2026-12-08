@@ -103,7 +103,7 @@ pub fn run(
 ) -> Res<Value> {
     let env = Env::current();
     if a.list {
-        let tools = dla_core::paths::tools_dir();
+        let tools = dla_core::paths::tools_search(Some(project));
         let op = match a.list_op.as_deref() {
             None => None,
             Some(name) => Some(Op::ALL.into_iter().find(|o| o.name() == name).ok_or_else(
@@ -128,12 +128,7 @@ pub fn run(
                 ));
             }
         }
-        return Ok(summarize::list(
-            tools.as_deref(),
-            &env,
-            op,
-            a.list_runtime.as_deref(),
-        ));
+        return Ok(summarize::list(&tools, &env, op, a.list_runtime.as_deref()));
     }
     let Some(cmd) = a.op else {
         let ops = Op::ALL.map(Op::name).join(", ");

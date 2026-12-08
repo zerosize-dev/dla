@@ -391,8 +391,13 @@ fn parked_note(view: &RunView, h: &str, next: &str) -> String {
         .into_iter()
         .find(|(ph, _)| ph == h)
         .map_or_else(String::new, |(_, m)| {
+            let cause = if gate::parked_for_install(&m) {
+                "has no capture tools: their install failed"
+            } else {
+                "wrote no complete capture file in two runs"
+            };
             format!(
-                "; {} wrote no complete capture file in two runs. It is left open and does not hold the run, but it is no reason to end it: {next} can still be measured",
+                "; {} {cause}. It is left open and does not hold the run, but it is no reason to end it: {next} can still be measured",
                 m.id
             )
         })

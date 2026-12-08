@@ -725,7 +725,7 @@ fn check_read(input: &Input, tool: &str, found: &Found) -> Option<String> {
 fn digest_of(view: &RunView, missing: &[Missing], worker: Option<&str>) -> String {
     // Over the actions: a trend that finishes in the background adds columns that wait on an
     // open item and changes nothing the model must do, so it does not restart the count.
-    // An item the tool failed at twice is not part of it: it is never asked for.
+    // A parked item is not part of it: it is never asked for.
     let (demand, _) = split_parked(missing);
     let acts = gate::actions(&demand);
     let mut ids: Vec<String> = acts
@@ -918,7 +918,8 @@ fn held_note(state: &RunState, worker: Option<&str>, held: &Missing) -> String {
     )
 }
 
-/// The missing items split into what the hook asks for and the items the tool failed at twice.
+/// The missing items split into what the hook asks for and the parked items (the tool failed at
+/// twice, or its tools could not be installed).
 fn split_parked(missing: &[Missing]) -> (Vec<Missing>, Vec<Missing>) {
     missing
         .iter()
@@ -926,19 +927,39 @@ fn split_parked(missing: &[Missing]) -> (Vec<Missing>, Vec<Missing>) {
         .partition(|m| m.kind != gate::TOOL_FAILED_KIND)
 }
 
-/// The line that names the items left open and not asked for (at most five ids).
+/// The line that names the items left open and not asked for (at most five ids of each cause).
 fn parked_line(parked: &[Missing]) -> String {
-    let ids: Vec<&str> = parked.iter().take(5).map(|m| m.id.as_str()).collect();
-    format!(
-        "{} item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each ({}{}). They stay in the report as not measured (a changed driver or a larger timeout_secs asks for them again). Spend the time on the items below.",
-        parked.len(),
-        ids.join(", "),
-        if parked.len() > ids.len() {
-            format!(", and {} more", parked.len() - ids.len())
-        } else {
-            String::new()
-        }
-    )
+    let (no_tools, runs): (Vec<&Missing>, Vec<&Missing>) =
+        parked.iter().partition(|m| gate::parked_for_install(m));
+    let ids = |items: &[&Missing]| {
+        let shown: Vec<&str> = items.iter().take(5).map(|m| m.id.as_str()).collect();
+        format!(
+            "{}{}",
+            shown.join(", "),
+            if items.len() > shown.len() {
+                format!(", and {} more", items.len() - shown.len())
+            } else {
+                String::new()
+            }
+        )
+    };
+    let mut parts = Vec::new();
+    if !runs.is_empty() {
+        parts.push(format!(
+            "{} item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each ({}). They stay in the report as not measured (a changed driver or a larger timeout_secs asks for them again).",
+            runs.len(),
+            ids(&runs)
+        ));
+    }
+    if !no_tools.is_empty() {
+        parts.push(format!(
+            "{} item(s) are left open and not asked for: the tools their capture needs could not be installed ({}). They stay in the report as not measured (a successful `dla install` of the tools asks for them again).",
+            no_tools.len(),
+            ids(&no_tools)
+        ));
+    }
+    parts.push("Spend the time on the items below.".to_owned());
+    parts.join(" ")
 }
 
 fn block_reason(
@@ -951,7 +972,7 @@ fn block_reason(
         Some(w) => format!("dla --worker {w} gate check --final"),
         None => "dla gate check --final".to_owned(),
     };
-    // Items the tool failed at twice are not asked for: they are named in one line and take no
+    // Parked items are not asked for: they are named in one line and take no
     // slot of the list, no part of the count and no part of the digest.
     let (demand, parked) = split_parked(missing);
     let missing_all = demand.as_slice();
@@ -1126,9 +1147,15 @@ fn running_command(run_dir: &Path, worker: Option<&str>) -> Option<String> {
 /// stop is allowed on the first attempt and the run is stamped INCOMPLETE with them named.
 fn stop_only_parked(run_dir: &Path, parked: &[Missing]) -> Result<HookOut, String> {
     let ids: Vec<String> = parked.iter().take(5).map(|m| m.id.clone()).collect();
+    // The cause is named once, whichever the items have.
+    let cause = if parked.iter().any(gate::parked_for_install) {
+        "captures that wrote no usable file twice or whose tools could not be installed"
+    } else {
+        "captures that wrote no usable file twice"
+    };
     RunState::update(run_dir, |s| {
         s.stamp_stop(format!(
-            "{} only captures that wrote no usable file twice are left: {}",
+            "{} only {cause} are left: {}",
             gate::STOP_BLOCKED_REASON,
             ids.join(", ")
         ));
@@ -1137,7 +1164,9 @@ fn stop_only_parked(run_dir: &Path, parked: &[Missing]) -> Result<HookOut, Strin
     .map_err(|e| format!("cannot update the run state: {e}"))?;
     Ok(HookOut {
         stdout: String::new(),
-        stderr: "dla gate: only captures that wrote no usable file twice are left; the stop is allowed and the run is INCOMPLETE with them named".to_owned(),
+        stderr: format!(
+            "dla gate: only {cause} are left; the stop is allowed and the run is INCOMPLETE with them named"
+        ),
         code: 0,
     })
 }
@@ -1538,6 +1567,49 @@ mod tests {
         let line = parked_line(&many);
         assert!(line.contains("S5:capture, and 2 more"), "{line}");
         assert!(!line.contains("S6:capture"), "{line}");
+    }
+
+    #[test]
+    fn items_whose_tools_could_not_be_installed_get_their_own_sentence_and_stamp() {
+        let no_tools = |id: &str| {
+            item(
+                gate::TOOL_FAILED_KIND,
+                id,
+                "dla install dotnet-diagnostics; the capture is asked for again once it succeeds",
+            )
+        };
+        let mixed = [parked("S1:capture"), no_tools("H2:residual-capture")];
+        let line = parked_line(&mixed);
+        assert!(
+            line.contains("1 item(s) are left open and not asked for: a capture wrote no usable file in two runs with the same driver at each (S1:capture)."),
+            "{line}"
+        );
+        assert!(
+            line.contains("1 item(s) are left open and not asked for: the tools their capture needs could not be installed (H2:residual-capture). They stay in the report as not measured (a successful `dla install` of the tools asks for them again)."),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("Spend the time on the items below."),
+            "{line}"
+        );
+        let only = parked_line(&[no_tools("H2:residual-capture")]);
+        assert!(!only.contains("in two runs"), "{only}");
+        // The stamp of a stop with only such items names the cause.
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::init("/p", None, 3600, None, state::now_utc()).unwrap();
+        state.save(dir.path()).unwrap();
+        let out = stop_only_parked(dir.path(), &[no_tools("H2:residual-capture")]).unwrap();
+        assert!(
+            out.stderr.contains("whose tools could not be installed"),
+            "{}",
+            out.stderr
+        );
+        let state = RunState::load(dir.path()).unwrap();
+        assert!(
+            format!("{state:?}")
+                .contains("whose tools could not be installed are left: H2:residual-capture"),
+            "{state:?}"
+        );
     }
 
     #[test]

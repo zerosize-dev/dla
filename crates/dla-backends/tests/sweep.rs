@@ -70,7 +70,7 @@ fn fixture(table: &str, files: &[(&str, &str)]) -> Fixture {
 
 fn env(f: &Fixture) -> ToolEnv {
     ToolEnv {
-        tools_dir: Some(f.tools.clone()),
+        tools_dirs: vec![f.tools.clone()],
         path: Vec::new(),
         vars: Default::default(),
     }

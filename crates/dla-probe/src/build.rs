@@ -52,7 +52,7 @@ pub(crate) fn python_program() -> &'static str {
 /// their extensions; elsewhere the name is left to the OS.
 fn program_path(name: &str) -> PathBuf {
     if cfg!(windows)
-        && let Some(f) = crate::registry::locate(name, None, std::env::var_os("PATH").as_deref())
+        && let Some(f) = crate::registry::locate(name, &[], std::env::var_os("PATH").as_deref())
     {
         return f.path;
     }

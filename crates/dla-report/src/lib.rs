@@ -1636,12 +1636,27 @@ fn blind_spots(out: &mut String, view: &RunView) {
     }
     none_if(out, any, false);
 
-    // Capture items the tool failed at twice stay in the report as not measured. The
-    // subsection is written only when there is one.
-    let parked = gate::parked_items(view);
-    if !parked.is_empty() {
-        out.push_str("### Not measured: a capture wrote no usable file in two runs\n\n");
-        for (h, m) in parked {
+    // Capture items the tool failed at twice, and those whose tools could not be installed, stay
+    // in the report as not measured. Each subsection is written only when there is one.
+    let (no_tools, parked): (Vec<_>, Vec<_>) = gate::parked_items(view)
+        .into_iter()
+        .partition(|(_, m)| gate::parked_for_install(m));
+    for (heading, items) in [
+        (
+            "### Not measured: a capture wrote no usable file in two runs",
+            parked,
+        ),
+        (
+            "### Not measured: the tools a capture needs could not be installed",
+            no_tools,
+        ),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(heading);
+        out.push_str("\n\n");
+        for (h, m) in items {
             let _ = writeln!(out, "- {h}: {}: {}", m.id, inline(&m.description));
         }
         out.push('\n');

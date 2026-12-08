@@ -307,11 +307,11 @@ pub fn build_probe(f: &Facts, tools: Vec<ToolStatus>) -> DotnetProbe {
     }
 }
 
-fn tool_status(name: &str, tools_dir: Option<&Path>, path_var: Option<&OsStr>) -> ToolStatus {
+fn tool_status(name: &str, tools_dirs: &[PathBuf], path_var: Option<&OsStr>) -> ToolStatus {
     // The tools dir keeps dotnet tools in `<dla tools>/dotnet/tools`.
-    let in_tools_dir = tools_dir.and_then(|t| {
+    let in_tools_dir = tools_dirs.iter().find_map(|t| {
         let dir = t.join("dotnet").join("tools");
-        registry::locate(name, Some(t), None)
+        registry::locate(name, std::slice::from_ref(t), None)
             .map(|f| f.path)
             .or_else(|| {
                 let direct = dir.join(name);
@@ -319,7 +319,7 @@ fn tool_status(name: &str, tools_dir: Option<&Path>, path_var: Option<&OsStr>) -
                 [direct, exe].into_iter().find(|p| p.is_file())
             })
     });
-    let found = in_tools_dir.or_else(|| registry::locate(name, None, path_var).map(|f| f.path));
+    let found = in_tools_dir.or_else(|| registry::locate(name, &[], path_var).map(|f| f.path));
     match found {
         Some(p) => ToolStatus {
             name: name.to_owned(),
@@ -347,7 +347,7 @@ const ENV: [(&str, &str); 3] = [
 pub fn probe(
     project: &Path,
     has_slnx: bool,
-    tools_dir: Option<&Path>,
+    tools_dirs: &[PathBuf],
     path_var: Option<&OsStr>,
     timeout: Duration,
 ) -> DotnetProbe {
@@ -355,7 +355,7 @@ pub fn probe(
         has_slnx,
         ..Facts::default()
     };
-    if let Some(found) = registry::locate("dotnet", None, path_var) {
+    if let Some(found) = registry::locate("dotnet", &[], path_var) {
         let sdks = exec::run(&found.path, &["--list-sdks"], Some(project), &ENV, timeout);
         // A missing pin makes `dotnet --version` fail with 155, but listing still works.
         if sdks.spawn_error.is_none() && !sdks.timed_out {
@@ -388,7 +388,7 @@ pub fn probe(
     }
     let tools = TOOLS
         .iter()
-        .map(|n| tool_status(n, tools_dir, path_var))
+        .map(|n| tool_status(n, tools_dirs, path_var))
         .collect();
     let mut probe = build_probe(&facts, tools);
     probe.notes.extend(unreadable);
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn missing_tools_say_how_to_install_them() {
-        let t = tool_status("dotnet-gcdump", None, Some(OsStr::new("")));
+        let t = tool_status("dotnet-gcdump", &[], Some(OsStr::new("")));
         assert!(!t.available);
         assert_eq!(t.install_hint.as_deref(), Some(INSTALL_HINT));
     }

@@ -122,8 +122,9 @@ as the runs above, the budget DLA sets by itself (3 hours for this project) and 
   configuration directory, which holds it, read-only to them, even when the sandbox settings allow
   writes to a folder inside it. So `dla install dotnet-diagnostics` failed and no heap capture
   could be taken, and DLA then refused new drivers until a capture explained an unattributed heap
-  growth. Both are defects of DLA, open in this release: with the sandbox on, `dla install` has
-  nowhere to install, and one failed install stops the rest of the run.
+  growth. Both are defects of DLA, and both are fixed in 1.0.0-rc.3: in a sandboxed session
+  `dla install` puts its tools in `<project>/.dla/tools`, and a capture whose tools could not be
+  installed no longer holds the run.
 
 One run is one sample: it shows that the C# path works end to end on a real project, not a find
 rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
@@ -255,9 +256,14 @@ backend is built into the binary: Rust rules over tree-sitter syntax trees, with
 `dla install <backend>` has one recipe per backend. Self-contained analyzers go into the plugin data
 directory (`<data>/tools`), language tools go through the project's own package manager, and nothing
 is ever written into project source. Run it for the backends `dla probe` reports as missing, after
-tier-1 consent. GitHub release downloads and Docker are not assumed: a recipe that cannot run in
-your environment prints the exact manual command and the backend stays `missing` in
-`coverage.json`, with the install hint.
+tier-1 consent. A sandboxed Claude Code session keeps the plugin data directory read-only, so there
+`dla install` puts the tools in `<project>/.dla/tools` instead (the summary says so in
+`tools_dir_note`); they serve only that project. `DLA_TOOLS_DIR=<dir>` names the install directory
+and wins over both (a relative path is taken against the working directory). Every command that
+looks for installed tools searches the install directory first and the other one after it when it
+exists. GitHub release downloads and Docker are not assumed: a recipe that cannot run in your
+environment prints the exact manual command and the backend stays `missing` in `coverage.json`,
+with the install hint.
 
 CodeQL and Sonar notes: CodeQL needs its query bundle, a large download that must be extracted
 locally; when that is not possible the backend stays a recorded gap. Sonar needs a running server,

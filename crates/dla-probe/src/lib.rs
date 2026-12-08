@@ -65,7 +65,10 @@ use dla_core::{
 };
 use serde_json::json;
 
-pub use registry::{BACKENDS, Backend, DOTNET_TOOLS_HINT, DotnetTools, resolve_dotnet_tools};
+pub use registry::{
+    BACKENDS, Backend, DOTNET_TOOLS_HINT, DotnetTools, resolve_dotnet_tools,
+    resolve_dotnet_tools_in,
+};
 pub use tier3::native_worker;
 
 /// Schema version of `probe.json`.
@@ -102,7 +105,7 @@ impl Default for ProbeOptions {
 ///
 /// Detects runtimes from build files and sources, reads toolchain versions (each with a
 /// timeout; failures are recorded, never fatal), finds every registry backend on PATH
-/// or in `ctx.tools_dir()`, collects privilege facts, test runners and the library
+/// or in the tools directories (`ctx.tools_search()`), collects privilege facts, test runners and the library
 /// harness flags, and optionally builds. Writes the files listed in the crate docs and
 /// returns the evidence ID in [`StageOutcome::evidence`] and a summary
 /// (runtimes, tools found/missing, build results) in [`StageOutcome::summary`].
@@ -110,14 +113,14 @@ impl Default for ProbeOptions {
 /// Returns a [`Refusal`] when `opts.build` is set without consent tier 1.
 pub fn run(ctx: &ToolCtx, opts: &ProbeOptions) -> Result<StageOutcome, Refusal> {
     let path_var = std::env::var_os("PATH");
-    run_with(ctx, opts, ctx.tools_dir().as_deref(), path_var.as_deref())
+    run_with(ctx, opts, &ctx.tools_search(), path_var.as_deref())
 }
 
 /// [`run`] with the tools directory and PATH given explicitly.
 pub fn run_with(
     ctx: &ToolCtx,
     opts: &ProbeOptions,
-    tools_dir: Option<&Path>,
+    tools_dirs: &[PathBuf],
     path_var: Option<&std::ffi::OsStr>,
 ) -> Result<StageOutcome, Refusal> {
     if opts.build {
@@ -138,7 +141,7 @@ pub fn run_with(
     for d in &mut detected {
         d.probe.toolchain = toolchain(d, opts.tool_timeout);
     }
-    let tools = registry::probe_tools(&runtimes, tools_dir, path_var, opts.tool_timeout);
+    let tools = registry::probe_tools(&runtimes, tools_dirs, path_var, opts.tool_timeout);
     let found = scan::find_runners_and_libraries(&tree, &runtimes);
     let privilege = privilege::collect(opts.tool_timeout);
     let (known_leaks, known_leaks_note) = known_leak_verdicts(ctx, &tree, &detected);
@@ -168,7 +171,7 @@ pub fn run_with(
             dotnet_toolchain::probe(
                 &ctx.project,
                 tree.files.iter().any(|f| f.ends_with(".slnx")),
-                tools_dir,
+                tools_dirs,
                 path_var,
                 opts.tool_timeout,
             )
@@ -208,7 +211,7 @@ pub fn run_with(
     }
     let evidence = ctx.add_evidence(&mut ledger, spec)?;
 
-    record_coverage(ctx, &report, tools_dir)?;
+    record_coverage(ctx, &report, tools_dirs)?;
 
     Ok(StageOutcome {
         evidence: vec![evidence.to_string()],
@@ -405,11 +408,7 @@ fn bounded(full: serde_json::Value, counts: &serde_json::Value) -> serde_json::V
 /// The `sonar` row's reason before a sweep adds the backends that ran.
 const SONAR_REASON: &str = "server-only: S5164 and S2095 are evaluated on a SonarQube or SonarCloud server, which DLA does not query";
 
-fn record_coverage(
-    ctx: &ToolCtx,
-    r: &ProbeReport,
-    tools_dir: Option<&Path>,
-) -> Result<(), Refusal> {
+fn record_coverage(ctx: &ToolCtx, r: &ProbeReport, tools_dirs: &[PathBuf]) -> Result<(), Refusal> {
     CoverageManifest::update(&ctx.run_dir, |m| {
         m.left_out = r.left_out.clone();
         for t in &r.tools {
@@ -449,6 +448,11 @@ fn record_coverage(
                 }
                 BackendCoverage::missing(reason, t.install_hint.clone().unwrap_or_default())
             };
+            // A tool that is still not there keeps the row of the install that failed: the probe
+            // cannot say more than "not installed", and the gate reads the failure.
+            if cov.status == BackendStatus::Missing && has_failed_install(m, key, &t.name) {
+                continue;
+            }
             m.set_backend(key, &t.name, cov);
         }
         for rt in &r.runtimes {
@@ -463,18 +467,35 @@ fn record_coverage(
                 .get("go")
                 .and_then(|w| w.backends.get("goroutineleak"))
                 .is_some_and(|b| b.status == BackendStatus::Ran && b.enumerated > 0);
-            if !keep {
-                m.set_backend("go", "goroutineleak", go_leak_coverage(g));
+            let cov = go_leak_coverage(g);
+            if !keep
+                && !(cov.status == BackendStatus::Missing
+                    && has_failed_install(m, "go", "goroutineleak"))
+            {
+                m.set_backend("go", "goroutineleak", cov);
             }
         }
         // The .NET heap and allocation captures need the diagnostic tools and the helper
         // that `dla install dotnet-diagnostics` puts in the tools directory.
         if let Some(d) = &r.dotnet {
-            m.set_backend("dotnet", DOTNET_BACKEND, dotnet_coverage(d, tools_dir));
+            let cov = dotnet_coverage(d, tools_dirs);
+            if !(cov.status == BackendStatus::Missing
+                && has_failed_install(m, "dotnet", DOTNET_BACKEND))
+            {
+                m.set_backend("dotnet", DOTNET_BACKEND, cov);
+            }
         }
     })
     .map_err(|e: Error| e.to_refusal())?;
     Ok(())
+}
+
+/// Whether the row of `backend` in worker `key` records a failed `dla install`.
+fn has_failed_install(m: &CoverageManifest, key: &str, backend: &str) -> bool {
+    m.workers
+        .get(key)
+        .and_then(|w| w.backends.get(backend))
+        .is_some_and(|b| b.install_failure().is_some())
 }
 
 /// The install target and coverage row name of the .NET diagnostic tools.
@@ -487,7 +508,7 @@ const DOTNET_CAPTURE_TOOLS: [&str; 2] = ["dotnet-gcdump", "dotnet-dump"];
 /// helper assembly are installed, else `missing` with the install command.
 pub fn dotnet_coverage(
     d: &dla_core::probe::DotnetProbe,
-    tools_dir: Option<&Path>,
+    tools_dirs: &[PathBuf],
 ) -> BackendCoverage {
     let mut absent: Vec<String> = d
         .tools
@@ -495,7 +516,9 @@ pub fn dotnet_coverage(
         .filter(|t| !t.available && DOTNET_CAPTURE_TOOLS.contains(&t.name.as_str()))
         .map(|t| t.name.clone())
         .collect();
-    let helper = tools_dir.is_some_and(|t| t.join("dotnet/helper/DlaDotnetTools.dll").is_file());
+    let helper = tools_dirs
+        .iter()
+        .any(|t| t.join("dotnet/helper/DlaDotnetTools.dll").is_file());
     if !helper {
         absent.push("the DLA .NET helper".to_owned());
     }
@@ -602,7 +625,7 @@ fn tool_version(
         version: None,
         error: Some(e.to_owned()),
     };
-    let Some(found) = registry::locate(name, None, path_var) else {
+    let Some(found) = registry::locate(name, &[], path_var) else {
         return fail("not found on PATH");
     };
     let o = exec::run(&found.path, args, None, &[], timeout);

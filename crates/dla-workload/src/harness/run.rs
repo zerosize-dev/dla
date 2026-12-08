@@ -1064,9 +1064,10 @@ struct Paths {
     source: Option<String>,
     /// The run's consent allows raw values in captures (`DLA_RAW_VALUES` for a Python agent).
     raw_values: bool,
-    /// C#: the installed diagnostic tools (`DLA_DOTNET_TOOLS`) and the major version of the
-    /// newest installed runtime (which allocation keywords the trace asks for).
-    tools_dir: Option<PathBuf>,
+    /// C#: the tools directories the installed diagnostic tools are looked for in (the first
+    /// one that has them gives `DLA_DOTNET_TOOLS`), and the major version of the newest
+    /// installed runtime (which allocation keywords the trace asks for).
+    tools_dirs: Vec<PathBuf>,
     dotnet_runtime_major: Option<u32>,
     /// Python: the lines whose executions the agent counts (`DLA_LINES`): the sites of the
     /// harness's targets, and what the run adds.
@@ -1137,7 +1138,11 @@ impl Paths {
             packages,
             source,
             raw_values,
-            tools_dir: dotnet.then(|| ctx.tools_dir()).flatten(),
+            tools_dirs: if dotnet {
+                ctx.tools_search()
+            } else {
+                Vec::new()
+            },
             dotnet_runtime_major: dotnet.then(newest_dotnet_runtime_major).flatten(),
             lines,
             out: hdir.join(OUT),
@@ -1700,9 +1705,7 @@ impl PointEnv<'_> {
                 if m.runtime == dla_core::runtime::Runtime::Dotnet {
                     // The agent runs the diagnostic tools from here; the runtime writes the
                     // allocation trace itself when asked.
-                    if let Some(t) = &self.paths.tools_dir
-                        && let Ok(vars) = capture::dotnet_tools_env(t)
-                    {
+                    if let Ok(vars) = capture::dotnet_tools_env(&self.paths.tools_dirs) {
                         for (k, v) in vars {
                             set(&k, v);
                         }
@@ -2111,7 +2114,16 @@ fn gather_captures(
     }
     let label_dir = paths.out.join(&pe.label);
     let rel = paths.rel(ctx, &label_dir);
-    let (files, left_out) = capture::gather(&label_dir, &rel, &pe.label, pid, &notes, x, killed);
+    let (files, left_out) = capture::gather(
+        &label_dir,
+        &rel,
+        &pe.label,
+        pid,
+        &notes,
+        x,
+        killed,
+        &paths.tools_dirs,
+    );
     if !left_out.is_empty() {
         run.limitations.push(format!(
             "{}: {} capture file(s) were not listed because the agent did not confirm them (the process was killed or the capture failed): {}",
@@ -5137,9 +5149,20 @@ fn record_capture_coverage(
         }
     })
     .map_err(|e| e.to_refusal())?;
+    // A kind with no file whose tools are not installed: the run says nothing of the capture as it
+    // will be once they are, and the line keeps it out of the two-run rule of `tool_failed`.
+    // Only the .NET capture runs installed tools (`tool_failed::capture_backends`).
+    let dotnet = dla_core::tool_failed::DOTNET_DIAGNOSTICS;
+    let missing = !blocked.is_empty()
+        && dla_core::tool_failed::capture_backends(manifest.runtime, &blocked).contains(&dotnet)
+        && capture::dotnet_tools_env(&ctx.tools_search()).is_err();
     for name in blocked {
         out.limitations
             .push(dla_core::tool_failed::capture_no_file_line(name));
+    }
+    if missing {
+        out.limitations
+            .push(dla_core::tool_failed::capture_tools_missing_line(dotnet));
     }
     Ok(())
 }
@@ -7539,7 +7562,7 @@ mod tests {
             packages: None,
             source: None,
             raw_values: false,
-            tools_dir: None,
+            tools_dirs: Vec::new(),
             dotnet_runtime_major: None,
             lines: Vec::new(),
             _work_lock: None,

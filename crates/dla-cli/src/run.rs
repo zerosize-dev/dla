@@ -575,7 +575,8 @@ pub fn run_status(ctx: &Ctx) -> Res<Value> {
     }
     // What a measurement showed and no finding covers leads the queue: the lead item is the
     // first key of the output and its fix the next command.
-    // An item the tool failed at twice has nothing to run: it leads nothing.
+    // A parked item (failed at twice, or its tools could not be installed) has nothing to run:
+    // it leads nothing.
     let lead: Vec<_> = if worker.is_none() {
         gate::measured_lead(&view)
             .into_iter()

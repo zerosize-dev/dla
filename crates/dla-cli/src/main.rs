@@ -101,7 +101,7 @@ enum Command {
     /// Discover what a loop can run.
     #[command(subcommand)]
     Workload(workload_cmd::WorkloadCmd),
-    /// Install a static analysis backend into the plugin data directory.
+    /// Install a static analysis backend into the tools directory.
     Install(install_cmd::InstallArgs),
     /// Generate and run loop harnesses over a discovered workload.
     #[command(subcommand)]

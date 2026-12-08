@@ -41,13 +41,13 @@ fn slowdown(tool: NativeTool) -> u64 {
     }
 }
 
-/// Finds `name` in the tools directory, then on PATH.
+/// Finds `name` in the tools directories, then on PATH.
 pub(super) fn find_tool(ctx: &ToolCtx, name: &str) -> Option<PathBuf> {
     let exe = |dir: &Path| {
         let p = dir.join(name);
         p.is_file().then_some(p)
     };
-    if let Some(dir) = ctx.tools_dir() {
+    for dir in ctx.tools_search() {
         for d in [dir.join("bin"), dir] {
             if let Some(p) = exe(&d) {
                 return Some(p);
