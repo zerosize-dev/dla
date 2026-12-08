@@ -91,7 +91,15 @@ fn dotnet_plan(tree: &Tree, root: &str, scratch: &Path) -> Result<Plan, String> 
     };
     let solutions = with_ext(&["sln", "slnx"]);
     let projects = with_ext(&["csproj"]);
-    let mut p = Plan::new("dotnet", &["build", "-c", "Release"]);
+    let mut p = Plan::new(
+        "dotnet",
+        &[
+            "build",
+            "-c",
+            "Release",
+            dla_core::runtime::DOTNET_NO_GIT_QUERIES,
+        ],
+    );
     if solutions.len() + projects.len() > 1 {
         match solutions.as_slice() {
             [one] => p.args.push((*one).to_owned()),
@@ -547,7 +555,10 @@ mod tests {
         assert_eq!(plan(&t, &det[0], scratch).unwrap().line(), "make");
         let (_d, t, det) = proj(&[("App.csproj", ""), ("Program.cs", "")]);
         let p = plan(&t, &det[0], scratch).unwrap();
-        assert_eq!(p.line(), "dotnet build -c Release");
+        assert_eq!(
+            p.line(),
+            "dotnet build -c Release -p:EnableSourceControlManagerQueries=false"
+        );
         let mut want = vec![
             ("NUGET_PACKAGES".to_owned(), under("nuget")),
             ("DOTNET_CLI_HOME".to_owned(), under("dotnet-home")),
@@ -581,12 +592,12 @@ mod tests {
         let (_d, t, det) = proj(&[("All.sln", ""), ("A.csproj", ""), ("a.cs", "")]);
         assert_eq!(
             plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release All.sln"
+            "dotnet build -c Release -p:EnableSourceControlManagerQueries=false All.sln"
         );
         let (_d, t, det) = proj(&[("All.slnx", ""), ("a.cs", "")]);
         assert_eq!(
             plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release"
+            "dotnet build -c Release -p:EnableSourceControlManagerQueries=false"
         );
         let (_d, t, det) = proj(&[("A.csproj", ""), ("B.csproj", ""), ("a.cs", "")]);
         assert!(
@@ -598,7 +609,7 @@ mod tests {
         assert_eq!(det[0].root, "src/App");
         assert_eq!(
             plan(&t, &det[0], scratch).unwrap().line(),
-            "dotnet build -c Release"
+            "dotnet build -c Release -p:EnableSourceControlManagerQueries=false"
         );
     }
 

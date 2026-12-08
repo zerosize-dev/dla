@@ -1055,6 +1055,7 @@ fn dotnet_build(project: &str, out: &Path, cwd: &str, framework: Option<&str>) -
         "-v",
         "q",
         "-p:UseSharedCompilation=false",
+        dla_core::runtime::DOTNET_NO_GIT_QUERIES,
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -2100,6 +2101,14 @@ mod tests {
         let p = plan(&w, Some("--count {n}"), &layout(), &sw, None).unwrap();
         let build = p.build.unwrap();
         assert_eq!(build.argv[..2], ["dotnet", "build"]);
+        assert!(
+            build
+                .argv
+                .iter()
+                .any(|a| a == dla_core::runtime::DOTNET_NO_GIT_QUERIES),
+            "{:?}",
+            build.argv
+        );
         assert!(build.argv.iter().any(|a| a == "-f"), "{:?}", build.argv);
         assert_eq!(
             p.run.argv,

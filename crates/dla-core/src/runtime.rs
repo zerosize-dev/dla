@@ -31,3 +31,9 @@ impl Runtime {
             .join("|")
     }
 }
+
+/// MSBuild switch added to every `dotnet build` DLA starts. Inside a sandbox the project's
+/// `.gitmodules` is an unreadable placeholder, and the SDK's git queries fail the build on it
+/// ("Error reading git repository information"). Those queries only add source-control
+/// metadata to the output, which DLA never uses.
+pub const DOTNET_NO_GIT_QUERIES: &str = "-p:EnableSourceControlManagerQueries=false";

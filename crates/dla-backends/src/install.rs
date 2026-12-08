@@ -434,6 +434,7 @@ pub fn recipe(backend: &str, tools: &Path, p: Platform) -> Result<Recipe, String
                 Run::new("dotnet", &["build", "-c", "Release", "-o"])
                     .arg(helper.to_string_lossy())
                     .arg(src.join("DlaDotnetTools.csproj").to_string_lossy())
+                    .arg(dla_core::runtime::DOTNET_NO_GIT_QUERIES)
                     .env("MSBUILDDISABLENODEREUSE", "1"),
             )));
             r(
@@ -1295,6 +1296,14 @@ mod tests {
         assert_eq!(&build.args[..4], ["build", "-c", "Release", "-o"]);
         assert_eq!(build.args[4], under_tools("dotnet/helper"));
         assert!(build.args[5].ends_with("DlaDotnetTools.csproj"));
+        assert!(
+            build
+                .args
+                .iter()
+                .any(|a| a == dla_core::runtime::DOTNET_NO_GIT_QUERIES),
+            "{:?}",
+            build.args
+        );
         // Every embedded helper source is written before the build, and none is empty.
         let writes: Vec<_> = r
             .steps

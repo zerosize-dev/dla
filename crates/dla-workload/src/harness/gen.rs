@@ -1388,20 +1388,26 @@ fn build_dotnet_agent(agent: &Path) -> Result<(), Refusal> {
 }
 
 /// `dotnet build <project> -c Release -o <out>`; `Err` carries the tail of its output.
-fn run_dotnet_build(project: &Path, out: &Path) -> Result<(), String> {
+fn dotnet_build_command(project: &Path, out: &Path) -> Command {
     let dir = project.parent().unwrap_or(Path::new("."));
-    let result = Command::new("dotnet")
-        .arg("build")
+    let mut cmd = Command::new("dotnet");
+    cmd.arg("build")
         .arg(project)
         .args(["-c", "Release", "-o"])
         .arg(out)
         .args(["-nologo", "-v", "q", "-p:UseSharedCompilation=false"])
+        .arg(dla_core::runtime::DOTNET_NO_GIT_QUERIES)
         .current_dir(dir)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
         .env("DOTNET_NOLOGO", "1")
         .env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1")
         .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
-        .env("MSBUILDDISABLENODEREUSE", "1")
+        .env("MSBUILDDISABLENODEREUSE", "1");
+    cmd
+}
+
+fn run_dotnet_build(project: &Path, out: &Path) -> Result<(), String> {
+    let result = dotnet_build_command(project, out)
         .output()
         .map_err(|e| format!("dotnet: {e}"))?;
     if result.status.success() {
@@ -4117,6 +4123,18 @@ fn jfr_available() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_agent_build_skips_git_queries() {
+        let cmd = super::dotnet_build_command(
+            std::path::Path::new("/p/Agent.csproj"),
+            std::path::Path::new("/o"),
+        );
+        assert!(
+            cmd.get_args()
+                .any(|a| a == dla_core::runtime::DOTNET_NO_GIT_QUERIES)
+        );
+    }
+
     fn write_all(root: &std::path::Path, files: &[(&str, &str)]) {
         for (rel, text) in files {
             let p = root.join(rel);

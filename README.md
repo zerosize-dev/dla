@@ -122,9 +122,11 @@ as the runs above, the budget DLA sets by itself (3 hours for this project) and 
   configuration directory, which holds it, read-only to them, even when the sandbox settings allow
   writes to a folder inside it. So `dla install dotnet-diagnostics` failed and no heap capture
   could be taken, and DLA then refused new drivers until a capture explained an unattributed heap
-  growth. Both are defects of DLA, and both are fixed in 1.0.0-rc.3: in a sandboxed session
-  `dla install` puts its tools in `<project>/.dla/tools`, and a capture whose tools could not be
-  installed no longer holds the run.
+  growth. The sandbox also made DLA's own .NET builds fail, because the .NET SDK reads a git file
+  that the sandbox blocks; the model found this and turned off the SDK's git queries for the rest of
+  the run. All three are defects of DLA, and all three are fixed in 1.0.0-rc.3. In a sandboxed
+  session, `dla install` puts its tools in `<project>/.dla/tools`. A capture whose tools could not be
+  installed no longer holds the run. DLA's .NET builds no longer query git.
 
 One run is one sample: it shows that the C# path works end to end on a real project, not a find
 rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
