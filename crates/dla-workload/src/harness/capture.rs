@@ -551,19 +551,44 @@ pub fn dotnet_eventpipe_env(
 }
 
 /// Where the .NET tools are and the variable that tells the agent: `DLA_DOTNET_TOOLS` is
-/// `<tools>/dotnet/tools`, the helper is `<tools>/dotnet/helper/DlaDotnetTools.dll`. The error
-/// names what is missing and `dla install dotnet-diagnostics`.
-pub fn dotnet_tools_env(tools: &Path) -> Result<Vec<(String, String)>, String> {
-    let t = dla_probe::resolve_dotnet_tools(tools)?;
+/// `<tools>/dotnet/tools`, the helper is `<tools>/dotnet/helper/DlaDotnetTools.dll`, in the
+/// first of the tools directories `tools` that has both. The error names what is missing and
+/// `dla install dotnet-diagnostics`.
+pub fn dotnet_tools_env(tools: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
+    let t = dla_probe::resolve_dotnet_tools_in(tools)?;
     Ok(vec![(
         "DLA_DOTNET_TOOLS".to_owned(),
         t.tool_dir.display().to_string(),
     )])
 }
 
+/// True when this environment refuses to create a Unix socket (a sandbox that blocks them): the
+/// bind fails with `PermissionDenied`. Any other error, or success, is false; always false off
+/// unix. The probe socket file is removed again.
+pub fn unix_sockets_blocked() -> bool {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "dla-socket-probe-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let r = std::os::unix::net::UnixListener::bind(&path);
+        let _ = std::fs::remove_file(&path);
+        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// The helper assembly [`gather`] converts traces with: next to the tool directory of
-/// `DLA_DOTNET_TOOLS`, else under `$DLA_DATA_DIR/tools`.
-fn dotnet_helper_from_env() -> Option<PathBuf> {
+/// `DLA_DOTNET_TOOLS`, else in the first of `tools_dirs` that has the .NET tools (the
+/// process's own tools directories when the caller knows none).
+fn dotnet_helper_from_env(tools_dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("DLA_DOTNET_TOOLS").filter(|d| !d.is_empty()) {
         let h = Path::new(&d)
             .parent()?
@@ -571,8 +596,14 @@ fn dotnet_helper_from_env() -> Option<PathBuf> {
             .join("DlaDotnetTools.dll");
         return h.is_file().then_some(h);
     }
-    let data = std::env::var_os("DLA_DATA_DIR").filter(|d| !d.is_empty())?;
-    dla_probe::resolve_dotnet_tools(&Path::new(&data).join("tools"))
+    let own;
+    let dirs = if tools_dirs.is_empty() {
+        own = dla_core::paths::tools_search(None);
+        &own[..]
+    } else {
+        tools_dirs
+    };
+    dla_probe::resolve_dotnet_tools_in(dirs)
         .ok()
         .map(|t| t.helper_dll)
 }
@@ -728,6 +759,8 @@ fn whole_retention_file(path: &Path) -> bool {
 /// error: a process killed during `dumpHeap` leaves a truncated HPROF with no note. The flight
 /// recording has no note (the JVM writes it at exit), so it is listed only when the process
 /// ended by itself (`killed` false). The second value names the files left out.
+/// `tools_dirs` are the tools directories the .NET helper is looked for in.
+#[allow(clippy::too_many_arguments)]
 pub fn gather(
     label_dir: &Path,
     run_rel: &str,
@@ -736,13 +769,14 @@ pub fn gather(
     notes: &AgentNotes,
     x_default: Option<f64>,
     killed: bool,
+    tools_dirs: &[PathBuf],
 ) -> (Vec<CaptureFile>, Vec<String>) {
     let base = label_dir.join(DIR);
     let mut out = Vec::new();
     let mut left_out = Vec::new();
     let dirs = prune(&base, pid);
     // .NET: the runtime wrote an EventPipe trace; the allocation capture is made from it now.
-    let tools = dotnet_helper_from_env().zip(dotnet_host());
+    let tools = dotnet_helper_from_env(tools_dirs).zip(dotnet_host());
     left_out.extend(convert_dotnet_alloc(
         &base,
         &dirs,
@@ -1306,6 +1340,23 @@ pub fn fit(commands: &[String], budget: usize) -> (Vec<String>, usize) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_socket_probe_is_false_where_sockets_work_and_leaves_no_file() {
+        let count = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("dla-socket-probe-{}-", std::process::id()))
+                })
+                .count()
+        };
+        assert!(!unix_sockets_blocked());
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
     fn the_dotnet_trace_directory_exists_before_the_process_starts() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("out/p1/capture");
@@ -1624,6 +1675,7 @@ mod tests {
                 &notes,
                 None,
                 killed,
+                &[],
             )
         };
         // A killed process: the flight recording and the dump with an error note stay out,
@@ -1676,6 +1728,7 @@ mod tests {
                 &notes,
                 None,
                 false,
+                &[],
             );
             assert_eq!(files.len(), 1, "{files:?}");
             files[0].x_work
@@ -1719,6 +1772,7 @@ mod tests {
             &notes,
             None,
             true,
+            &[],
         );
         assert!(files.iter().all(|f| !f.path.ends_with(".tmp")), "{files:?}");
         assert!(!pid_dir.join("py-3.retain.json.tmp").exists());
@@ -2142,14 +2196,46 @@ mod tests {
     #[test]
     fn the_tools_env_names_the_install_command_when_missing() {
         let d = tempfile::tempdir().unwrap();
-        let e = dotnet_tools_env(d.path()).unwrap_err();
+        let dirs = [d.path().to_path_buf()];
+        let e = dotnet_tools_env(&dirs).unwrap_err();
         assert!(e.contains("dla install dotnet-diagnostics"), "{e}");
         fs::create_dir_all(d.path().join("dotnet/tools")).unwrap();
         fs::create_dir_all(d.path().join("dotnet/helper")).unwrap();
         fs::write(d.path().join("dotnet/helper/DlaDotnetTools.dll"), b"x").unwrap();
-        let env = dotnet_tools_env(d.path()).unwrap();
+        let env = dotnet_tools_env(&dirs).unwrap();
         assert_eq!(env[0].0, "DLA_DOTNET_TOOLS");
         assert!(env[0].1.ends_with("dotnet/tools") || env[0].1.ends_with("dotnet\\tools"));
+    }
+
+    #[test]
+    fn the_tools_env_and_the_helper_come_from_any_tools_directory() {
+        let fallback = tempfile::tempdir().unwrap();
+        let default = tempfile::tempdir().unwrap();
+        let d = default.path();
+        fs::create_dir_all(d.join("dotnet/tools")).unwrap();
+        fs::create_dir_all(d.join("dotnet/helper")).unwrap();
+        fs::write(d.join("dotnet/helper/DlaDotnetTools.dll"), b"x").unwrap();
+        // Installed in the plugin data directory, the install directory is now the project's.
+        let dirs = [fallback.path().to_path_buf(), default.path().to_path_buf()];
+        let env = dotnet_tools_env(&dirs).unwrap();
+        assert!(Path::new(&env[0].1).starts_with(default.path()), "{env:?}");
+        // Installed in the project's `.dla/tools` while the default is not writable.
+        fs::create_dir_all(fallback.path().join("dotnet/tools")).unwrap();
+        fs::create_dir_all(fallback.path().join("dotnet/helper")).unwrap();
+        fs::write(
+            fallback.path().join("dotnet/helper/DlaDotnetTools.dll"),
+            b"x",
+        )
+        .unwrap();
+        let env = dotnet_tools_env(&dirs).unwrap();
+        assert!(Path::new(&env[0].1).starts_with(fallback.path()), "{env:?}");
+        // The helper that converts traces is found the same way.
+        if std::env::var_os("DLA_DOTNET_TOOLS").is_none() {
+            let h = dotnet_helper_from_env(&dirs).unwrap();
+            assert!(h.starts_with(fallback.path()), "{h:?}");
+            let h = dotnet_helper_from_env(&dirs[1..]).unwrap();
+            assert!(h.starts_with(default.path()), "{h:?}");
+        }
     }
 
     fn alloc_note(file: &str, error: Option<&str>) -> AgentNotes {

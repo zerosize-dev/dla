@@ -90,7 +90,25 @@ impl BackendCoverage {
             ..Self::base(BackendStatus::Blocked)
         }
     }
+
+    /// A backend `dla install` tried to install and could not: `missing`, with `why` (the first
+    /// line of the failure) after [`INSTALL_FAILED_PREFIX`].
+    pub fn install_failed(why: &str, install_hint: impl Into<String>) -> Self {
+        Self::missing(format!("{INSTALL_FAILED_PREFIX}{why}"), install_hint)
+    }
+
+    /// Why the install of this backend failed, when this row records a failed `dla install`
+    /// (see [`Self::install_failed`]). A later probe or a successful install replaces the row.
+    pub fn install_failure(&self) -> Option<&str> {
+        if self.status != BackendStatus::Missing {
+            return None;
+        }
+        self.reason.as_deref()?.strip_prefix(INSTALL_FAILED_PREFIX)
+    }
 }
+
+/// How the reason of a `missing` row that a failed `dla install` wrote starts.
+pub const INSTALL_FAILED_PREFIX: &str = "install failed: ";
 
 /// An entry point that could not be exercised.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]

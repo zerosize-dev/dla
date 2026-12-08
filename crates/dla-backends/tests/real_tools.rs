@@ -72,7 +72,7 @@ fn probe_at(name: &str, sub: &str) -> Probe {
 }
 
 fn env() -> ToolEnv {
-    ToolEnv::from_process(None)
+    ToolEnv::from_process(Vec::new())
 }
 
 fn sites(p: &Probe, backend: &str) -> BTreeSet<String> {

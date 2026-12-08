@@ -1064,9 +1064,10 @@ struct Paths {
     source: Option<String>,
     /// The run's consent allows raw values in captures (`DLA_RAW_VALUES` for a Python agent).
     raw_values: bool,
-    /// C#: the installed diagnostic tools (`DLA_DOTNET_TOOLS`) and the major version of the
-    /// newest installed runtime (which allocation keywords the trace asks for).
-    tools_dir: Option<PathBuf>,
+    /// C#: the tools directories the installed diagnostic tools are looked for in (the first
+    /// one that has them gives `DLA_DOTNET_TOOLS`), and the major version of the newest
+    /// installed runtime (which allocation keywords the trace asks for).
+    tools_dirs: Vec<PathBuf>,
     dotnet_runtime_major: Option<u32>,
     /// Python: the lines whose executions the agent counts (`DLA_LINES`): the sites of the
     /// harness's targets, and what the run adds.
@@ -1137,7 +1138,11 @@ impl Paths {
             packages,
             source,
             raw_values,
-            tools_dir: dotnet.then(|| ctx.tools_dir()).flatten(),
+            tools_dirs: if dotnet {
+                ctx.tools_search()
+            } else {
+                Vec::new()
+            },
             dotnet_runtime_major: dotnet.then(newest_dotnet_runtime_major).flatten(),
             lines,
             out: hdir.join(OUT),
@@ -1700,9 +1705,7 @@ impl PointEnv<'_> {
                 if m.runtime == dla_core::runtime::Runtime::Dotnet {
                     // The agent runs the diagnostic tools from here; the runtime writes the
                     // allocation trace itself when asked.
-                    if let Some(t) = &self.paths.tools_dir
-                        && let Ok(vars) = capture::dotnet_tools_env(t)
-                    {
+                    if let Ok(vars) = capture::dotnet_tools_env(&self.paths.tools_dirs) {
                         for (k, v) in vars {
                             set(&k, v);
                         }
@@ -2111,7 +2114,16 @@ fn gather_captures(
     }
     let label_dir = paths.out.join(&pe.label);
     let rel = paths.rel(ctx, &label_dir);
-    let (files, left_out) = capture::gather(&label_dir, &rel, &pe.label, pid, &notes, x, killed);
+    let (files, left_out) = capture::gather(
+        &label_dir,
+        &rel,
+        &pe.label,
+        pid,
+        &notes,
+        x,
+        killed,
+        &paths.tools_dirs,
+    );
     if !left_out.is_empty() {
         run.limitations.push(format!(
             "{}: {} capture file(s) were not listed because the agent did not confirm them (the process was killed or the capture failed): {}",
@@ -5137,11 +5149,43 @@ fn record_capture_coverage(
         }
     })
     .map_err(|e| e.to_refusal())?;
+    // A kind with no file whose tools are not installed: the run says nothing of the capture as it
+    // will be once they are, and the line keeps it out of the two-run rule of `tool_failed`.
+    // Only the .NET capture runs installed tools (`tool_failed::capture_backends`).
+    let dotnet = dla_core::tool_failed::DOTNET_DIAGNOSTICS;
+    let dotnet_blocked = !blocked.is_empty()
+        && dla_core::tool_failed::capture_backends(manifest.runtime, &blocked).contains(&dotnet);
+    // Looked up only for a failed .NET kind: the search can probe the data directory.
+    let tools_found = dotnet_blocked && capture::dotnet_tools_env(&ctx.tools_search()).is_ok();
     for name in blocked {
         out.limitations
             .push(dla_core::tool_failed::capture_no_file_line(name));
     }
+    out.limitations.extend(dotnet_capture_environment_line(
+        dotnet_blocked,
+        tools_found,
+        capture::unix_sockets_blocked,
+    ));
     Ok(())
+}
+
+/// The extra limitation line for a .NET capture kind that wrote no file: the tools-missing line
+/// when the tools are not installed, else the sockets-blocked line when `sockets_blocked` (asked
+/// only then) says this environment cannot create a Unix socket. None when no .NET kind failed.
+fn dotnet_capture_environment_line(
+    dotnet_blocked: bool,
+    tools_found: bool,
+    sockets_blocked: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !dotnet_blocked {
+        return None;
+    }
+    if !tools_found {
+        return Some(dla_core::tool_failed::capture_tools_missing_line(
+            dla_core::tool_failed::DOTNET_DIAGNOSTICS,
+        ));
+    }
+    sockets_blocked().then(dla_core::tool_failed::capture_sockets_blocked_line)
 }
 
 fn ffi_site_json(f: &FfiSite) -> Value {
@@ -6087,6 +6131,48 @@ mod tests {
     use super::capture_env;
     use crate::harness::{build::PointInput, dumps::parse_record};
     use dla_core::harness::LINE_COUNTS_UNAVAILABLE;
+
+    #[test]
+    fn a_dotnet_capture_with_no_file_and_blocked_sockets_says_so() {
+        let line = super::dotnet_capture_environment_line(true, true, || true);
+        assert_eq!(
+            line,
+            Some(dla_core::tool_failed::capture_sockets_blocked_line())
+        );
+        assert!(line.unwrap().contains("allowAllUnixSockets"));
+    }
+
+    #[test]
+    fn a_dotnet_capture_with_working_sockets_gets_no_socket_line() {
+        assert_eq!(
+            super::dotnet_capture_environment_line(true, true, || false),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_tools_get_the_tools_line_and_never_the_socket_line() {
+        let line = super::dotnet_capture_environment_line(true, false, || panic!("not asked"));
+        assert_eq!(
+            line,
+            Some(dla_core::tool_failed::capture_tools_missing_line(
+                dla_core::tool_failed::DOTNET_DIAGNOSTICS
+            ))
+        );
+    }
+
+    #[test]
+    fn no_dotnet_kind_without_a_file_adds_no_line() {
+        let never = || panic!("not asked");
+        assert_eq!(
+            super::dotnet_capture_environment_line(false, true, never),
+            None
+        );
+        assert_eq!(
+            super::dotnet_capture_environment_line(false, false, never),
+            None
+        );
+    }
 
     #[test]
     fn the_in_run_dump_is_set_by_allocated_bytes_when_the_calibration_run_gave_them() {
@@ -7539,7 +7625,7 @@ mod tests {
             packages: None,
             source: None,
             raw_values: false,
-            tools_dir: None,
+            tools_dirs: Vec::new(),
             dotnet_runtime_major: None,
             lines: Vec::new(),
             _work_lock: None,

@@ -313,3 +313,22 @@ the time limit or ended by themselves; the item says which.
   not be taken"; the report prints it as a limitation.
 - `dla run abort --blocker tool` is not for this while other work can be measured. It names a
   harness that recorded a failure; a parked capture does not hold the run.
+
+## When the tools a capture needs could not be installed
+
+A `tool_failed` item whose text says that the capture of alloc,heap needs dotnet-diagnostics and that
+the install of dotnet-diagnostics failed in this run is parked without a capture run: a C# heap or
+allocation capture needs the tools that command installs, and its failure is in the coverage
+manifest as the row `dotnet-diagnostics` with a reason that starts `install failed: `.
+
+- Do not run `dla harness run --capture` for it. The tools are not there, so it writes no file.
+- `dla harness gen --next` is not refused with `capture-first` for it, and its open item can be left
+  unresolved with the remedy "the capture tools could not be installed". The report prints it under
+  `Not measured: the tools a capture needs could not be installed`.
+- The text carries the first line of the failure. A tools directory that cannot be written is the
+  usual one: set `DLA_TOOLS_DIR` to a writable directory or run `dla install` where the plugin data
+  directory can be written.
+- Running `dla install dotnet-diagnostics` again asks for the capture again as soon as it succeeds.
+- Before any install was tried, `capture-first` says `dla install dotnet-diagnostics, then` and the
+  capture command: install first. That holds after capture runs that wrote no file too, since the
+  tools were not there for them.

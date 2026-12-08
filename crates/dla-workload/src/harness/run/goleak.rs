@@ -295,6 +295,7 @@ pub(super) fn leak_pass(
         &notes,
         command_mode.then_some(n as f64),
         false,
+        &[],
     );
     for f in &mut files {
         f.label = main_label.clone();

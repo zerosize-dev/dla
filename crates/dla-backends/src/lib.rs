@@ -58,9 +58,9 @@ pub fn sweep(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
 /// CLI has already checked that).
 ///
 /// Requires consent tier 1 (`ctx.require_tier(1, ..)`). Self-contained analyzers go into
-/// `ctx.tools_dir()`; language tools go through the project's package manager into the
-/// tools directory; project files are never touched. On success the outcome's
-/// `summary` carries `{"backend", "version"}`. On failure the call returns a [`Refusal`]
+/// the tools directory (`ctx.tools_dirs().install`); language tools go through the project's
+/// package manager into the tools directory; project files are never touched. On success the
+/// outcome's `summary` carries `{"backend", "version"}`. On failure the call returns a [`Refusal`]
 /// with code `tool-failed` whose `fix` is the exact command for the user, and the
 /// backend stays `missing` in coverage.
 pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {

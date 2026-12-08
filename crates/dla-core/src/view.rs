@@ -234,8 +234,8 @@ pub enum BlockingKind {
     /// A finding a passed growth column points at (or a detector hit with a site) that no
     /// alloc-test or measurement decided.
     Growth,
-    /// A capture the tool failed at twice with the current driver: it is not asked for again,
-    /// and the run stays incomplete with it named.
+    /// A capture the tool failed at twice with the current driver, or whose tools could not be
+    /// installed: it is not asked for again, and the run stays incomplete with it named.
     ToolFailed,
 }
 

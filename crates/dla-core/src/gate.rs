@@ -190,7 +190,7 @@ pub fn actions(all: &[Missing]) -> Actions {
         "open_item" => 4,
         // Findings still to close come before the checklist and the other bookkeeping.
         "finding" => 5,
-        // What the tool failed at twice is not asked for: it comes after everything that can be
+        // What the tool failed at twice, or could not install tools for, is not asked for: it comes after everything that can be
         // done.
         TOOL_FAILED_KIND => 7,
         _ => 6,
@@ -1323,8 +1323,9 @@ pub const CAPTURE_KIND: &str = "measured_capture";
 /// capture.
 pub const RESIDUAL_CAPTURE_KIND: &str = "residual_capture";
 
-/// Kind of a capture item the tool failed at twice with the current driver (see
-/// [`crate::tool_failed`]): it stays in the final gate and is not asked for again.
+/// Kind of a capture item the tool failed at twice with the current driver, or whose tools could
+/// not be installed (see [`crate::tool_failed`]): it stays in the final gate and is not asked for
+/// again.
 pub const TOOL_FAILED_KIND: &str = "tool_failed";
 
 /// True for a runtime whose harness takes `--capture` (the agents of the JVM, Node, Go and
@@ -1389,9 +1390,12 @@ pub struct UncapturedResidual {
     /// What the time limit cut in the retention walk of the harness's record (see
     /// `Scan::walk_cut`): such a record is no capture of this growth.
     pub cut: Option<String>,
-    /// Set when the capture failed twice with the current driver: the item is parked and the
-    /// capture is not asked for again.
+    /// Set when the capture failed twice with the current driver, or its tools could not be
+    /// installed: the item is parked and the capture is not asked for again.
     pub parked: Option<crate::tool_failed::Failed>,
+    /// The backends the capture needs that are not installed (never tried, or a failed install
+    /// that left another one to try): `dla install` of each comes before the capture.
+    pub install_first: Vec<String>,
 }
 
 impl UncapturedResidual {
@@ -1442,6 +1446,16 @@ impl UncapturedResidual {
 
     /// The command that takes the capture; the `dla summarize` commands come from its output.
     pub fn fix(&self) -> String {
+        let install: String = self
+            .install_first
+            .iter()
+            .map(|b| format!("dla install {b}, then "))
+            .collect();
+        format!("{install}{}", self.capture_fix())
+    }
+
+    /// The capture command alone, without the installs that come before it.
+    fn capture_fix(&self) -> String {
         if self.blind.is_some() {
             return format!(
                 "dla harness run {} --mode {} --capture {} with a driver that takes the allocator shim's snapshot after its last unit (dla harness gen again for a harness made before it), then the `dla summarize` commands it prints; or, for a declared target of the harness, dla alloc-test {} --finding <F>",
@@ -1610,12 +1624,24 @@ pub fn uncaptured_residuals(view: &RunView) -> Vec<UncapturedResidual> {
                     .cloned(),
                 cut: scan.walk_cut.get(harness).cloned(),
                 parked: None,
+                install_first: Vec::new(),
             }),
         }
     }
     for u in &mut out {
         let kinds: Vec<&str> = u.capture_kinds().split(',').collect();
         u.parked = crate::tool_failed::capture_failure(run_dir, &u.harness, &u.mode, &kinds);
+        // Tools that could not be installed make the capture impossible, whatever runs were made:
+        // that cause is the one the item names.
+        let installs = crate::tool_failed::install_check(cov, u.runtime, &kinds);
+        if installs.parked.is_some() {
+            u.parked = installs.parked;
+        } else if !installs.to_install.is_empty() {
+            // Capture runs made before the tools were installed say nothing of the capture: the
+            // item asks for the install first, which the two-run text ("none to run") never does.
+            u.parked = None;
+        }
+        u.install_first = installs.to_install;
     }
     out
 }
@@ -1946,8 +1972,8 @@ pub fn measured_lead(view: &RunView) -> Vec<Missing> {
     lead_items(view).into_iter().map(|(_, m)| m).collect()
 }
 
-/// The capture items the tool failed at twice with the current driver, with their harness: they
-/// are in [`measured_lead`] as `tool_failed` items.
+/// The capture items the tool failed at twice with the current driver, or whose tools could not
+/// be installed, with their harness: they are in [`measured_lead`] as `tool_failed` items.
 pub fn parked_items(view: &RunView) -> Vec<(String, Missing)> {
     lead_items(view)
         .into_iter()
@@ -1956,8 +1982,11 @@ pub fn parked_items(view: &RunView) -> Vec<(String, Missing)> {
         .collect()
 }
 
-/// The fix of a parked item: there is nothing to run.
-const PARKED_FIX: &str = "none to run. A changed driver (shorter units, another hook), another mode or a new timeout_secs asks again.";
+/// True for a parked item whose capture tools could not be installed (its fix is the install,
+/// where another parked item has none to run).
+pub fn parked_for_install(m: &Missing) -> bool {
+    m.kind == TOOL_FAILED_KIND && m.fix.starts_with("dla install ")
+}
 
 /// [`measured_lead`] with the harness of each capture item.
 fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
@@ -2021,10 +2050,11 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
                 kind: TOOL_FAILED_KIND.to_owned(),
                 id: format!("{}:capture", series[0]),
                 description: format!(
-                    "{}. {growth} grew and was measured; who keeps it was not measured. It is not asked for again unless the driver, the mode or timeout_secs changes.",
-                    f.text(&h)
+                    "{}. {growth} grew and was measured; who keeps it was not measured. {}",
+                    f.text(&h),
+                    f.again()
                 ),
-                fix: PARKED_FIX.to_owned(),
+                fix: f.fix(),
             },
             None => Missing {
                 kind: CAPTURE_KIND.to_owned(),
@@ -2051,14 +2081,15 @@ fn lead_items(view: &RunView) -> Vec<(Option<String>, Missing)> {
                     kind: TOOL_FAILED_KIND.to_owned(),
                     id: format!("{}:residual-capture", u.harness),
                     description: format!(
-                        "{}. {} heap residual row{} of {} over the threshold ({}) stay unexplained: who keeps the growth was not measured. It is not asked for again unless the driver, the mode or timeout_secs changes.",
+                        "{}. {} heap residual row{} of {} over the threshold ({}) stay unexplained: who keeps the growth was not measured. {}",
                         f.text(&u.harness),
                         u.items.len(),
                         if u.items.len() == 1 { "" } else { "s" },
                         u.series.join(", "),
-                        u.items.join(", ")
+                        u.items.join(", "),
+                        f.again()
                     ),
-                    fix: PARKED_FIX.to_owned(),
+                    fix: f.fix(),
                 },
             ));
             continue;
@@ -5522,5 +5553,300 @@ mod env_shown_tests {
         attempt(dir.path(), "H2", AttemptOutcome::Ran);
         attempt(dir.path(), "H1", AttemptOutcome::Failed);
         assert!(env_shown(&v, &f1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod install_parked_tests {
+    use super::*;
+    use crate::{
+        Ledger,
+        coverage::{BackendCoverage, CoverageManifest, ResidualRow},
+        finding::Region,
+        runtime::Runtime,
+        series::{Axis, KeyMode, Point, SeriesFile, SeriesSource, SeriesSourceKind},
+    };
+
+    const INSTALL: &str = "dotnet-diagnostics";
+
+    /// A run with harness `H1` of `runtime` that measured the series `S1`, a heap residual row
+    /// over its threshold with the open item `O1`, and `row` as the coverage row of
+    /// `dotnet-diagnostics`.
+    fn residual_run(
+        runtime: Runtime,
+        row: Option<BackendCoverage>,
+    ) -> (tempfile::TempDir, RunView) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = SeriesSource::new(SeriesSourceKind::Harness);
+        source.harness = Some("H1".to_owned());
+        source.mode = Some(KeyMode::Fresh);
+        source.runtime = Some(runtime);
+        SeriesFile {
+            schema_version: 1,
+            id: "S1".into(),
+            source,
+            axis: Axis::Iteration,
+            warmup: 0,
+            columns: vec![],
+            points: (0..10_u32)
+                .map(|i| Point {
+                    x: 10_000.0 * f64::from(i) / 9.0,
+                    t_ms: 100 * u64::from(i),
+                    values: vec![],
+                })
+                .collect(),
+            events: vec![],
+            limitations: vec![],
+        }
+        .save(dir.path())
+        .unwrap();
+        let mut ledger = Ledger::create(dir.path()).unwrap();
+        ledger
+            .open_item_add(
+                "residual growth in heap is not explained by findings",
+                None,
+                "dla gap",
+            )
+            .unwrap();
+        let mut cov = CoverageManifest::new(None);
+        cov.set_residual(vec![ResidualRow {
+            series: Some("S1".into()),
+            region: Region::Heap,
+            total_slope: 9.0,
+            attributed_slope: 0.0,
+            residual: 9.0,
+            unit: "bytes/n".into(),
+            threshold: 2.0,
+            open_item: Some("O1".parse().unwrap()),
+            listed: None,
+        }]);
+        if let Some(row) = row {
+            cov.set_backend(Runtime::Dotnet.as_str(), INSTALL, row);
+        }
+        let state =
+            crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc()).unwrap();
+        let mut view = RunView::new(state, ledger, Some(cov));
+        view.run_dir = Some(dir.path().to_path_buf());
+        view.series_ids = vec!["S1".to_owned()];
+        view.harness_series.insert("S1".to_owned());
+        view.series_harness.insert("S1".to_owned(), "H1".to_owned());
+        (dir, view)
+    }
+
+    fn failed() -> BackendCoverage {
+        BackendCoverage::install_failed(
+            "cannot lock the tools directory: /x/tools: Read-only file system (os error 30)",
+            "dla install dotnet-diagnostics",
+        )
+    }
+
+    fn final_items(v: &RunView, kind: &str) -> Vec<Missing> {
+        missing(v, GateTarget::Final, None)
+            .into_iter()
+            .filter(|m| m.kind == kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_install_of_the_capture_tools_parks_the_residual_without_a_capture_run() {
+        let (_d, v) = residual_run(Runtime::Dotnet, Some(failed()));
+        let u = uncaptured_residuals(&v);
+        assert_eq!(u.len(), 1, "{u:?}");
+        let parked = u[0].parked.as_ref().expect("parked");
+        assert_eq!(parked.runs, 0);
+        assert_eq!(parked.install.as_ref().unwrap().backend, INSTALL);
+        // The final gate lists it as a parked item, not as a capture to take.
+        assert!(final_items(&v, RESIDUAL_CAPTURE_KIND).is_empty());
+        let items = final_items(&v, TOOL_FAILED_KIND);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].id, "H1:residual-capture");
+        let said = &items[0].description;
+        assert!(
+            said.starts_with(
+                "the capture of alloc,heap needs dotnet-diagnostics, and `dla install dotnet-diagnostics` failed in this run: cannot lock the tools directory"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("Read-only file system"), "{said}");
+        assert!(
+            said.ends_with(
+                "It is not asked for again until `dla install dotnet-diagnostics` succeeds."
+            ),
+            "{said}"
+        );
+        assert!(
+            items[0].fix.starts_with("dla install dotnet-diagnostics;"),
+            "{}",
+            items[0].fix
+        );
+        assert!(parked_for_install(&items[0]));
+        // The run status names it and reads incomplete; the abort note says what it is.
+        let s = crate::view::status(&v);
+        assert!(
+            s.blocking
+                .iter()
+                .any(|b| b.kind == BlockingKind::ToolFailed && b.id == "H1:residual-capture"),
+            "{:?}",
+            s.blocking
+        );
+        assert!(!s.complete);
+        assert_eq!(parked_items(&v).len(), 1);
+    }
+
+    #[test]
+    fn a_later_successful_install_makes_the_capture_live_again() {
+        let (_d, mut v) = residual_run(Runtime::Dotnet, Some(failed()));
+        assert_eq!(parked_items(&v).len(), 1);
+        // `dla install` replaces the row of the backend with `ran`.
+        v.coverage.as_mut().unwrap().set_backend(
+            "dotnet",
+            INSTALL,
+            BackendCoverage::ran(Some("10.0".into()), 0),
+        );
+        assert!(parked_items(&v).is_empty());
+        let u = uncaptured_residuals(&v);
+        assert!(u[0].parked.is_none());
+        assert!(u[0].install_first.is_empty());
+        let items = final_items(&v, RESIDUAL_CAPTURE_KIND);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0]
+                .fix
+                .starts_with("dla harness run H1 --mode fresh --capture alloc,heap"),
+            "{}",
+            items[0].fix
+        );
+    }
+
+    #[test]
+    fn a_backend_that_was_never_installed_does_not_park_and_the_fix_installs_first() {
+        let missing_row = BackendCoverage::missing(
+            "not installed: dotnet-gcdump, dotnet-dump",
+            "dla install dotnet-diagnostics",
+        );
+        let (_d, v) = residual_run(Runtime::Dotnet, Some(missing_row));
+        assert!(parked_items(&v).is_empty());
+        let u = uncaptured_residuals(&v);
+        assert!(u[0].parked.is_none());
+        assert_eq!(u[0].install_first, [INSTALL]);
+        let want = "dla install dotnet-diagnostics, then dla harness run H1 --mode fresh --capture alloc,heap, then the `dla summarize` commands it prints";
+        assert_eq!(u[0].fix(), want);
+        let items = final_items(&v, RESIDUAL_CAPTURE_KIND);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].fix, want);
+    }
+
+    /// Two capture runs of `H1` with its current driver that wrote no file.
+    fn two_capture_runs_without_a_file(dir: &std::path::Path) {
+        let h = dir.join("harness/H1");
+        std::fs::create_dir_all(h.join("driver")).unwrap();
+        std::fs::write(h.join("driver/driver.cs"), "class D {}").unwrap();
+        std::fs::write(h.join("harness.json"), "{\"timeout_secs\": 600}").unwrap();
+        let digest = crate::harness::driver_digest(dir, "H1");
+        for n in [1, 2] {
+            let doc = serde_json::json!({
+                "series": [format!("S{n}")],
+                "driver_digest": digest,
+                "limitations": [
+                    crate::tool_failed::capture_no_file_line("alloc"),
+                    crate::tool_failed::capture_no_file_line("heap"),
+                ],
+                "captures": [],
+                "exits": [{"label": "p1-fresh", "code": 0}],
+                "hung_at_exit": [],
+                "mode": "driver",
+                "modes": ["fresh"],
+                "partial": [],
+                "timeout_secs": 600,
+                "timeout_override": false,
+            });
+            std::fs::write(h.join(format!("run-S{n}.json")), doc.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_capture_runs_before_any_install_ask_for_the_install_and_do_not_park() {
+        let missing_row = BackendCoverage::missing(
+            "not installed: dotnet-gcdump, dotnet-dump",
+            "dla install dotnet-diagnostics",
+        );
+        let (dir, mut v) = residual_run(Runtime::Dotnet, Some(missing_row));
+        two_capture_runs_without_a_file(dir.path());
+        // The two runs wrote no file, but the tools were never there: the two-run text would say
+        // "none to run" and never name the install.
+        let u = uncaptured_residuals(&v);
+        assert!(u[0].parked.is_none(), "{:?}", u[0].parked);
+        assert!(
+            u[0].fix()
+                .starts_with("dla install dotnet-diagnostics, then ")
+        );
+        assert!(parked_items(&v).is_empty());
+        // The install fails: parked for that cause.
+        v.coverage
+            .as_mut()
+            .unwrap()
+            .set_backend("dotnet", INSTALL, failed());
+        let parked = uncaptured_residuals(&v)[0].parked.clone().expect("parked");
+        assert!(parked.install.is_some());
+        assert_eq!(parked_items(&v).len(), 1);
+    }
+
+    #[test]
+    fn a_manifest_with_no_row_for_the_backend_keeps_the_capture_command_as_it_was() {
+        let (_d, v) = residual_run(Runtime::Dotnet, None);
+        let u = uncaptured_residuals(&v);
+        assert!(u[0].parked.is_none());
+        assert!(u[0].install_first.is_empty());
+        assert!(
+            u[0].fix()
+                .starts_with("dla harness run H1 --mode fresh --capture alloc,heap")
+        );
+    }
+
+    #[test]
+    fn the_evidence_refusal_says_the_capture_tools_could_not_be_installed() {
+        let (dir, v) = residual_run(Runtime::Dotnet, Some(failed()));
+        let h = dir.path().join("harness/H1");
+        std::fs::create_dir_all(&h).unwrap();
+        std::fs::write(h.join("harness.json"), "{\"timeout_secs\": 600}").unwrap();
+        crate::harness::HarnessAttempt {
+            harness: "H1".into(),
+            started_at: crate::harness::HarnessAttempt::now(),
+            finished_at: crate::harness::HarnessAttempt::now(),
+            outcome: crate::harness::AttemptOutcome::Ran,
+            reason: None,
+            message: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        let open = crate::abort_rule::OpenWork {
+            left: 100,
+            total: 180,
+            queues: vec!["a queue".into()],
+            growths: Vec::new(),
+            first: "dla harness gen --lang dotnet --driver --next".into(),
+        };
+        let (message, _) =
+            crate::abort_rule::check_evidence(&v, dir.path(), "tool", Some("H1"), &open)
+                .unwrap_err();
+        assert!(
+            message.contains(
+                "H1:residual-capture has no capture tools: their install failed. It is left open and does not hold the run, but it is no reason to end it: dla harness gen --lang dotnet --driver --next can still be measured"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("in two runs"), "{message}");
+    }
+
+    #[test]
+    fn a_failed_install_parks_no_capture_of_a_runtime_that_needs_no_installed_tool() {
+        // A Python harness runs the agent that ships with DLA: a row of another runtime's
+        // backend is none of its business.
+        let (_d, v) = residual_run(Runtime::Python, Some(failed()));
+        let u = uncaptured_residuals(&v);
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert!(u[0].parked.is_none());
+        assert!(u[0].install_first.is_empty());
+        assert!(parked_items(&v).is_empty());
     }
 }

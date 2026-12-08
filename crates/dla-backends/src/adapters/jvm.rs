@@ -629,7 +629,7 @@ pub fn kotlin_classpath(
     home: Option<&Path>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
     let mut all: Vec<PathBuf> = project_jars.to_vec();
-    if let Some(t) = &env.tools_dir {
+    for t in &env.tools_dirs {
         jars_under(&t.join("jars/kotlin-cp"), 0, &mut all);
     }
     if let Some(h) = home {

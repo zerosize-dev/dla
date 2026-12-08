@@ -1,5 +1,7 @@
-//! `dla install <backend>`: one recipe per backend, everything under
-//! `$DLA_DATA_DIR/tools`, never into the project.
+//! `dla install <backend>`: one recipe per backend, everything under the tools directory
+//! (`$DLA_DATA_DIR/tools`, `$DLA_TOOLS_DIR`, or `<project>/.dla/tools` when the plugin data
+//! directory is not writable; see `dla_core::paths::resolve_tools_dirs`), never into the
+//! project's own files.
 //!
 //! A recipe is a list of [`Step`]s plus a way to read the installed version. The same
 //! list produces the command printed to the user when a step fails, so the fix is
@@ -432,6 +434,7 @@ pub fn recipe(backend: &str, tools: &Path, p: Platform) -> Result<Recipe, String
                 Run::new("dotnet", &["build", "-c", "Release", "-o"])
                     .arg(helper.to_string_lossy())
                     .arg(src.join("DlaDotnetTools.csproj").to_string_lossy())
+                    .arg(dla_core::runtime::DOTNET_NO_GIT_QUERIES)
                     .env("MSBUILDDISABLENODEREUSE", "1"),
             )));
             r(
@@ -743,29 +746,98 @@ fn failure(rec: &Recipe, why: &str) -> Refusal {
     )
 }
 
-/// Marks the backend `missing` (with the hint) for every runtime it serves, unless a
-/// sweep already ran it.
-fn keep_missing(ctx: &ToolCtx, backend: &str, reason: &str) -> Result<(), Refusal> {
-    let Some(b) = registry::backend(backend) else {
-        return Ok(());
-    };
+/// The coverage rows a backend of `dla install` is recorded in: the workers (by runtime name)
+/// and the row name. The static analyzers are in the registry; the .NET diagnostic tools and the
+/// Go toolchain are not, and each has one row.
+fn coverage_rows(backend: &str) -> Option<(Vec<&'static str>, &str)> {
+    if backend == DOTNET_DIAGNOSTICS_BACKEND {
+        return Some((vec![dla_core::runtime::Runtime::Dotnet.as_str()], backend));
+    }
+    if backend == GO_TOOLCHAIN_BACKEND {
+        return Some((
+            vec![dla_core::runtime::Runtime::Go.as_str()],
+            "goroutineleak",
+        ));
+    }
+    let b = registry::backend(backend)?;
     // Sonar is a server-only row (`blocked`, no install hint); an install attempt that
     // cannot lead to a run must not turn it into a gap with a hint.
     if backend == "sonar" {
-        return Ok(());
+        return None;
     }
+    let workers = b
+        .runtimes
+        .iter()
+        .filter(|rt| **rt != dla_core::runtime::Runtime::Native)
+        .map(|rt| rt.as_str())
+        .collect();
+    Some((workers, backend))
+}
+
+/// How long the recorded reason of a failed install may be.
+const REASON_CHARS: usize = 200;
+
+/// The first line of `why` as the coverage row keeps it: without the `could not install <backend>:`
+/// lead the gate text says again, and cut at a word boundary with `...` when it is long.
+fn failure_reason(backend: &str, why: &str) -> String {
+    let line = why.lines().next().unwrap_or("").trim();
+    let line = line
+        .strip_prefix(&format!("could not install {backend}: "))
+        .unwrap_or(line);
+    if line.chars().count() <= REASON_CHARS {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(REASON_CHARS).collect();
+    // Keep whole words: drop the partial one unless the cut fell on a space.
+    let kept = match (cut.rfind(' '), line[cut.len()..].starts_with(' ')) {
+        (Some(i), false) => &cut[..i],
+        _ => cut.as_str(),
+    };
+    format!("{}...", kept.trim_end())
+}
+
+/// Marks the backend `missing` for every runtime it serves, unless a sweep already ran it. The
+/// reason starts with `install failed: ` (the first line of `why`), which is how the gate knows a
+/// capture that needs the backend cannot be made until `dla install` succeeds.
+fn keep_missing(ctx: &ToolCtx, backend: &str, why: &str) -> Result<(), Refusal> {
+    let Some((workers, row)) = coverage_rows(backend) else {
+        return Ok(());
+    };
+    let first = failure_reason(backend, why);
     CoverageManifest::update(&ctx.run_dir, |m| {
-        for rt in b.runtimes {
-            let worker = m.worker_mut(rt.as_str());
+        for key in workers {
+            let worker = m.worker_mut(key);
             let ran = worker
                 .backends
-                .get(backend)
+                .get(row)
                 .is_some_and(|c| c.status == BackendStatus::Ran);
-            if !ran && *rt != dla_core::runtime::Runtime::Native {
+            if !ran {
                 worker.backends.insert(
-                    backend.to_owned(),
-                    BackendCoverage::missing(reason, registry::install_hint(backend)),
+                    row.to_owned(),
+                    BackendCoverage::install_failed(&first, registry::install_hint(backend)),
                 );
+            }
+        }
+    })
+    .map_err(|e| e.to_refusal())?;
+    Ok(())
+}
+
+/// Replaces the `install failed` rows of the backend with `ran` once an install succeeded; a row
+/// of any other kind is left to the probe and the sweep.
+fn keep_installed(ctx: &ToolCtx, backend: &str, version: &str) -> Result<(), Refusal> {
+    let Some((workers, row)) = coverage_rows(backend) else {
+        return Ok(());
+    };
+    CoverageManifest::update(&ctx.run_dir, |m| {
+        for key in workers {
+            let failed = m
+                .workers
+                .get(key)
+                .and_then(|w| w.backends.get(row))
+                .is_some_and(|c| c.install_failure().is_some());
+            if failed {
+                m.set_backend(key, row, BackendCoverage::ran(Some(version.to_owned()), 0));
             }
         }
     })
@@ -823,8 +895,9 @@ pub fn execute(ctx: &ToolCtx, rec: &Recipe, env: &ToolEnv) -> Result<String, Ref
             }
         }
     }
-    // The tools directory changed: look again.
-    let env = ToolEnv::from_process(env.tools_dir.clone());
+    // The tools directory changed: look again, in the install directory (the first entry)
+    // only, so a copy of the tool in another tools directory cannot vouch for this install.
+    let env = ToolEnv::from_process(env.tools_dirs.iter().take(1).cloned().collect());
     read_version(&rec.probe, &env)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| failure(rec, "the installed tool was not found afterwards"))
@@ -842,7 +915,7 @@ fn lock_tools(tools: &Path) -> Result<fs::File, Refusal> {
             codes::TOOL_FAILED,
             format!("cannot lock the tools directory: {why}"),
             "an exclusive lock on the tools directory",
-            "check that the tools directory is writable, then run `dla install` again",
+            "check that the tools directory is writable or set DLA_TOOLS_DIR to a writable directory, then run `dla install` again",
         )
     };
     fs::create_dir_all(tools).map_err(|e| fail(format!("{}: {e}", tools.display())))?;
@@ -861,21 +934,30 @@ fn lock_tools(tools: &Path) -> Result<fs::File, Refusal> {
 /// Installs one backend.
 pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
     ctx.require_tier(1, "dla install")?;
-    let Some(tools) = ctx.tools_dir() else {
+    let dirs = ctx.tools_dirs();
+    let Some(tools) = dirs.install.clone() else {
+        let why = "DLA_DATA_DIR is not set, so there is no tools directory to install into";
+        keep_missing(ctx, backend, why)?;
         return Err(Refusal::new(
             codes::NO_DATA_DIR,
-            "DLA_DATA_DIR is not set, so there is no tools directory to install into",
+            why,
             "the plugin data directory (DLA_DATA_DIR)",
             "run through bin/dla, or export DLA_DATA_DIR=<writable directory>",
         ));
     };
-    // Held until this function returns.
-    let _lock = lock_tools(&tools)?;
+    // Held until this function returns. A directory that cannot be locked is a failed install
+    // like any other: the run records it, so a capture that needs the tool is not asked for again.
+    let _lock = match lock_tools(&tools) {
+        Ok(l) => l,
+        Err(e) => {
+            keep_missing(ctx, backend, &e.message)?;
+            return Err(e);
+        }
+    };
     let rec = match recipe(backend, &tools, Platform::current()) {
         Ok(r) => r,
         Err(why) => {
-            let first: String = why.chars().take(200).collect();
-            keep_missing(ctx, backend, &first)?;
+            keep_missing(ctx, backend, &why)?;
             return Err(Refusal::new(
                 codes::TOOL_FAILED,
                 format!("cannot install {backend}: {why}"),
@@ -884,7 +966,13 @@ pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
             ));
         }
     };
-    let env = ToolEnv::from_process(Some(tools.clone()));
+    let env = ToolEnv::from_process(dirs.search.clone());
+    let with_note = |mut summary: serde_json::Value| {
+        if let Some(note) = &dirs.note {
+            summary["tools_dir_note"] = json!(note);
+        }
+        summary
+    };
     match execute(ctx, &rec, &env) {
         Ok(version) if backend == GO_TOOLCHAIN_BACKEND => {
             // The goroutineleak profile is now available through the cached toolchain.
@@ -901,13 +989,13 @@ pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
                 candidates: 0,
                 skipped_duplicates: 0,
                 artifacts: Vec::new(),
-                summary: json!({
+                summary: with_note(json!({
                     "backend": backend,
                     "version": version,
                     "tools_dir": dla_core::paths::to_slash(&tools),
                     "toolchain": pins::GO_TOOLCHAIN,
                     "note": "stored in the Go module cache (GOMODCACHE), outside the project; dla harness run uses it for the goroutineleak pass",
-                }),
+                })),
             })
         }
         Ok(version) if backend == DOTNET_DIAGNOSTICS_BACKEND => {
@@ -924,7 +1012,7 @@ pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
                 candidates: 0,
                 skipped_duplicates: 0,
                 artifacts: Vec::new(),
-                summary: json!({
+                summary: with_note(json!({
                     "backend": backend,
                     "version": version,
                     "tools_dir": dla_core::paths::to_slash(&tools),
@@ -933,30 +1021,25 @@ pub fn install(ctx: &ToolCtx, backend: &str) -> Result<StageOutcome, Refusal> {
                         &tools.join("dotnet").join("helper").join("DlaDotnetTools.dll")
                     ),
                     "note": "dla attach dotnet and dla harness run --capture heap use these tools; the helper reads the dumps and traces",
-                }),
+                })),
             })
         }
-        Ok(version) => Ok(StageOutcome {
-            evidence: Vec::new(),
-            candidates: 0,
-            skipped_duplicates: 0,
-            artifacts: Vec::new(),
-            summary: json!({
-                "backend": backend,
-                "version": version,
-                "tools_dir": dla_core::paths::to_slash(&tools),
-            }),
-        }),
+        Ok(version) => {
+            keep_installed(ctx, backend, &version)?;
+            Ok(StageOutcome {
+                evidence: Vec::new(),
+                candidates: 0,
+                skipped_duplicates: 0,
+                artifacts: Vec::new(),
+                summary: with_note(json!({
+                    "backend": backend,
+                    "version": version,
+                    "tools_dir": dla_core::paths::to_slash(&tools),
+                })),
+            })
+        }
         Err(e) => {
-            let first: String = e
-                .message
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect();
-            keep_missing(ctx, backend, &format!("install failed: {first}"))?;
+            keep_missing(ctx, backend, &e.message)?;
             Err(e)
         }
     }
@@ -1213,6 +1296,14 @@ mod tests {
         assert_eq!(&build.args[..4], ["build", "-c", "Release", "-o"]);
         assert_eq!(build.args[4], under_tools("dotnet/helper"));
         assert!(build.args[5].ends_with("DlaDotnetTools.csproj"));
+        assert!(
+            build
+                .args
+                .iter()
+                .any(|a| a == dla_core::runtime::DOTNET_NO_GIT_QUERIES),
+            "{:?}",
+            build.args
+        );
         // Every embedded helper source is written before the build, and none is empty.
         let writes: Vec<_> = r
             .steps
@@ -1370,5 +1461,154 @@ mod tests {
             m.workers["jvm"].backends["spotbugs"].status,
             BackendStatus::Missing
         );
+    }
+
+    fn ctx_in(d: &Path) -> ToolCtx {
+        ToolCtx {
+            project: d.to_path_buf(),
+            run_dir: d.to_path_buf(),
+            run_id: "r1".into(),
+            source_commit: "c".into(),
+            data_flag: None,
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_install_of_the_dotnet_tools_is_recorded_with_the_first_line_of_the_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(d.path());
+        keep_missing(
+            &ctx,
+            DOTNET_DIAGNOSTICS_BACKEND,
+            "cannot lock the tools directory: /x: Read-only file system (os error 30)\nsecond line",
+        )
+        .unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        let row = &m.workers["dotnet"].backends[DOTNET_DIAGNOSTICS_BACKEND];
+        assert_eq!(row.status, BackendStatus::Missing, "{row:?}");
+        assert_eq!(
+            row.install_failure(),
+            Some("cannot lock the tools directory: /x: Read-only file system (os error 30)")
+        );
+        assert!(
+            row.install_hint
+                .as_deref()
+                .unwrap()
+                .starts_with("dla install dotnet-diagnostics")
+        );
+        // The Go toolchain has one row, `goroutineleak`.
+        keep_missing(&ctx, GO_TOOLCHAIN_BACKEND, "no go command").unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        assert_eq!(
+            m.workers["go"].backends["goroutineleak"].install_failure(),
+            Some("no go command")
+        );
+    }
+
+    #[test]
+    fn the_recorded_reason_drops_the_install_lead_and_is_cut_at_a_word_with_an_ellipsis() {
+        let b = DOTNET_DIAGNOSTICS_BACKEND;
+        assert_eq!(
+            failure_reason(
+                b,
+                &format!("could not install {b}: `dotnet tool install` exited with 1")
+            ),
+            "`dotnet tool install` exited with 1"
+        );
+        let long = format!(
+            "Unable to load the service index for source https://api.nuget.org/v3/index.json. {}",
+            "word ".repeat(60)
+        );
+        let got = failure_reason(b, &long);
+        assert!(got.ends_with("..."), "{got}");
+        assert!(got.chars().count() <= REASON_CHARS + 3, "{got}");
+        assert!(got.trim_end_matches("...").ends_with("word"), "{got}");
+        // A cut that falls on a space keeps the word before it whole.
+        let on_space = format!("{} tail words", "x".repeat(REASON_CHARS - 1));
+        assert_eq!(
+            failure_reason(b, &on_space),
+            format!("{}...", "x".repeat(REASON_CHARS - 1))
+        );
+    }
+
+    #[test]
+    fn a_later_successful_install_replaces_the_failed_row_and_a_ran_row_is_never_downgraded() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(d.path());
+        keep_missing(&ctx, "ruff", "pip failed").unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        assert_eq!(
+            m.workers["python"].backends["ruff"].install_failure(),
+            Some("pip failed")
+        );
+        keep_installed(&ctx, "ruff", "0.9.0").unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        let row = &m.workers["python"].backends["ruff"];
+        assert_eq!(row.status, BackendStatus::Ran, "{row:?}");
+        assert_eq!(row.version.as_deref(), Some("0.9.0"));
+        // A failure after that does not turn a ran row into a gap.
+        keep_missing(&ctx, "ruff", "pip failed again").unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        assert_eq!(
+            m.workers["python"].backends["ruff"].status,
+            BackendStatus::Ran
+        );
+        // A row the probe wrote (not installed, no install tried) is left to the probe.
+        CoverageManifest::update(&ctx.run_dir, |m| {
+            m.set_backend(
+                "python",
+                "pylint",
+                BackendCoverage::missing("not found on PATH", "dla install pylint"),
+            );
+        })
+        .unwrap();
+        keep_installed(&ctx, "pylint", "3.0").unwrap();
+        let m = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
+        assert_eq!(
+            m.workers["python"].backends["pylint"].status,
+            BackendStatus::Missing
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_after_an_install_looks_only_in_the_install_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            project: d.path().to_path_buf(),
+            run_dir: d.path().to_path_buf(),
+            run_id: "r1".into(),
+            source_commit: "c".into(),
+            data_flag: None,
+            worker: None,
+        };
+        let install = d.path().join("proj/.dla/tools");
+        let other = d.path().join("data/tools");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        let old = other.join("bin/faketool");
+        fs::write(&old, "#!/bin/sh\necho 'faketool 1.0'\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        let rec = Recipe {
+            backend: "faketool".into(),
+            requires: Vec::new(),
+            steps: vec![Step::MkDir(install.join("bin"))],
+            probe: Probe::Program(PathBuf::from("faketool"), vec!["--version".into()]),
+            advice: String::new(),
+        };
+        let env = ToolEnv {
+            tools_dirs: vec![install.clone(), other.clone()],
+            path: Vec::new(),
+            vars: Default::default(),
+        };
+        // The copy in the other directory does not vouch for an install that wrote nothing.
+        let e = execute(&ctx, &rec, &env).unwrap_err();
+        assert!(e.message.contains("not found afterwards"), "{}", e.message);
+        // Once the tool is in the install directory the install succeeds.
+        let new = install.join("bin/faketool");
+        fs::write(&new, "#!/bin/sh\necho 'faketool 2.0'\n").unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(execute(&ctx, &rec, &env).unwrap(), "2.0");
     }
 }

@@ -80,7 +80,7 @@ fn probe_writes_report_evidence_and_coverage_with_missing_hints() {
         ],
     );
     let (_e, pv) = empty_dirs();
-    let out = run_with(&ctx, &ProbeOptions::default(), None, Some(&pv)).unwrap();
+    let out = run_with(&ctx, &ProbeOptions::default(), &[], Some(&pv)).unwrap();
     assert_eq!(out.candidates, 0);
     assert_eq!(out.evidence.len(), 1);
 
@@ -124,7 +124,7 @@ fn a_tool_in_the_tools_dir_is_recorded_as_available_with_its_version() {
     run_with(
         &ctx,
         &ProbeOptions::default(),
-        Some(tools.path()),
+        &[tools.path().to_path_buf()],
         Some(&pv),
     )
     .unwrap();
@@ -154,7 +154,7 @@ fn probe_does_not_downgrade_coverage_a_sweep_already_wrote() {
     })
     .unwrap();
     let (_e, pv) = empty_dirs();
-    run_with(&ctx, &ProbeOptions::default(), None, Some(&pv)).unwrap();
+    run_with(&ctx, &ProbeOptions::default(), &[], Some(&pv)).unwrap();
     let cov = CoverageManifest::load(&ctx.run_dir).unwrap().unwrap();
     assert_eq!(cov.workers["go"].backends["staticcheck"].enumerated, 7);
     assert_eq!(
@@ -180,7 +180,7 @@ fn build_runs_with_consent_and_records_failure() {
         build: true,
         ..ProbeOptions::default()
     };
-    let out = run_with(&ctx, &opts, None, Some(&pv)).unwrap();
+    let out = run_with(&ctx, &opts, &[], Some(&pv)).unwrap();
     assert_eq!(out.summary["builds"]["jvm"], "failed");
     let rep = load_report(&ctx.run_dir).unwrap();
     assert!(build_failed(&rep, Runtime::Jvm));
@@ -213,7 +213,7 @@ fn the_evidence_result_stays_within_the_size_limit_for_a_large_project() {
         ],
     );
     let (_e, pv) = empty_dirs();
-    run_with(&ctx, &ProbeOptions::default(), None, Some(&pv)).unwrap();
+    run_with(&ctx, &ProbeOptions::default(), &[], Some(&pv)).unwrap();
     assert_eq!(ctx.ledger().unwrap().evidence().count(), 1);
 }
 
@@ -221,7 +221,7 @@ fn the_evidence_result_stays_within_the_size_limit_for_a_large_project() {
 fn an_empty_project_probes_cleanly() {
     let (_d, ctx) = setup(None, &[("README", "hi")]);
     let (_e, pv) = empty_dirs();
-    let out = run_with(&ctx, &ProbeOptions::default(), None, Some(&pv)).unwrap();
+    let out = run_with(&ctx, &ProbeOptions::default(), &[], Some(&pv)).unwrap();
     assert_eq!(out.summary["runtimes"], serde_json::json!([]));
 }
 
@@ -233,7 +233,7 @@ fn a_worker_probes_only_its_runtime_into_its_own_file() {
     );
     let (_e, pv) = empty_dirs();
     // The core's run-level probe.
-    run_with(&ctx, &ProbeOptions::default(), None, Some(&pv)).unwrap();
+    run_with(&ctx, &ProbeOptions::default(), &[], Some(&pv)).unwrap();
     let core = fs::read(report_path(&ctx.run_dir)).unwrap();
 
     ctx.worker = Some("go".into());
@@ -241,7 +241,7 @@ fn a_worker_probes_only_its_runtime_into_its_own_file() {
         runtime: Some(Runtime::Go),
         ..ProbeOptions::default()
     };
-    let out = run_with(&ctx, &opts, None, Some(&pv)).unwrap();
+    let out = run_with(&ctx, &opts, &[], Some(&pv)).unwrap();
     assert_eq!(out.artifacts, [".dla/r1/probe/go.json"]);
     assert_eq!(fs::read(report_path(&ctx.run_dir)).unwrap(), core);
     let own: ProbeReport =

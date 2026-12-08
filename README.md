@@ -122,8 +122,11 @@ as the runs above, the budget DLA sets by itself (3 hours for this project) and 
   configuration directory, which holds it, read-only to them, even when the sandbox settings allow
   writes to a folder inside it. So `dla install dotnet-diagnostics` failed and no heap capture
   could be taken, and DLA then refused new drivers until a capture explained an unattributed heap
-  growth. Both are defects of DLA, open in this release: with the sandbox on, `dla install` has
-  nowhere to install, and one failed install stops the rest of the run.
+  growth. The sandbox also made DLA's own .NET builds fail, because the .NET SDK reads a git file
+  that the sandbox blocks; the model found this and turned off the SDK's git queries for the rest of
+  the run. All three are defects of DLA, and all three are fixed in 1.0.0-rc.3. In a sandboxed
+  session, `dla install` puts its tools in `<project>/.dla/tools`. A capture whose tools could not be
+  installed no longer holds the run. DLA's .NET builds no longer query git.
 
 One run is one sample: it shows that the C# path works end to end on a real project, not a find
 rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
@@ -209,6 +212,14 @@ Seeing raw values in summaries is a separate consent (`--raw-values`). The detai
 effects statement `dla sample --pid` prints before it starts, are in
 [safety-and-effects.md](skills/detect-leak-anywhere/references/safety-and-effects.md).
 
+In a sandboxed Claude Code session on Linux or WSL2, a .NET capture of a harness writes no file.
+The .NET diagnostic tools reach the process over a Unix socket, and the sandbox blocks Unix sockets.
+The run record then says so. Setting `sandbox.network.allowAllUnixSockets` to `true` in Claude
+Code's settings lets the capture work. It also lets every sandboxed command connect to any Unix
+socket, which weakens the sandbox, so the choice is yours. Without it, the capture is parked after
+two runs that write no file, and the run goes on. This was checked with a heap capture on Linux;
+macOS was not checked.
+
 `dla harness gen` never edits project source: it writes a scratch copy of the project and the
 harness (manifest, probes, agent files, generated driver) under `.dla/<run>/harness/H<n>/`, and
 `dla harness run` writes the logs, raw agent output and series there and under
@@ -255,9 +266,14 @@ backend is built into the binary: Rust rules over tree-sitter syntax trees, with
 `dla install <backend>` has one recipe per backend. Self-contained analyzers go into the plugin data
 directory (`<data>/tools`), language tools go through the project's own package manager, and nothing
 is ever written into project source. Run it for the backends `dla probe` reports as missing, after
-tier-1 consent. GitHub release downloads and Docker are not assumed: a recipe that cannot run in
-your environment prints the exact manual command and the backend stays `missing` in
-`coverage.json`, with the install hint.
+tier-1 consent. A sandboxed Claude Code session keeps the plugin data directory read-only, so there
+`dla install` puts the tools in `<project>/.dla/tools` instead (the summary says so in
+`tools_dir_note`); they serve only that project. `DLA_TOOLS_DIR=<dir>` names the install directory
+and wins over both (a relative path is taken against the working directory). Every command that
+looks for installed tools searches the install directory first and the other one after it when it
+exists. GitHub release downloads and Docker are not assumed: a recipe that cannot run in your
+environment prints the exact manual command and the backend stays `missing` in `coverage.json`,
+with the install hint.
 
 CodeQL and Sonar notes: CodeQL needs its query bundle, a large download that must be extracted
 locally; when that is not possible the backend stays a recorded gap. Sonar needs a running server,

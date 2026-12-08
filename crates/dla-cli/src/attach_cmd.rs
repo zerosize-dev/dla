@@ -181,7 +181,7 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: AttachArgs) -> 
         duration,
         out_name: a.out.clone(),
         dump_root: dump_root.clone(),
-        tool_dirs: tc.tools_dir().into_iter().collect(),
+        tool_dirs: tc.tools_search(),
     };
     let plan = match attach::plan(&req) {
         Ok(p) => p,

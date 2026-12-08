@@ -320,7 +320,7 @@ fn write_raw(path: &Path, doc: &Value) -> Result<(), Refusal> {
 /// Runs every backend named by the detector table of `lang` (plus the built-in `dla`
 /// rules) and records evidence, candidates and coverage.
 pub fn sweep(ctx: &ToolCtx, lang: Runtime) -> Result<StageOutcome, Refusal> {
-    let env = ToolEnv::from_process(ctx.tools_dir());
+    let env = ToolEnv::from_process(ctx.tools_search());
     sweep_with(ctx, lang, &env)
 }
 

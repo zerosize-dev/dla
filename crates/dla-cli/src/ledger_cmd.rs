@@ -1465,8 +1465,8 @@ fn refuse_uncaptured_residual(ctx: &Ctx, id: &OpenItemId) -> Res<()> {
     if view.state.status == dla_core::state::RunStatus::Aborted {
         return Ok(());
     }
-    // A capture the tool failed at twice with the current driver is not asked for again: the
-    // item can be left unresolved, and the report prints it as not measured.
+    // A capture the tool failed at twice with the current driver, or whose tools could not be
+    // installed, is not asked for again: the item can be left unresolved, and the report prints it as not measured.
     let Some(u) =
         gate::uncaptured_residual_of(&view, &id.to_string()).filter(|u| u.parked.is_none())
     else {

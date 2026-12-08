@@ -52,13 +52,42 @@ fn find_tools(name: &str, req: &Request) -> (Option<PathBuf>, Option<PathBuf>) {
     if let Some(d) = std::env::var_os("DLA_DOTNET_TOOLS").filter(|d| !d.is_empty()) {
         tool_dirs.push(PathBuf::from(d));
     }
-    let tool = exec::find_exe(name, &tool_dirs);
-    let mut helpers: Vec<PathBuf> = tool_dirs
-        .iter()
-        .filter_map(|d| d.parent().map(|p| p.join("helper").join(HELPER_DLL)))
-        .collect();
-    helpers.dedup();
-    (tool, helpers.into_iter().find(|h| h.is_file()))
+    find_tools_in(name, &tool_dirs)
+}
+
+/// [`find_tools`] over an explicit list of `.../dotnet/tools` directories.
+fn find_tools_in(name: &str, tool_dirs: &[PathBuf]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let helper_of = |d: &Path| d.parent().map(|p| p.join("helper").join(HELPER_DLL));
+    // A half install in one directory must not lend its tool to another directory's helper,
+    // so the first directory that holds both wins, as for `resolve_dotnet_tools_in`.
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    for d in tool_dirs {
+        let tool = d.join(&file);
+        if let Some(helper) = helper_of(d).filter(|h| h.is_file())
+            && tool.is_file()
+        {
+            return (Some(tool), Some(helper));
+        }
+    }
+    // No directory has both: keep the helper with the directory the tool came from. A tool
+    // found on `PATH` has no directory of ours, so any helper will do.
+    let tool = exec::find_exe(name, tool_dirs);
+    let from_dir = tool
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| tool_dirs.iter().any(|d| d == p));
+    let helper = match from_dir {
+        Some(d) => helper_of(d).filter(|h| h.is_file()),
+        None => tool_dirs
+            .iter()
+            .filter_map(|d| helper_of(d))
+            .find(|h| h.is_file()),
+    };
+    (tool, helper)
 }
 
 fn find_host() -> Option<PathBuf> {
@@ -667,6 +696,36 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    #[test]
+    fn the_tool_and_the_helper_come_from_the_same_tools_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = if cfg!(windows) {
+            "dotnet-gcdump.exe"
+        } else {
+            "dotnet-gcdump"
+        };
+        // A half install: the tool is there, the helper build failed.
+        let half = t.path().join("proj/dotnet");
+        touch(&half.join("tools").join(exe));
+        // A complete install further down the list.
+        let full = t.path().join("data/dotnet");
+        touch(&full.join("tools").join(exe));
+        touch(&full.join("helper").join(HELPER_DLL));
+        let dirs = vec![half.join("tools"), full.join("tools")];
+        let (tool, helper) = find_tools_in("dotnet-gcdump", &dirs);
+        assert_eq!(tool, Some(full.join("tools").join(exe)));
+        assert_eq!(helper, Some(full.join("helper").join(HELPER_DLL)));
+        // With no complete install the helper is not borrowed from another directory.
+        let (tool, helper) = find_tools_in("dotnet-gcdump", &dirs[..1]);
+        assert_eq!(tool, Some(half.join("tools").join(exe)));
+        assert_eq!(helper, None);
     }
 
     #[test]

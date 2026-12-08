@@ -107,10 +107,10 @@ impl Ctx<'_> {
                 "report this as a dla bug",
             )
         })?;
-        let tools = self.tc.tools_dir();
+        let tools = self.tc.tools_search();
         let found = dla_probe::Backend::locate_dynamic(
             tool,
-            tools.as_deref(),
+            &tools,
             self.env.java_home.as_deref(),
             self.env.path.as_deref(),
         )

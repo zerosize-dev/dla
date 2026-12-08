@@ -691,7 +691,7 @@ mod tests {
     fn the_traced_build_prefers_the_wrapper_and_falls_back_to_the_tool() {
         let d = tempfile::tempdir().unwrap();
         let env = ToolEnv {
-            tools_dir: None,
+            tools_dirs: Vec::new(),
             path: Vec::new(),
             vars: Default::default(),
         };
@@ -747,7 +747,7 @@ mod tests {
         fs::write(&g, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&g, fs::Permissions::from_mode(0o755)).unwrap();
         let env = ToolEnv {
-            tools_dir: None,
+            tools_dirs: Vec::new(),
             path: vec![bin.path().to_path_buf()],
             vars: Default::default(),
         };
@@ -776,7 +776,7 @@ mod tests {
         fs::write(&mvn, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
         let env = ToolEnv {
-            tools_dir: None,
+            tools_dirs: Vec::new(),
             path: vec![bin.path().to_path_buf()],
             vars: Default::default(),
         };

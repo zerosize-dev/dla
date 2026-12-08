@@ -27,8 +27,9 @@ pub const SKIP_DIRS: [&str; 12] = [
 /// Where tools are looked for.
 #[derive(Debug, Clone, Default)]
 pub struct ToolEnv {
-    /// `$DLA_DATA_DIR/tools`.
-    pub tools_dir: Option<PathBuf>,
+    /// The tools directories in search order (see `dla_core::paths::resolve_tools_dirs`):
+    /// the install directory first, then any other place tools may be.
+    pub tools_dirs: Vec<PathBuf>,
     /// Directories of `PATH`.
     pub path: Vec<PathBuf>,
     /// Extra variables that matter to discovery (`DLA_<TOOL>_HOME`, `JAVA_HOME`).
@@ -47,8 +48,8 @@ const BIN_SUBDIRS: [&str; 7] = [
 ];
 
 impl ToolEnv {
-    /// Reads `PATH` and the discovery variables from the process, tools dir from `ctx`.
-    pub fn from_process(tools_dir: Option<PathBuf>) -> Self {
+    /// Reads `PATH` and the discovery variables from the process, tools directories from `ctx`.
+    pub fn from_process(tools_dirs: Vec<PathBuf>) -> Self {
         let path = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
@@ -62,15 +63,15 @@ impl ToolEnv {
             }
         }
         Self {
-            tools_dir,
+            tools_dirs,
             path,
             vars,
         }
     }
 
-    /// The first executable named `name`: tools directory, then `PATH`.
+    /// The first executable named `name`: the tools directories in order, then `PATH`.
     pub fn find_program(&self, name: &str) -> Option<PathBuf> {
-        if let Some(t) = &self.tools_dir {
+        for t in &self.tools_dirs {
             for sub in BIN_SUBDIRS {
                 if let Some(p) = exe_in(&t.join(sub), name) {
                     return Some(p);
@@ -85,10 +86,10 @@ impl ToolEnv {
         names.iter().find_map(|n| self.find_program(n))
     }
 
-    /// The directory holding a jar-based tool: `<tools>/jars/<tool>`, else the
-    /// directory named by `DLA_<TOOL>_HOME`.
+    /// The directory holding a jar-based tool: `<tools>/jars/<tool>` in the first tools
+    /// directory that has one, else the directory named by `DLA_<TOOL>_HOME`.
     pub fn jar_dir(&self, tool: &str) -> Option<PathBuf> {
-        if let Some(t) = &self.tools_dir {
+        for t in &self.tools_dirs {
             let d = t.join("jars").join(tool);
             if has_jars(&d) {
                 return Some(d);
@@ -681,7 +682,7 @@ mod tests {
             }
         }
         let env = ToolEnv {
-            tools_dir: Some(t.path().to_path_buf()),
+            tools_dirs: vec![t.path().to_path_buf()],
             path: vec![p.path().to_path_buf()],
             vars: HashMap::new(),
         };
@@ -690,5 +691,81 @@ mod tests {
             t.path().join("venv/bin/ruff")
         );
         assert!(env.find_program("nope").is_none());
+    }
+
+    fn fake_exe(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let f = dir.join(name);
+        fs::write(&f, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tool_installed_in_the_fallback_is_found_when_the_default_is_not_writable() {
+        // The default is below a regular file, so even root cannot create it; the
+        // install directory is then the project's `.dla/tools`.
+        let t = tempfile::tempdir().unwrap();
+        let blocker = t.path().join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let project = t.path().join("proj");
+        let data = blocker.join("data");
+        let env_of =
+            move |k: &str| (k == dla_core::paths::ENV_DATA_DIR).then(|| data.display().to_string());
+        let dirs = dla_core::paths::resolve_tools_dirs(
+            &env_of,
+            Some(&project),
+            &dla_core::paths::dir_is_writable,
+        );
+        let install = dirs.install.clone().unwrap();
+        assert_eq!(install, project.join(".dla/tools"));
+        fake_exe(&install.join("venv/bin"), "ruff");
+        // Searched again after the install, as `dla sweep` does.
+        let dirs = dla_core::paths::resolve_tools_dirs(
+            &env_of,
+            Some(&project),
+            &dla_core::paths::dir_is_writable,
+        );
+        let env = ToolEnv {
+            tools_dirs: dirs.search,
+            path: Vec::new(),
+            vars: HashMap::new(),
+        };
+        assert_eq!(
+            env.find_program("ruff").unwrap(),
+            install.join("venv/bin/ruff")
+        );
+    }
+
+    #[test]
+    fn a_tool_in_the_default_is_still_found_when_the_install_directory_is_the_fallback() {
+        let t = tempfile::tempdir().unwrap();
+        let primary = t.path().join("data/tools");
+        let fallback = t.path().join("proj/.dla/tools");
+        fake_exe(&primary.join("bin"), "staticcheck");
+        fake_exe(&fallback.join("bin"), "ruff");
+        let fp = fallback.join("jars/spotbugs");
+        fs::create_dir_all(&fp).unwrap();
+        fs::write(fp.join("spotbugs.jar"), "").unwrap();
+        fs::create_dir_all(primary.join("jars/detekt")).unwrap();
+        fs::write(primary.join("jars/detekt/detekt-cli-1.0.jar"), "").unwrap();
+        let env = ToolEnv {
+            tools_dirs: vec![fallback.clone(), primary.clone()],
+            path: Vec::new(),
+            vars: HashMap::new(),
+        };
+        assert_eq!(
+            env.find_program("staticcheck").unwrap(),
+            primary.join("bin/staticcheck")
+        );
+        assert_eq!(env.find_program("ruff").unwrap(), fallback.join("bin/ruff"));
+        assert_eq!(env.jar_dir("spotbugs").unwrap(), fp);
+        assert_eq!(env.jar_dir("detekt").unwrap(), primary.join("jars/detekt"));
+        // The first directory wins when both have the tool.
+        fake_exe(&primary.join("bin"), "ruff");
+        assert_eq!(env.find_program("ruff").unwrap(), fallback.join("bin/ruff"));
     }
 }

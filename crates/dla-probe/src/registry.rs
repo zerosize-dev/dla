@@ -321,6 +321,24 @@ pub fn resolve_dotnet_tools(tools: &Path) -> Result<DotnetTools, String> {
     })
 }
 
+/// [`resolve_dotnet_tools`] over several tools directories: the first one that holds both
+/// the tool directory and the helper assembly. When none does, the error is the first
+/// directory's, which is where `dla install dotnet-diagnostics` puts them.
+pub fn resolve_dotnet_tools_in(dirs: &[PathBuf]) -> Result<DotnetTools, String> {
+    let mut first_err = None;
+    for d in dirs {
+        match resolve_dotnet_tools(d) {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        format!("dotnet tools missing: no tools directory is known; run: {DOTNET_TOOLS_HINT}")
+    }))
+}
+
 /// Finds a dynamic tool by name.
 pub fn dynamic_tool(name: &str) -> Option<&'static DynamicTool> {
     DYNAMIC_TOOLS.iter().find(|t| t.name == name)
@@ -331,12 +349,12 @@ pub fn dynamic_tool(name: &str) -> Option<&'static DynamicTool> {
 /// (and a test) decides which environment it asks about.
 pub fn locate_dynamic(
     tool: &DynamicTool,
-    tools: Option<&Path>,
+    tools: &[PathBuf],
     java_home: Option<&std::ffi::OsStr>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<Found> {
     for bin in tool.binaries {
-        if let Some(t) = tools {
+        for t in tools {
             for d in tool_bin_dirs(t) {
                 if let Some(c) = candidates(&d, bin).into_iter().find(|c| is_executable(c)) {
                     return Some(Found {
@@ -357,7 +375,7 @@ pub fn locate_dynamic(
                 });
             }
         }
-        if let Some(f) = locate(bin, None, path_var) {
+        if let Some(f) = locate(bin, &[], path_var) {
             return Some(f);
         }
     }
@@ -376,7 +394,7 @@ pub struct DynamicResolved {
 /// Finds `tool` and, when `with_version`, asks it for its version (bounded by `timeout`).
 pub fn resolve_dynamic(
     tool: &DynamicTool,
-    tools: Option<&Path>,
+    tools: &[PathBuf],
     java_home: Option<&std::ffi::OsStr>,
     path_var: Option<&std::ffi::OsStr>,
     with_version: bool,
@@ -407,7 +425,7 @@ impl Backend {
     /// Where `tool` is on this machine: the tools tree, `$JAVA_HOME/bin`, then PATH.
     pub fn locate_dynamic(
         tool: &DynamicTool,
-        tools: Option<&Path>,
+        tools: &[PathBuf],
         java_home: Option<&std::ffi::OsStr>,
         path_var: Option<&std::ffi::OsStr>,
     ) -> Option<Found> {
@@ -417,7 +435,7 @@ impl Backend {
     /// [`resolve_dynamic`].
     pub fn resolve_dynamic(
         tool: &DynamicTool,
-        tools: Option<&Path>,
+        tools: &[PathBuf],
         java_home: Option<&std::ffi::OsStr>,
         path_var: Option<&std::ffi::OsStr>,
         with_version: bool,
@@ -485,13 +503,9 @@ fn candidates(dir: &Path, bin: &str) -> Vec<PathBuf> {
     v
 }
 
-/// Looks for an executable named `bin` in the tools dir, then on `path_var`.
-pub fn locate(
-    bin: &str,
-    tools: Option<&Path>,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Option<Found> {
-    if let Some(t) = tools {
+/// Looks for an executable named `bin` in the tools directories in order, then on `path_var`.
+pub fn locate(bin: &str, tools: &[PathBuf], path_var: Option<&std::ffi::OsStr>) -> Option<Found> {
+    for t in tools {
         for d in tool_bin_dirs(t) {
             if let Some(c) = candidates(&d, bin).into_iter().find(|c| is_executable(c)) {
                 return Some(Found {
@@ -573,7 +587,7 @@ pub struct Resolved {
 /// Finds `b` and asks it for its version.
 pub fn resolve(
     b: &Backend,
-    tools: Option<&Path>,
+    tools: &[PathBuf],
     path_var: Option<&std::ffi::OsStr>,
     timeout: Duration,
 ) -> Resolved {
@@ -595,8 +609,9 @@ pub fn resolve(
         }
     }
     if let Some((prefix, suffix)) = b.jar {
-        if let Some(t) = tools
-            && let Some((jar, v)) = find_jar(&t.join("jars"), prefix, suffix)
+        if let Some((jar, v)) = tools
+            .iter()
+            .find_map(|t| find_jar(&t.join("jars"), prefix, suffix))
         {
             if found.is_none() {
                 found = Some(Found {
@@ -627,7 +642,7 @@ pub fn resolve(
 /// per `(backend, runtime)`.
 pub fn probe_tools(
     runtimes: &[Runtime],
-    tools: Option<&Path>,
+    tools: &[PathBuf],
     path_var: Option<&std::ffi::OsStr>,
     timeout: Duration,
 ) -> Vec<ToolProbe> {
@@ -706,6 +721,65 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_tools_resolve_in_the_first_directory_that_has_them() {
+        let fallback = tempfile::tempdir().unwrap();
+        let default = tempfile::tempdir().unwrap();
+        let dirs = [fallback.path().to_path_buf(), default.path().to_path_buf()];
+        // Nowhere: the error is the first directory's, with the install command.
+        let e = resolve_dotnet_tools_in(&dirs).unwrap_err();
+        assert!(e.contains(&fallback.path().display().to_string()), "{e}");
+        assert!(e.contains("dla install dotnet-diagnostics"), "{e}");
+        assert!(
+            resolve_dotnet_tools_in(&[])
+                .unwrap_err()
+                .contains("dla install")
+        );
+        // Only the later directory has them.
+        let d = default.path();
+        fs::create_dir_all(d.join("dotnet/tools")).unwrap();
+        fs::create_dir_all(d.join("dotnet/helper")).unwrap();
+        fs::write(d.join("dotnet/helper/DlaDotnetTools.dll"), b"x").unwrap();
+        let t = resolve_dotnet_tools_in(&dirs).unwrap();
+        assert!(t.tool_dir.starts_with(default.path()));
+        // A half install in the first directory does not hide the complete one.
+        fs::create_dir_all(fallback.path().join("dotnet/tools")).unwrap();
+        let t = resolve_dotnet_tools_in(&dirs).unwrap();
+        assert!(t.helper_dll.starts_with(default.path()));
+        // Both complete: the first wins.
+        fs::create_dir_all(fallback.path().join("dotnet/helper")).unwrap();
+        fs::write(
+            fallback.path().join("dotnet/helper/DlaDotnetTools.dll"),
+            b"x",
+        )
+        .unwrap();
+        let t = resolve_dotnet_tools_in(&dirs).unwrap();
+        assert!(t.helper_dll.starts_with(fallback.path()));
+    }
+
+    #[test]
+    fn a_tool_is_found_in_any_tools_directory_in_order() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        exe(
+            &b.path().join("bin"),
+            "ruff",
+            "#!/bin/sh\necho 'ruff 1.0.0'\n",
+        );
+        let dirs = [a.path().to_path_buf(), b.path().to_path_buf()];
+        let f = locate("ruff", &dirs, None).unwrap();
+        assert!(f.path.starts_with(b.path()), "{f:?}");
+        assert_eq!(f.source, "tools-dir");
+        exe(
+            &a.path().join("bin"),
+            "ruff",
+            "#!/bin/sh\necho 'ruff 2.0.0'\n",
+        );
+        let f = locate("ruff", &dirs, None).unwrap();
+        assert!(f.path.starts_with(a.path()), "{f:?}");
+        assert!(locate("ruff", &[], None).is_none());
+    }
+
+    #[test]
     fn registry_names_match_the_detector_contract() {
         for b in BACKENDS {
             assert!(
@@ -732,11 +806,21 @@ mod tests {
         );
         let pv = std::ffi::OsString::from(bin.as_os_str());
         let ruff = BACKENDS.iter().find(|b| b.name == "ruff").unwrap();
-        let r = resolve(ruff, Some(&tools), Some(&pv), Duration::from_secs(5));
+        let r = resolve(
+            ruff,
+            std::slice::from_ref(&tools),
+            Some(&pv),
+            Duration::from_secs(5),
+        );
         assert_eq!(r.found.as_ref().unwrap().source, "path");
         assert_eq!(r.version.as_deref(), Some("ruff 9.9.9"));
         let sc = BACKENDS.iter().find(|b| b.name == "staticcheck").unwrap();
-        let r = resolve(sc, Some(&tools), Some(&pv), Duration::from_secs(5));
+        let r = resolve(
+            sc,
+            std::slice::from_ref(&tools),
+            Some(&pv),
+            Duration::from_secs(5),
+        );
         assert_eq!(r.found.as_ref().unwrap().source, "tools-dir");
         assert_eq!(r.version.as_deref(), Some("staticcheck 1.2.3"));
     }
@@ -747,7 +831,7 @@ mod tests {
         let pv = std::ffi::OsString::from(t.path().as_os_str());
         let tools = probe_tools(
             &[Runtime::Go],
-            Some(t.path()),
+            &[t.path().to_path_buf()],
             Some(&pv),
             Duration::from_secs(2),
         );
@@ -774,7 +858,12 @@ mod tests {
         }
         let pv = std::ffi::OsString::new();
         let ep = BACKENDS.iter().find(|b| b.name == "errorprone").unwrap();
-        let r = resolve(ep, Some(t.path()), Some(&pv), Duration::from_secs(2));
+        let r = resolve(
+            ep,
+            &[t.path().to_path_buf()],
+            Some(&pv),
+            Duration::from_secs(2),
+        );
         assert_eq!(r.version.as_deref(), Some("2.52.0"));
         assert!(r.found.is_some());
     }
@@ -786,7 +875,7 @@ mod tests {
         fs::write(t.path().join("error_prone_core-2.40.0.jar"), "").unwrap();
         let pv = std::ffi::OsString::from(t.path().as_os_str());
         let ep = BACKENDS.iter().find(|b| b.name == "errorprone").unwrap();
-        let r = resolve(ep, None, Some(&pv), Duration::from_secs(2));
+        let r = resolve(ep, &[], Some(&pv), Duration::from_secs(2));
         assert_eq!(r.version.as_deref(), Some("2.40.0"));
     }
 
@@ -810,13 +899,14 @@ mod tests {
         let pv = std::ffi::OsString::from(pbin.as_os_str());
         let jh_os = std::ffi::OsString::from(jh.as_os_str());
         let d = |n: &str| dynamic_tool(n).unwrap();
-        let f = locate_dynamic(d("jcmd"), None, Some(&jh_os), Some(&pv)).unwrap();
+        let f = locate_dynamic(d("jcmd"), &[], Some(&jh_os), Some(&pv)).unwrap();
         assert_eq!(f.source, "java-home");
-        let f = locate_dynamic(d("valgrind"), Some(&tools), None, Some(&pv)).unwrap();
+        let f =
+            locate_dynamic(d("valgrind"), std::slice::from_ref(&tools), None, Some(&pv)).unwrap();
         assert_eq!(f.source, "tools-dir");
         let r = resolve_dynamic(
             d("heaptrack_print"),
-            None,
+            &[],
             None,
             Some(&pv),
             true,
@@ -826,10 +916,10 @@ mod tests {
         assert_eq!(r.version.as_deref(), Some("heaptrack 1.5"));
         // Not a JDK tool: JAVA_HOME is not consulted for valgrind.
         exe(&jh.join("bin"), "valgrind", "#!/bin/sh\n");
-        assert!(locate_dynamic(d("valgrind"), None, Some(&jh_os), None).is_none());
+        assert!(locate_dynamic(d("valgrind"), &[], Some(&jh_os), None).is_none());
         // Nothing anywhere: missing.
         let empty = std::ffi::OsString::new();
-        assert!(locate_dynamic(d("jfr"), None, None, Some(&empty)).is_none());
+        assert!(locate_dynamic(d("jfr"), &[], None, Some(&empty)).is_none());
         assert!(DYNAMIC_TOOLS.iter().any(|t| t.name == "vgdb"));
     }
 
