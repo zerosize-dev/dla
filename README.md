@@ -133,7 +133,7 @@ rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
 
 ## Status
 
-Pre-release, milestone M6 (archetype labels, strong findings, explanations, gates, hooks and
+1.0.0, milestone M6 (archetype labels, strong findings, explanations, gates, hooks and
 integrity seals, interventions and the blind verifier bundle, on top of the M5 evidence adapters,
 the M4 orchestration and entry paths, the M3 dynamic core, the M2
 static sweep, the M1 benchmark and the M0 foundation). What exists today: the data contracts and

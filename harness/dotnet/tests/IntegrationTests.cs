@@ -635,7 +635,7 @@ namespace DlaDotnet.Tests
                 env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
                     ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
-                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString())), seconds: 120);
+                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString()), ("DLA_TEST_FREEZE_DELAY_MS", Environment.GetEnvironmentVariable("TMPDELAY") ?? "0")), seconds: 120);
             Assert.True(r.Code == 0, r.Err);
             JsonElement rec = Assert.Single(Proc.Records(outFile));
             JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
@@ -646,6 +646,7 @@ namespace DlaDotnet.Tests
             long frozen = heap.GetProperty("alloc_frozen").GetInt64();
             double ownMain = Num(rec.GetProperty("values"), "dotnet.allocated_bytes") - start;
             double share = (frozen - start) / ownMain;
+            { string l0 = Limit(rec, "bytes allocated when it was requested"); var m0 = Regex.Match(l0, @"; (\d+) bytes allocated when it was requested"); double rq = double.Parse(m0.Groups[1].Value); System.IO.File.AppendAllText("/tmp/claude-0/s/534427872574/scratchpad/shares.txt", "TMP delay=" + Environment.GetEnvironmentVariable("TMPDELAY") + " frozenShare=" + share + " requestShare=" + ((rq - start) / ownMain) + " reqCal=" + ((rq - start) / calMain) + " frozenCal=" + ((frozen - start) / (double)calMain) + "\n"); }
             Assert.InRange(share, 0.35, 0.7);
             string line = Limit(rec, "bytes allocated when it was requested");
             Assert.Contains("DLA_CAPTURE_MAIN_ALLOC " + (calMain / 2) + " on top of the " + start + " bytes allocated when Main started", line);
