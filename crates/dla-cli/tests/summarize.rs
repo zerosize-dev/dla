@@ -1028,8 +1028,13 @@ fn dumps_taken_in_dump_only_processes_say_so_and_do_not_call_their_n_points_of_t
 /// iterations), the holder growing by `items` objects (linear in the iterations when `items`
 /// is 320, 783, 961).
 fn uneven_at_freeze(p: &Project, items: [usize; 3], with_work: bool) -> Vec<String> {
+    dumps_at_freeze(p, [3204.0, 7832.0, 9612.0], items, with_work)
+}
+
+/// Three dumps of points at n = 3560, 8700 and 10680, frozen after `xs` iterations (recorded
+/// only `with_work`), the holder growing by `items` objects.
+fn dumps_at_freeze(p: &Project, xs: [f64; 3], items: [usize; 3], with_work: bool) -> Vec<String> {
     let dump = |n| model(8, T0, n, 5).dump;
-    let xs = [3204.0, 7832.0, 9612.0];
     let ns = [3560.0, 8700.0, 10680.0];
     (0..3)
         .map(|k| {
@@ -1113,6 +1118,37 @@ fn a_holder_that_rose_and_stopped_at_freeze_still_fails_over_uneven_dump_interva
             "{items:?}: {t}"
         );
     }
+}
+
+#[test]
+fn a_holder_that_slows_per_iteration_fails_at_freeze_although_its_raw_increase_does_not_shrink() {
+    // The last interval is long in x (1780, then 4628 iterations): its raw increase (202 objects)
+    // is above the first's (178), but per iteration it is 44% of the first's.
+    let p = Project::new();
+    let files = dumps_at_freeze(&p, [3204.0, 4984.0, 9612.0], [320, 498, 700], true);
+    let v = ok(p.path(), &heap_graph_args(&files));
+    assert_eq!(v["gate"], "fail", "{v}");
+    assert!(
+        v["reasons"].as_array().unwrap().iter().any(|r| r
+            .as_str()
+            .unwrap()
+            .contains("rate of increase per unit of x")),
+        "{v}"
+    );
+    let t = ok(p.path(), &["trend", "S1"]);
+    assert!(
+        !t["passed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["column"] == "holder:static:app.Holder.ITEMS"),
+        "{t}"
+    );
+    // The same dumps placed by n are judged by the raw increases, and pass.
+    let p = Project::new();
+    let files = dumps_at_freeze(&p, [3204.0, 4984.0, 9612.0], [320, 498, 700], false);
+    let v = ok(p.path(), &heap_graph_args(&files));
+    assert_eq!(v["gate"], "pass", "{v}");
 }
 
 #[test]

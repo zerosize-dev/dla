@@ -45,9 +45,9 @@ use crate::fail::{Failure, Res};
 /// Holder keys with their peak retained bytes.
 type Peaks = Vec<(String, u64)>;
 
-/// Most holders a dump series tracks (two columns each; a series file holds 64).
 /// Said of the rules when the dumps are placed by the work done when each froze.
 const RATES_AT_FREEZE: &str = " (the last and first intervals are compared as rates per iteration over the iterations done when each dump froze)";
+/// Most holders a dump series tracks (two columns each; a series file holds 64).
 const SERIES_HOLDERS: usize = 32;
 /// Most `dump-plateau` discriminators one run writes.
 const MAX_DISCRIMINATORS: usize = 5;
