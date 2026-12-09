@@ -1706,8 +1706,40 @@ fn command_limit_limitation(
     command: &str,
 ) -> String {
     format!(
-        "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the longer run was not made because this command would pass the {command_secs} s one command may take (DLA_COMMAND_SECS): {elapsed:.0} s are used and the longer run would take about {need:.0} s more. Run the longer window on its own with a longer limit: DLA_COMMAND_SECS=<seconds> {command}"
+        "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the longer run was not made because this command would pass the {command_secs} s one command may take (DLA_COMMAND_SECS): {elapsed:.0} s are used and the longer run would take about {need:.0} s more. Run the longer window on its own with DLA_COMMAND_SECS set to a larger number of seconds (the call that runs it must outlive that limit: use the longest tool timeout, in the background), then run: {command}"
     )
+}
+
+/// The limitation a refused widening leaves (None where the widening fits): the time left for
+/// the run, or the time one command may take, whichever refused it.
+#[allow(clippy::too_many_arguments)]
+fn widening_refusal(
+    extra: u32,
+    n: u32,
+    per_point: f64,
+    points: u32,
+    elapsed: f64,
+    command_secs: u64,
+    run_left: Option<f64>,
+    command: &str,
+) -> Option<String> {
+    if widening_fits(per_point, points, elapsed, command_secs, run_left) {
+        return None;
+    }
+    Some(if widening_fits_run(per_point, points, run_left) {
+        command_limit_limitation(
+            extra,
+            n,
+            elapsed,
+            per_point * f64::from(points),
+            command_secs,
+            command,
+        )
+    } else {
+        format!(
+            "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the time left does not allow the longer run"
+        )
+    })
 }
 
 /// What one measurement of an alloc-test holds: the series, its trend, and every column tested.
@@ -1978,21 +2010,17 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: AllocTestArgs) 
         let per_point = pace_per_point(m.secs, m.points, extra);
         let points = points_of_run(m.main_reused, manifest.warmup, manifest.iterations, n);
         let run_left = tc.time_left().map(|(left, _)| left.as_secs_f64());
-        if !widening_fits(per_point, points, elapsed, command_secs, run_left) {
-            m.limitations.push(if widening_fits_run(per_point, points, run_left) {
-                command_limit_limitation(
-                    extra,
-                    n,
-                    elapsed,
-                    per_point * f64::from(points),
-                    command_secs,
-                    &longer_window_command(&a.harness, a.finding.as_ref(), n),
-                )
-            } else {
-                format!(
-                    "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the time left does not allow the longer run"
-                )
-            });
+        if let Some(limitation) = widening_refusal(
+            extra,
+            n,
+            per_point,
+            points,
+            elapsed,
+            command_secs,
+            run_left,
+            &longer_window_command(&a.harness, a.finding.as_ref(), n),
+        ) {
+            m.limitations.push(limitation);
             break;
         }
         match measure(&tc, &manifest, &a, &ledger, bound.as_ref(), &purge_kind, n) {
@@ -4989,6 +5017,29 @@ mod tests {
         assert!((pace_per_point(40.0, 8, 8) - 5.0).abs() < 1e-9);
         // A run that counted no points falls back to the whole run over its extra window.
         assert!((pace_per_point(40.0, 0, 8) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_refused_widening_leaves_the_limitation_of_the_limit_that_refused_it() {
+        // 10 s a point, 24 points: 240 s. Command limit 420 s with 200 s used: the command refuses.
+        let by_command = widening_refusal(
+            8,
+            24,
+            10.0,
+            24,
+            200.0,
+            420,
+            Some(7200.0),
+            "dla alloc-test H1 --extra 24",
+        )
+        .expect("refused");
+        assert!(by_command.contains("DLA_COMMAND_SECS"), "{by_command}");
+        // The run deadline refuses first: no command-limit text.
+        let by_run = widening_refusal(8, 24, 10.0, 24, 0.0, 420, Some(30.0), "c").expect("refused");
+        assert!(by_run.contains("the time left does not allow"), "{by_run}");
+        assert!(!by_run.contains("DLA_COMMAND_SECS"));
+        // Fits both: no limitation.
+        assert!(widening_refusal(8, 24, 1.0, 24, 0.0, 420, Some(7200.0), "c").is_none());
     }
 
     #[test]
