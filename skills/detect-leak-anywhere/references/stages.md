@@ -66,7 +66,10 @@ per file or directory). No source, so no site is ever added or annotated on an a
    finding.
 3. At least three dumps are needed. With three or more, a holder whose retained size and count
    grow strictly across every interval (the last interval at least half the first) passes the gate
-   and is added as a candidate with an owner (`class.field`) and no site.
+   and is added as a candidate with an owner (`class.field`) and no site. For dumps placed by the
+   iterations done when each froze (.NET command mode), the last and first intervals are compared
+   as growth per iteration, not as raw bytes, because such dumps freeze at uneven fractions of
+   their runs.
 4. For that candidate `F`: add an `N-WARM` (or `N-HWM`) sibling whose hypothesis starts with the
    `N-*` id and states what would refute it (`dla ledger add --sibling-of F --origin hypothesis
    --hypothesis "N-WARM: ..." --refute-if "..." --evidence <growth>`); refute it with the
