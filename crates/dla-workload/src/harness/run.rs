@@ -7324,9 +7324,12 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         // Rust has no stack on signal: the Unsupported marker is written on every platform.
+        // The loop runs shell builtins only: an external command (sleep) forks through MSYS on
+        // Windows, and a half-forked child orphaned by the kill writes its own errors over the
+        // stop lines.
         let spec = sh_spec(
             dir.path(),
-            "while :; do echo tick; sleep 0.05; done",
+            "while :; do echo tick; i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done",
             1,
             Some(dla_core::runtime::Runtime::Rust),
         );

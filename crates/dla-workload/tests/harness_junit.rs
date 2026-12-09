@@ -520,6 +520,7 @@ fn the_build_script_has_both_tool_branches() {
         "--no-daemon",
         "--offline",
         "dependency:build-classpath",
+        "maven-dependency-plugin:3.7.0:build-classpath",
         "-Dmdep.includeScope=test",
         "target/test-classes",
         "junit-platform-launcher",
