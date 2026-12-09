@@ -620,15 +620,6 @@ namespace DlaDotnet.Tests
             Assert.InRange(share, 0.35, 0.65);
         }
 
-        static string TMPALLOC(long calMain) { var d = Environment.GetEnvironmentVariable("TMPPROBE"); return d == "8" ? (calMain / 8).ToString() : d == "78" ? (calMain * 7 / 8).ToString() : (calMain / 2).ToString(); }
-        void TMPLOG(JsonElement rec, long start, long frozen, double ownMain, long calMain)
-        {
-            string line = Limit(rec, "bytes allocated when it was requested");
-            Match m = Regex.Match(line, @"; (\d+) bytes allocated when it was requested");
-            long rq = m.Success ? long.Parse(m.Groups[1].Value) : -1;
-            System.IO.File.AppendAllText("/tmp/claude-0/s/534427872574/scratchpad/meas.log", string.Format("{0} req/own={1:F3} req/cal={2:F3} fro/own={3:F3} fro/cal={4:F3} own={5} cal={6} req-start={7} fro-req={8}\n", Environment.GetEnvironmentVariable("TMPTAG"), (rq - start) / ownMain, (rq - start) / (double)calMain, (frozen - start) / ownMain, (frozen - start) / (double)calMain, (long)ownMain, calMain, rq - start, frozen - rq));
-        }
-
         [Fact]
         public void A_share_target_is_requested_at_that_share_of_the_work_of_Main_counted_from_its_own_start()
         {
@@ -636,7 +627,8 @@ namespace DlaDotnet.Tests
             // Both runs do the same fixed number of passes (not a fixed time), so Main's work is the same in both whatever the
             // speed of the machine: with a fixed time a slow or loaded machine fits fewer 1 ms sleeps into it (and the capture
             // run also loses time to the dump), so the share of "Main's work" would not be a share of a fixed amount of work.
-            // 800 passes of about 4 KB are about 3.3 MB, and take 12-16 s where a 1 ms sleep lasts 15-20 ms.
+            // 800 passes of about 4 KB are about 3.3 MB, and take 12-16 s where a 1 ms sleep lasts 15-20 ms. With INRUN_PASSES
+            // set the app ignores its milliseconds argument.
             var cal = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
                 env: Proc.HookEnv("command", "inrun", Temp("share-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_FINE", "4"), ("INRUN_PASSES", "800")), seconds: 120);
             Assert.True(cal.Code == 0, cal.Err);
@@ -647,8 +639,8 @@ namespace DlaDotnet.Tests
             var r = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
                 env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"), ("INRUN_PASSES", "800"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
-                    ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", TMPALLOC(calMain)),
-                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString()), ("DLA_TEST_FREEZE_DELAY_MS", Environment.GetEnvironmentVariable("TMPDELAY") ?? "0")), seconds: 120);
+                    ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
+                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString())), seconds: 120);
             Assert.True(r.Code == 0, r.Err);
             JsonElement rec = Assert.Single(Proc.Records(outFile));
             JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
@@ -658,7 +650,6 @@ namespace DlaDotnet.Tests
             Assert.Equal(calMain, heap.GetProperty("cal_main_bytes").GetInt64());
             long frozen = heap.GetProperty("alloc_frozen").GetInt64();
             double ownMain = Num(rec.GetProperty("values"), "dotnet.allocated_bytes") - start;
-            TMPLOG(rec, start, frozen, ownMain, calMain);
             // The target is a REQUEST at that share, so the share is read from the bytes allocated when the dump was
             // requested (the agent's own stamp, in its limitation line), not from the freeze: the freeze comes after
             // the request by the runtime's request-to-freeze latency (up to about 44 ms measured on macOS CI), and

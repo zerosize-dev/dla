@@ -7,7 +7,7 @@
       "name": "dla",
       "source": "./",
       "description": "Detect Leak Anywhere: evidence-gated memory leak diagnosis for JVM, Go, Rust, Node/TS, Python, C#/.NET and native code.",
-      "version": "1.0.0"
+      "version": "1.0.0-rc.3"
     }
   ]
 }

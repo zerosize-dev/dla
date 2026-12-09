@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "dla-backends"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "chrono",
  "dla-census",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "dla-bench"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "dla-census"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "dla-core",
  "regex",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "dla-cli"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "dla-core"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "chrono",
  "dla-stats",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "dla-it"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "rightsize",
  "rightsize-msb",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "dla-parsers"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "dla-probe"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "chrono",
  "dla-core",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "dla-report"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "chrono",
  "dla-core",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "dla-sample"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "dla-parsers",
  "libc",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "dla-stats"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "proptest",
  "schemars",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "dla-workload"
-version = "1.0.0"
+version = "1.0.0-rc.3"
 dependencies = [
  "dla-census",
  "dla-core",
