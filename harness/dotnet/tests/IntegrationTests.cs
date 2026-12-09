@@ -624,15 +624,19 @@ namespace DlaDotnet.Tests
         public void A_share_target_is_requested_at_that_share_of_the_work_of_Main_counted_from_its_own_start()
         {
             // The calibration-like run gives Main's bytes; the capture run is asked for half of them on top of its own start.
+            // Both runs do the same fixed number of passes (not a fixed time), so Main's work is the same in both whatever the
+            // speed of the machine: with a fixed time a slow or loaded machine fits fewer 1 ms sleeps into it (and the capture
+            // run also loses time to the dump), so the share of "Main's work" would not be a share of a fixed amount of work.
+            // 800 passes of about 4 KB are about 3.3 MB, and take 12-16 s where a 1 ms sleep lasts 15-20 ms.
             var cal = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
-                env: Proc.HookEnv("command", "inrun", Temp("share-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_FINE", "4")), seconds: 120);
+                env: Proc.HookEnv("command", "inrun", Temp("share-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_FINE", "4"), ("INRUN_PASSES", "800")), seconds: 120);
             Assert.True(cal.Code == 0, cal.Err);
             JsonElement calRec = Assert.Single(Proc.Records(Temp("share-cal.jsonl")));
             long calMain = (long)(Num(calRec.GetProperty("values"), "dotnet.allocated_bytes") - Num(calRec, "main_start_bytes"));
             string outFile = Temp("share.jsonl");
             string capDir = Temp("captures-share");
             var r = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
-                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"), ("INRUN_PASSES", "800"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
                     ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
                     ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString())), seconds: 120);
@@ -654,7 +658,6 @@ namespace DlaDotnet.Tests
             Assert.True(req.Success, line);
             long requested = long.Parse(req.Groups[1].Value);
             double share = (requested - start) / ownMain;
-            { var m = "MEASURE reqOwn=" + ((requested - start) / ownMain).ToString("F4") + " reqCal=" + ((requested - start) / (double)calMain).ToString("F4") + " frozenOwn=" + ((frozen - start) / ownMain).ToString("F4") + " ownMain=" + ownMain + " calMain=" + calMain; Console.Error.WriteLine(m); System.IO.File.AppendAllText("/tmp/claude-0/s/534427872574/scratchpad/runs.log", m + "\n"); }
             Assert.InRange(share, 0.35, 0.7);
             Assert.Contains("DLA_CAPTURE_MAIN_ALLOC " + (calMain / 2) + " on top of the " + start + " bytes allocated when Main started", line);
             // The same share of the calibration's bytes, so the share counted by the calibration's base is about the same.
@@ -663,7 +666,9 @@ namespace DlaDotnet.Tests
             // Main runs, so the frozen share is below 1): how far past the request it falls is the latency, which depends
             // on the machine, so no tighter bound is true everywhere.
             Assert.True(frozen >= requested, "froze at " + frozen + " bytes, requested at " + requested);
-            Assert.True(frozen - start < ownMain, "froze at " + (frozen - start) + " of Main's " + ownMain + " bytes");
+            // The share of the freeze, as the test always asserted it.
+            Assert.InRange((frozen - start) / ownMain, 0.35, 0.7);
+            Assert.InRange((frozen - start) / (double)calMain, 0.4, 0.75);
         }
 
         [Fact]
