@@ -318,6 +318,20 @@ pub fn rescale(factor: f64, actual_secs: f64, projected_secs: f64) -> f64 {
     }
 }
 
+/// The share a p4+ dump-only process is asked for again when its first dump froze after `Main`
+/// returned: [`RETRY_AT_FRACTION`], raised so that `n_dump * share` stays above `prev_x` (the
+/// x of the dump taken before it, which sorts first), with a 10% margin. `None` when that needs
+/// `first_share` or more: a retry could not freeze before the request of the first attempt, so
+/// the exit dump of the first attempt is kept.
+pub fn retry_share(prev_x: Option<f64>, n_dump: u64, first_share: f64) -> Option<f64> {
+    let needed = match prev_x {
+        Some(x) if n_dump > 0 && x.is_finite() => 1.1 * x / n_dump as f64,
+        _ => 0.0,
+    };
+    let share = RETRY_AT_FRACTION.max(needed);
+    (share < first_share).then_some(share)
+}
+
 /// The share of `Main`'s work the heap note of a dump says it froze at: `(alloc_frozen -
 /// main_start_bytes) / cal_main_bytes`. `None` when a number is missing.
 pub fn realised_share(
@@ -576,6 +590,22 @@ mod tests {
         assert_eq!(rescale(1.0, 20.0, 10.0), 2.0);
         assert_eq!(rescale(2.0, 5.0, 10.0), 2.0);
         assert_eq!(rescale(1.0, 5.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn a_retry_keeps_the_dumps_in_x_order() {
+        // No earlier dump: the plain 30%.
+        assert_eq!(retry_share(None, 26640, 0.5), Some(RETRY_AT_FRACTION));
+        // p4 froze at x = 9946; p6 (n_dump 26640) at 30% would give 7992, below it: ask for more.
+        let s = retry_share(Some(9946.0), 26640, 0.5).unwrap();
+        assert!(s > RETRY_AT_FRACTION && s * 26640.0 > 9946.0, "{s}");
+        // A far earlier dump leaves the 30%.
+        assert_eq!(
+            retry_share(Some(100.0), 26640, 0.5),
+            Some(RETRY_AT_FRACTION)
+        );
+        // What would be needed is the first request's share or more: no retry.
+        assert_eq!(retry_share(Some(20000.0), 26640, 0.5), None);
         // The share a dump froze at, from its note.
         assert_eq!(
             realised_share(Some(1_900_000), Some(650_000), Some(2_500_000)),

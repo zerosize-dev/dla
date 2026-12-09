@@ -5705,5 +5705,16 @@ mod tests {
             complete_series(dir.path(), &m, KeyMode::Native).expect("the series is reused");
         assert_eq!(reused.id, "S1");
         assert_eq!(reused.points.len(), 9);
+        // The dump-only captures change nothing it reads: without captures.json the same series
+        // comes back, point for point. (The other half, that a capturing run writes the same
+        // measured series, is `a_series_whose_first_heavy_point_is_too_short...` in dla-workload's
+        // harness_run tests, which drives run_points with and without the heap capture.)
+        fs::remove_file(hdir.join("captures.json")).unwrap();
+        let without =
+            complete_series(dir.path(), &m, KeyMode::Native).expect("the series is reused");
+        assert_eq!(
+            serde_json::to_value(&reused).unwrap(),
+            serde_json::to_value(&without).unwrap()
+        );
     }
 }

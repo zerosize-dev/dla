@@ -2712,7 +2712,7 @@ fn exec_dump(
 /// while `Main` ran), with no retry at a lower share; the other points use the same `m` and get
 /// one retry at 30% of `Main`'s work when theirs froze after `Main` returned. A process's
 /// bytes target is an affine fit of `Main`'s bytes against n over the calibrations. The cost is
-/// projected from the calibrations and checked before every process.
+/// projected from a fit over the calibrations and checked before every process; after each process the projections of the rest are multiplied by the larger of the factor so far and its actual/projected time (a ratio rescale, never below 1: no fit is made over the dump processes, so the projection stays pessimistic).
 #[allow(clippy::too_many_arguments)]
 fn run_dump_processes(
     ctx: &ToolCtx,
@@ -2841,6 +2841,12 @@ fn run_dump_processes(
                 usable().min(1e9),
                 allow.map_or("run deadline", |a| a.deadline.as_str())
             ));
+            if m_used > 0 {
+                // The earlier attempt froze after Main returned and was not gathered: it takes
+                // no dump of this point, and its files (a dump of about 150 MB) are not kept.
+                let _ = fs::remove_dir_all(paths.out.join(&label1));
+                run.dump_dropped += 1;
+            }
             break;
         }
         // The directory of the label holds one attempt only: an earlier one appears in the notes.
@@ -2943,17 +2949,27 @@ fn run_dump_processes(
         )?;
         scale = dump_plan::rescale(scale, d.secs, projected);
         if d.dropped().is_none() && d.landing == Landing::AfterMain {
-            // One retry at the same n, asking for the dump at 30% of Main's work.
+            // One retry at the same n, asking for the dump at 30% of Main's work, or more when
+            // that would sort it before the dump taken before it (x is n_dump times the share).
+            let retry_at = dump_plan::retry_share(
+                taken.last().and_then(|t| t.2.map(|s| s * t.1 as f64)),
+                n_d,
+                share,
+            );
             let again = scaled(scale).at(n_d as f64) + write * scale;
-            if usable() < again {
+            if retry_at.is_none() {
+                dropped.push(format!(
+                    "{label}: the dump froze after Main returned and a retry could not freeze it at a share that keeps the dumps in the order of their work: it is kept as an exit dump"
+                ));
+            } else if usable() < again {
                 dropped.push(format!(
                     "{label}: the dump froze after Main returned and the retry needs about {again:.0} s with {:.0} s left: it is kept as an exit dump",
                     usable().min(1e9)
                 ));
-            } else {
+            } else if let Some(retry) = retry_at {
                 run.limitations.push(format!(
                     "{label}: the dump froze after Main returned (n={n_d}); the process ran again with the dump requested at {:.0}% of Main's work",
-                    RETRY_AT_FRACTION * 100.0
+                    retry * 100.0
                 ));
                 let _ = fs::remove_dir_all(paths.out.join(&label));
                 let again_run = exec_dump(
@@ -2965,7 +2981,7 @@ fn run_dump_processes(
                     n_d,
                     dumps,
                     timeout_for(),
-                    &env_for(m, n_d, RETRY_AT_FRACTION),
+                    &env_for(m, n_d, retry),
                     run,
                 )?;
                 scale = dump_plan::rescale(scale, again_run.secs, again);
@@ -2975,6 +2991,13 @@ fn run_dump_processes(
         if let Some(why) = d.dropped() {
             run.dump_dropped += 1;
             dropped.push(format!("{label} (n={n_d}): {why}"));
+            let _ = fs::remove_dir_all(paths.out.join(&label).join(capture::DIR));
+            continue;
+        }
+        if d.landing == Landing::NoDump {
+            // A process that wrote no heap dump takes none: it is no taken dump.
+            run.dump_dropped += 1;
+            dropped.push(format!("{label} (n={n_d}): no heap dump was written"));
             let _ = fs::remove_dir_all(paths.out.join(&label).join(capture::DIR));
             continue;
         }

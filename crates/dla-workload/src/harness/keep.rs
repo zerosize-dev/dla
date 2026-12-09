@@ -392,8 +392,17 @@ fn dumps_and_modes(manifest: &HarnessManifest, opts: &RunOptions) -> Option<(u64
 /// The estimate of what the run writes; `None` when it takes no heap dump or no earlier dump
 /// of any harness tells its size.
 pub fn estimate(ctx: &ToolCtx, manifest: &HarnessManifest, opts: &RunOptions) -> Option<Estimate> {
+    estimate_in(&ctx.run_dir, manifest, opts)
+}
+
+fn estimate_in(run_dir: &Path, manifest: &HarnessManifest, opts: &RunOptions) -> Option<Estimate> {
     let (dumps, modes) = dumps_and_modes(manifest, opts)?;
-    let largest = largest_dump(&load_lists(&ctx.run_dir), &manifest.id)?;
+    let largest = largest_dump(&load_lists(run_dir), &manifest.id)?;
+    // `scaled` is set for every .NET command-mode run, whether or not its dumps will be taken in
+    // dump-only processes (that is decided at the first calibration, after this check). The 50%
+    // margin is deliberate: a dump of a larger n is a little larger, and the check must not
+    // under-estimate for the runs that need it; for a run that takes its dumps in the measured
+    // processes it over-estimates by that margin.
     Some(Estimate {
         dumps,
         modes,
@@ -671,6 +680,40 @@ mod tests {
             None
         );
         assert_eq!(largest_dump(&lists, "H2"), Some(5_000_000));
+    }
+
+    #[test]
+    fn estimate_scales_only_a_dotnet_command_mode_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdir = dir.path().join(HARNESS_DIR).join("H1");
+        fs::create_dir_all(&hdir).unwrap();
+        let f = heap_file("p/capture/7/dotnet-1.heap.json", 10_000, Some(150_000_000));
+        fs::write(
+            hdir.join("captures.json"),
+            serde_json::json!({"files": [serde_json::to_value(&f).unwrap()]}).to_string(),
+        )
+        .unwrap();
+        let manifest = |runtime: &str, mode: &str| -> HarnessManifest {
+            serde_json::from_value(serde_json::json!({
+                "id": "H1", "runtime": runtime, "mode": mode, "scratch": "harness/H1/work",
+                "run": {"argv": ["x", "{n}"], "cwd": "."}, "warmup": 1, "iterations": 8,
+                "step": 10, "key_modes": ["native"], "agent": "none", "timeout_secs": 60
+            }))
+            .unwrap()
+        };
+        let opts = RunOptions {
+            capture: crate::harness::capture::CaptureSet {
+                heap: true,
+                ..Default::default()
+            },
+            ..RunOptions::default()
+        };
+        let dotnet = estimate_in(dir.path(), &manifest("dotnet", "command"), &opts).unwrap();
+        assert!(dotnet.scaled);
+        assert_eq!(dotnet.bytes(), dotnet.dumps * 150_000_000 * 3 / 2);
+        let other = estimate_in(dir.path(), &manifest("jvm", "command"), &opts).unwrap();
+        assert!(!other.scaled);
+        assert_eq!(other.bytes(), other.dumps * 150_000_000);
     }
 
     #[test]

@@ -5101,8 +5101,12 @@ if [ "$heap" = 1 ]; then
   landed=1
   if [ "$kind" = dump ] && [ "$n" -lt "$LAND_N" ]; then landed=0; fi
   if [ "$kind" = run ] && [ "${DLA_CAPTURE_MAIN_ALLOC:-0}" -gt "${LATE_ALLOC:-999999999}" ]; then landed=0; fi
+  if [ "$kind" = dump ] && [ "${DLA_CAPTURE_MAIN_ALLOC:-0}" -gt "${LATE_DUMP_ALLOC:-999999999}" ]; then landed=0; fi
   if [ "$kind" = dump ] && [ "$n" = "${FAIL_DUMP_N:-0}" ]; then exit 3; fi
-  if [ "$landed" = 1 ]; then
+  if [ "$kind" = dump ] && [ -n "$SLOW_DUMP" ] && [ "$n" -lt "$LAND_N" ]; then sleep "$SLOW_DUMP"; fi
+  if [ "$kind" = dump ] && [ "$n" = "${NODUMP_N:-0}" ]; then
+    notes=',"captures":[{"kind":"heap","error":"the dump could not be written"}]'
+  elif [ "$landed" = 1 ]; then
     notes=',"captures":[{"kind":"heap","file":"dotnet-1.heap.json","role":"heap graph, taken in the run at 30 ms","bytes":2,"ms":5,"alloc_frozen":'$frozen',"main_start_bytes":'$main_start',"cal_main_bytes":'${DLA_CAPTURE_CAL_MAIN_ALLOC:-0}',"requested_ms":30.0,"froze_at_ms":36.0,"dump_scale":'${DLA_CAPTURE_DUMP_SCALE:-0}',"dump_only":'$([ -n "$DLA_CAPTURE_STOP_AFTER_DUMP" ] && echo true || echo false)'}]'
   else
     notes=',"captures":[{"kind":"heap","file":"dotnet-1.heap.json","role":"heap graph, requested in the run at 31 ms but frozen after Main returned (an exit dump)","bytes":2,"ms":5,"after_main":true,"alloc_frozen":'$total',"main_start_bytes":'$main_start',"cal_main_bytes":'${DLA_CAPTURE_CAL_MAIN_ALLOC:-0}'}]'
@@ -5155,6 +5159,22 @@ fn a_series_whose_first_heavy_point_is_too_short_takes_its_dumps_in_dump_only_pr
     let series = load(&fx, &out, 0);
     let xs: Vec<f64> = series.points.iter().map(|p| p.x).collect();
     assert_eq!(xs, plain_x);
+    // The same series in everything but the measured values: warm-up, point count and the
+    // runtime's own columns (the `os.*` columns depend on what the sampler caught).
+    let (plain_series, capture_series) = (load(&fx, &plain, 0), series);
+    assert_eq!(plain_series.points.len(), capture_series.points.len());
+    assert_eq!(plain_series.warmup, capture_series.warmup);
+    let dotnet_columns = |s: &dla_core::series::SeriesFile| -> Vec<String> {
+        s.columns
+            .iter()
+            .filter(|c| c.name.starts_with("dotnet."))
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    assert_eq!(
+        dotnet_columns(&plain_series),
+        dotnet_columns(&capture_series)
+    );
     assert_eq!(xs, (1..=9).map(|k| k as f64 * 10.0).collect::<Vec<_>>());
     assert_eq!(
         out.processes, 9,
@@ -5247,6 +5267,101 @@ fn a_series_whose_first_heavy_point_is_too_short_takes_its_dumps_in_dump_only_pr
     let at = |l: &str| heap_cmds[0].find(&format!("{l}/capture")).unwrap();
     assert!(
         at("p1-dump-native") < at("p4-dump-native") && at("p6-dump-native") < at("p9-dump-native")
+    );
+}
+
+#[test]
+fn a_dump_process_that_wrote_no_heap_dump_is_no_taken_dump() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, _log) = dotnet_short_fixture(vec![(s("NODUMP_N"), s("120"))]);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let labels: Vec<&str> = heap_files(&out)
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec!["p1-dump-native", "p6-dump-native", "p9-dump-native"]
+    );
+    let said = said(&out);
+    assert!(
+        said.contains("p4-dump-native (n=120): no heap dump was written"),
+        "{said}"
+    );
+    // The taken list names the three dumps that exist and not the one that was not written.
+    let taken = said
+        .split("the heap dumps of this series were taken")
+        .nth(1)
+        .unwrap()
+        .split("; each ran only")
+        .next()
+        .unwrap();
+    assert!(!taken.contains("p4-dump-native"), "{taken}");
+    assert!(taken.contains("p6-dump-native"), "{taken}");
+}
+
+#[test]
+fn a_retried_dump_keeps_the_dumps_in_the_order_of_their_work() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // Dumps asking for more than 120000 bytes freeze after Main: p6 (125000 at 50%) and p9 do, and are
+    // asked again. At the plain 30% p6 would freeze at about 57.6 of work against p4's 56.8, with the
+    // allocation before Main it would sort before p4 on a real app; the retry share is raised.
+    let (fx, m, log) = dotnet_short_fixture(vec![(s("LATE_DUMP_ALLOC"), s("120000"))]);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    // p6 (n_dump 180, cal Main bytes 250000): the 30% of its work would be 75000 bytes; it is asked for more.
+    let line = seen
+        .lines()
+        .filter(|l| l.starts_with("dump n=180 label=p6-dump-native"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("no p6 retry: {seen}"));
+    let at: u64 = line
+        .split("main_alloc=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(at > 75_000, "{line}");
+    let heap = heap_files(&out);
+    let xw: Vec<f64> = heap.iter().map(|c| c.x_work.unwrap()).collect();
+    assert!(xw.windows(2).all(|w| w[0] < w[1]), "{xw:?}");
+}
+
+#[test]
+fn a_first_heavy_point_attempt_that_froze_after_main_is_removed_when_the_time_runs_out() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // The first attempt (m = 2) froze after Main returned and takes 6 s; the next rung then cannot
+    // finish before the deadline, so the point has no dump and its attempt's files are removed.
+    let (fx, m, _log) = dotnet_short_fixture(vec![(s("SLOW_DUMP"), s("6"))]);
+    deadline_in(&fx, 13);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let said = said(&out);
+    assert!(said.contains("m=3 (n=30) was not run"), "{said}");
+    assert!(!fx.hdir.join("out/p1-dump-native").exists(), "{said}");
+    assert!(
+        heap_files(&out).iter().all(|c| c.label != "p1-dump-native"),
+        "{said}"
     );
 }
 

@@ -409,6 +409,22 @@ namespace DlaDotnet.Tests
             Assert.Empty(Directory.GetFiles(capDir, "*.tmp", SearchOption.AllDirectories));
         }
 
+        // What the sampler recorded about one run's in-run reading: the statistic and how it was read, the sample count,
+        // the run's end and the reading time, the time the samples spent, and the last samples' times and values.
+        private static string InRunDetail(JsonElement rec)
+        {
+            if (!rec.TryGetProperty("in_run", out JsonElement r))
+            {
+                return "no in_run record";
+            }
+            return "statistic=" + r.GetProperty("statistic").GetString() + " how=" + r.GetProperty("how").GetString()
+                + " samples=" + r.GetProperty("samples").GetInt32() + " window_samples=" + r.GetProperty("window_samples").GetInt32()
+                + " end_ms=" + r.GetProperty("end_ms").GetDouble().ToString("F0") + " reading_ms=" + r.GetProperty("reading_ms").GetDouble().ToString("F0")
+                + " spent_ms=" + r.GetProperty("spent_ms").GetDouble().ToString("F0") + " last_sample_ms=" + r.GetProperty("last_sample_ms").GetDouble().ToString("F0")
+                + " sample_ms=[" + string.Join(",", r.GetProperty("sample_ms").EnumerateArray().Select(x => x.GetDouble().ToString("F0"))) + "]"
+                + " sample_live=[" + string.Join(",", r.GetProperty("sample_live").EnumerateArray().Select(x => x.GetDouble().ToString("F0"))) + "]";
+        }
+
         private static long Heap(JsonElement section, string name)
         {
             return (long)Math.Round(section.GetProperty(name).GetDouble());
@@ -417,22 +433,41 @@ namespace DlaDotnet.Tests
         [Fact]
         public void Command_mode_reads_the_heap_while_Main_runs_and_the_exit_reading_stays_flat()
         {
+            InRunReadingRisesWithTheRun("flat", null);
+        }
+
+        [Fact]
+        public void The_in_run_reading_still_rises_with_the_run_when_the_machine_does_not_run_the_app_for_a_while()
+        {
+            // The long run's Main is not run for 2.5 s, 0.5 s into it, as on a machine that is starved or paused for a while.
+            InRunReadingRisesWithTheRun("stalled", "500,2500");
+        }
+
+        private void InRunReadingRisesWithTheRun(string tag, string? stallLongRun)
+        {
+            // The runs do a fixed number of passes (not a fixed time), so what they hold does not depend on the speed of the machine.
             var shortRun = Proc.Run("dotnet", new[] { apps.InRun, "1500" },
-                env: Proc.HookEnv("command", "inrun", Temp("inrun-short.jsonl"), ("DLA_ITER", "1")));
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-" + tag + "-short.jsonl"), ("DLA_ITER", "1"), ("INRUN_PASSES", "150")));
+            var longEnv = new List<(string, string)> { ("DLA_ITER", "2"), ("INRUN_PASSES", "400") };
+            if (stallLongRun != null)
+            {
+                longEnv.Add(("INRUN_STALL", stallLongRun));
+            }
             var longRun = Proc.Run("dotnet", new[] { apps.InRun, "4000" },
-                env: Proc.HookEnv("command", "inrun", Temp("inrun-long.jsonl"), ("DLA_ITER", "2")));
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-" + tag + "-long.jsonl"), longEnv.ToArray()));
             Assert.True(shortRun.Code == 0 && longRun.Code == 0, shortRun.Err + longRun.Err);
-            JsonElement a = Assert.Single(Proc.Records(Temp("inrun-short.jsonl")));
-            JsonElement b = Assert.Single(Proc.Records(Temp("inrun-long.jsonl")));
+            JsonElement a = Assert.Single(Proc.Records(Temp("inrun-" + tag + "-short.jsonl")));
+            JsonElement b = Assert.Single(Proc.Records(Temp("inrun-" + tag + "-long.jsonl")));
             Assert.Equal("exit", b.GetProperty("phase").GetString());
             JsonElement inRun = b.GetProperty("in_run");
             Assert.True(inRun.GetProperty("samples").GetInt32() >= 5, inRun.ToString());
             Assert.Equal("floor-at-three-quarters", inRun.GetProperty("statistic").GetString());
             Assert.True(Math.Abs(inRun.GetProperty("reading_ms").GetDouble() - 0.75 * inRun.GetProperty("end_ms").GetDouble()) < 1);
-            // The reading rises with the run: the list holds about 2.7 MB a second.
+            // The reading rises with the run: the short run holds about 30 MB when it ends, the long run about 80 MB.
             long inShort = Heap(a.GetProperty("values_in_run"), "dotnet.heap_used");
             long inLong = Heap(b.GetProperty("values_in_run"), "dotnet.heap_used");
-            Assert.True(inLong > inShort + 2_000_000, "in-run " + inShort + " then " + inLong);
+            Assert.True(inLong > inShort + 2_000_000,
+                "in-run " + inShort + " then " + inLong + "; short run: " + InRunDetail(a) + "; long run: " + InRunDetail(b));
             // The exit reading is taken after Main returned: the list is gone and the two runs read alike.
             long exitShort = a.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
             long exitLong = b.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
@@ -633,7 +668,9 @@ namespace DlaDotnet.Tests
             Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
             double requested = Num(heap, "requested_ms");
             double froze = Num(heap, "froze_at_ms");
-            Assert.True(froze - requested >= 45, "requested " + requested + " ms, froze " + froze + " ms");
+            // The sleep is 45 ms; the stamps are whole milliseconds on two threads and a sleep can end a tick early, so 40 ms.
+            double delayedGap = froze - requested;
+            Assert.True(delayedGap >= 40, "requested " + requested + " ms, froze " + froze + " ms");
             // The role (and the note's request time, which the harness reads) is the time before the delay.
             Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"taken in the run at (\d+) ms");
             Assert.True(role.Success, heap.GetProperty("role").GetString());
@@ -646,14 +683,16 @@ namespace DlaDotnet.Tests
                     ("DLA_CAPTURE_AT_MS", "300")), seconds: 120);
             Assert.True(p.Code == 0, p.Err);
             JsonElement plain = Assert.Single(Assert.Single(Proc.Records(plainOut)).GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
-            Assert.True(Num(plain, "froze_at_ms") - Num(plain, "requested_ms") < 45, plain.ToString());
+            // The latency of the runtime's freeze varies with the load of the machine, so no fixed bound: the delayed
+            // run's gap is the plain latency plus the delay, and so is larger than the plain one.
+            Assert.True(Num(plain, "froze_at_ms") - Num(plain, "requested_ms") < delayedGap, plain + " against a gap of " + delayedGap + " ms");
         }
 
         [Fact]
         public void A_dump_only_process_ends_when_its_heap_dump_is_taken_and_writes_its_exit_record_and_saves_the_time_of_a_quadratic_app()
         {
             // Main's bytes grow with n and its time with n squared: half of the bytes come at about a quarter of the time.
-            const string n = "3000";
+            const string n = "6000";
             var full = Stopwatch.StartNew();
             var cal = Proc.Run("dotnet", new[] { apps.InRun },
                 env: Proc.HookEnv("command", "inrun", Temp("quad-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_QUAD", n)), seconds: 240);
