@@ -949,7 +949,10 @@ namespace DlaDotnetTools
                 // set. The container where the set fans out does not move, and the program's field nearest above it
                 // is the one the program adds to. The walk goes backwards from that point, shortest first. It never
                 // enters the objects below the point (members that point back up), and it only passes through the
-                // dominator subtree of the top member: an object outside it can only hold the top member itself.
+                // dominator subtree of the top member: an object outside it can only hold the top member itself. When the
+                // top member hangs directly under a thread or root, because a conservative word or a local holds it, its
+                // dominator subtree stops at the container and the runtime objects that hold it (the delegate of an event)
+                // are outside it; the walk then also passes those runtime objects, so the name does not depend on the root.
                 int[]? revStart = null;
                 int[]? revSrc = null;
                 void BuildReverse()
@@ -1005,6 +1008,7 @@ namespace DlaDotnetTools
                         BuildReverse();
                     }
                     bool[] inTop = SubtreeOf(top);
+                    bool underSynthetic = idom[top] >= n;
                     bool[] belowAt = SubtreeOf(at);
                     var live = new bool[n];
                     foreach (int v in order)
@@ -1025,7 +1029,7 @@ namespace DlaDotnetTools
                             for (int e = revStart![x]; e < revStart[x + 1]; e++)
                             {
                                 int r = revSrc![e];
-                                if (r == x || !live[r] || belowAt[r] || (!inTop[r] && x != top))
+                                if (r == x || !live[r] || belowAt[r] || (!inTop[r] && x != top && !(underSynthetic && !inTop[x])))
                                 {
                                     continue;
                                 }
@@ -1039,7 +1043,7 @@ namespace DlaDotnetTools
                                         best = (key, r, x, f.Value);
                                     }
                                 }
-                                else if (inTop[r] && visited.Add(r))
+                                else if ((inTop[r] || (underSynthetic && IsRuntimeType(holderType))) && visited.Add(r))
                                 {
                                     next.Add(r);
                                     if (visited.Count > FanOutWalkLimit)

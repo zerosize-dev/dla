@@ -234,6 +234,24 @@ namespace DlaDotnet.Tests
         [InlineData("feed-first")]
         public void A_set_caught_in_publish_is_named_by_the_event_field_in_either_order_of_locals(string order)
         {
+            RunViaFanout(order, "");
+        }
+
+        /// <summary>Main also holds the event's live invocation-list array in a local, so the array is a root of its own and
+        /// retains more than anything else. The name of the set must not depend on which root reaches it first: it stays the
+        /// event field, in either order of locals and with an older session held in a local as well.</summary>
+        [Theory]
+        [InlineData("session-first", "list")]
+        [InlineData("feed-first", "list")]
+        [InlineData("session-first", "list-stale")]
+        [InlineData("feed-first", "list-stale")]
+        public void A_set_is_named_by_the_event_field_when_a_local_holds_the_invocation_list(string order, string extra)
+        {
+            RunViaFanout(order, extra);
+        }
+
+        private static void RunViaFanout(string order, string extra)
+        {
             string root = Path.Combine(Path.GetTempPath(), "dla-via-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
             Process? app = null;
@@ -263,6 +281,10 @@ namespace DlaDotnet.Tests
                 psi.ArgumentList.Add(stopFile);
                 psi.ArgumentList.Add("120");
                 psi.ArgumentList.Add(order);
+                if (extra.Length > 0)
+                {
+                    psi.ArgumentList.Add(extra);
+                }
                 psi.Environment["TMPDIR"] = shortTmp;
                 psi.Environment["DOTNET_ROLL_FORWARD"] = "LatestMajor";
                 psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
