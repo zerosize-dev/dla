@@ -160,6 +160,23 @@
         "format": "double"
       }
     },
+    "main_start_bytes": {
+      "description": ".NET command mode, exit record: the bytes allocated when `Main` started.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "main_start_ms": {
+      "description": ".NET command mode, exit record: milliseconds on the agent's clock when `Main` started\n(the start-up hook's last statement), stamped in every run, a calibration run too.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "modules": {
       "description": "Loaded modules the shim's frames refer to: `[{path, bias}]`."
     },
@@ -363,6 +380,15 @@
           "format": "uint64",
           "minimum": 0
         },
+        "cal_main_bytes": {
+          "description": ".NET heap capture: the bytes `Main` allocated in the calibration run\n(`DLA_CAPTURE_CAL_MAIN_ALLOC`); the dump's share of the work is counted against them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "dump_bytes": {
           "description": "Size in bytes of the dump the file was made from, before it was deleted.",
           "type": [
@@ -370,6 +396,22 @@
             "null"
           ],
           "format": "uint64",
+          "minimum": 0
+        },
+        "dump_only": {
+          "description": ".NET heap capture: the process was run only for this dump. Written only when true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dump_scale": {
+          "description": ".NET heap capture: the factor `m` of a dump-only process (`DLA_CAPTURE_DUMP_SCALE`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
           "minimum": 0
         },
         "error": {
@@ -386,12 +428,37 @@
             "null"
           ]
         },
+        "froze_at_ms": {
+          "description": ".NET heap capture: when the dump froze the process, in ms on the agent's clock (the\nstart of the pause its freeze witness saw). Absent when the freeze was not seen.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "kind": {
           "description": "`heap`, `histogram`, `jfr`, `nonheap` or `alloc`.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "main_start_bytes": {
+          "description": ".NET heap capture: bytes allocated when `Main` started (the start-up hook's last\nstatement), the base of the shares.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "main_start_ms": {
+          "description": ".NET heap capture: milliseconds on the agent's clock when `Main` started.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         },
         "ms": {
           "description": "Milliseconds the capture took.",
@@ -401,6 +468,14 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "requested_ms": {
+          "description": ".NET heap capture: when the dump was requested, in ms on the agent's clock, stamped\nbefore any `DLA_TEST_FREEZE_DELAY_MS`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         },
         "role": {
           "description": "What the file is (`threads.json`, `nmt summary`).",
@@ -529,6 +604,14 @@
       "properties": {
         "end_ms": {
           "description": "Milliseconds since the process started when the sampler was stopped.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "half_ms": {
+          "description": ".NET: when `Main` had allocated half of the bytes it allocated in all, in ms on the\nagent's clock, from the sampler's (time, bytes) pairs. Absent when it cannot be derived.",
           "type": [
             "number",
             "null"

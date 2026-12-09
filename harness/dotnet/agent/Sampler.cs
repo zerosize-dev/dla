@@ -14,6 +14,8 @@ namespace DlaAgent
         internal int WindowSamples;
         internal double ReadingMs;
         internal double EndMs;
+        /// <summary>The time when Main had allocated half of its bytes (main start to the end), -1 when it cannot be derived.</summary>
+        internal double HalfMs = -1;
         internal double SpentMs;
         internal string How = "interpolated";
         internal double LastSampleMs;
@@ -55,6 +57,8 @@ namespace DlaAgent
             internal double Heap;
             internal double Gen2;
             internal double Loh;
+            /// <summary>Bytes allocated when the sample ended (GC.GetTotalAllocatedBytes, the imprecise count the targets use).</summary>
+            internal long Alloc;
         }
 
         /// <summary>Held by a sample around each of its collections, and by an in-run heap dump request while the heap is frozen.</summary>
@@ -67,6 +71,7 @@ namespace DlaAgent
         private static Thread? thread;
         private static double spent;
         private static double endMs;
+        private static long endAlloc = -1;
         private static bool stopped;
         private static bool started;
         private static bool off;
@@ -120,6 +125,7 @@ namespace DlaAgent
                 }
                 stopped = true;
                 endMs = Dump.ElapsedMs;
+                endAlloc = GC.GetTotalAllocatedBytes(false);
             }
             Done.Set();
         }
@@ -156,6 +162,7 @@ namespace DlaAgent
                     s = Read(notes);
                     end = Dump.ElapsedMs;
                     s.EndMs = end;
+                    s.Alloc = GC.GetTotalAllocatedBytes(false);
                     double total;
                     lock (Mu)
                     {
@@ -267,6 +274,43 @@ namespace DlaAgent
             return env[n - 1] + slope * (t - ts[n - 1]);
         }
 
+
+        /// <summary>
+        /// The time when Main had allocated half of the bytes it allocated in all (from the start-up hook's stamp to the stop of
+        /// the sampler), found on the samples' (time, bytes) pairs by linear interpolation; -1 when the stamp, the end bytes or a
+        /// rising pair is missing. Caller holds Mu.
+        /// </summary>
+        private static double HalfOfMain(double end)
+        {
+            if (Capture.MainStartMs < 0 || Capture.MainStartBytes < 0 || !stopped || endAlloc <= Capture.MainStartBytes)
+            {
+                return -1;
+            }
+            double target = Capture.MainStartBytes + 0.5 * (endAlloc - Capture.MainStartBytes);
+            double pt = Capture.MainStartMs;
+            double pb = Capture.MainStartBytes;
+            var pts = new List<(double T, double B)>();
+            foreach (Sample s in Samples)
+            {
+                pts.Add((s.EndMs, s.Alloc));
+            }
+            pts.Add((end, endAlloc));
+            foreach ((double t, double b) in pts)
+            {
+                if (t <= pt || b < pb)
+                {
+                    continue;
+                }
+                if (b >= target)
+                {
+                    return b > pb ? pt + (t - pt) * (target - pb) / (b - pb) : t;
+                }
+                pt = t;
+                pb = b;
+            }
+            return -1;
+        }
+
         /// <summary>
         /// The reading of the exit record, or null when no sample ended before the exit path started
         /// (the reason goes to <paramref name="limitations"/>).
@@ -310,6 +354,7 @@ namespace DlaAgent
                     loh[i] = s.Loh;
                 }
                 var r = new InRunReading { EndMs = end, ReadingMs = at, SpentMs = spent, Samples = n2 };
+                r.HalfMs = HalfOfMain(end);
                 r.Values["dotnet.heap_used"] = EnvelopeAt(ts, live, at, out string how);
                 r.Values["dotnet.heap_size"] = EnvelopeAt(ts, heap, at, out _);
                 r.Values["dotnet.gen2_size"] = EnvelopeAt(ts, gen2, at, out _);

@@ -25,6 +25,7 @@ pub mod capture;
 pub mod commands;
 pub mod cover;
 mod cover_cache;
+pub mod dump_plan;
 pub mod dumps;
 pub mod feature_sites;
 pub mod r#gen;

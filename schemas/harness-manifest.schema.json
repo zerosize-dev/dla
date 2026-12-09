@@ -283,6 +283,19 @@
           "format": "uint64",
           "minimum": 0
         },
+        "dump_only": {
+          "description": "The file was taken in a process that was started only for it, at `n = dump_scale * n_k`;\nno calibration run of its own, its share is counted against the estimate of its `Main`\nbytes (an affine fit over the calibrations of the heavy points).",
+          "type": "boolean"
+        },
+        "dump_scale": {
+          "description": "For a .NET heap dump taken in a dump-only process (see `dump_only`): the factor `m`, so\nthe process ran at `n = m * n_k` of the point `k` it belongs to, and `x` is that `n`\n(the iterations the process was run for), not a point of the measured series.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "kind": {
           "description": "What the file is.",
           "$ref": "#/$defs/CaptureKind"

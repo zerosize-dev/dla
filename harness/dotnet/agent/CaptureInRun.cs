@@ -55,6 +55,8 @@ namespace DlaAgent
         {
             internal string Path = "";
             internal double Ms;
+            /// <summary>When the freeze began (the start of the pause the witness saw), -1 when it was not seen.</summary>
+            internal double FrozeAtMs = -1;
             internal long Bytes;
             internal string Via = "";
             internal double WrittenMs;
@@ -349,6 +351,57 @@ namespace DlaAgent
         /// <summary>The tool process of the capture in progress, so the exit path can end it.</summary>
         internal static volatile Process? Inflight;
 
+        /// <summary>Milliseconds on the agent's clock when Main started (the start-up hook's last statement); -1 before the stamp.</summary>
+        internal static double MainStartMs = -1;
+
+        /// <summary>Bytes allocated when Main started (see <see cref="MainStartMs"/>); -1 before the stamp.</summary>
+        internal static long MainStartBytes = -1;
+
+        private static readonly ManualResetEventSlim MainStamped = new ManualResetEventSlim(false);
+
+        /// <summary>
+        /// Stamps the start of Main: the last statement of the start-up hook, run in every command-mode process (a calibration
+        /// run, which captures nothing, too). The share targets of a capture run (DLA_CAPTURE_MAIN_ALLOC, DLA_CAPTURE_MAIN_MS) and
+        /// the shares a dump is placed by are counted from it, so a run's own start-up (the ready wait, the warm-up of the
+        /// request path) is not counted as Main's work.
+        /// </summary>
+        internal static void StampMain()
+        {
+            MainStartBytes = Allocated();
+            MainStartMs = Dump.ElapsedMs;
+            MainStamped.Set();
+        }
+
+        /// <summary>
+        /// When the in-run heap dump is requested at the earliest, ms on the agent's clock: DLA_CAPTURE_AT_MS (an absolute time of
+        /// the calibration run's clock; older harnesses), else DLA_CAPTURE_MAIN_MS after the start of Main. 0 when neither is set.
+        /// </summary>
+        private static long TargetMs()
+        {
+            long main = Env.Long("DLA_CAPTURE_MAIN_MS", 0);
+            if (main > 0)
+            {
+                return MainStartMs >= 0 ? (long)Math.Ceiling(MainStartMs) + main : main;
+            }
+            return Env.Long("DLA_CAPTURE_AT_MS", 0);
+        }
+
+        /// <summary>The bytes the in-run heap dump waits for: DLA_CAPTURE_AT_ALLOC (absolute), else DLA_CAPTURE_MAIN_ALLOC on top of the bytes allocated when Main started. 0 when neither is set.</summary>
+        private static long TargetBytes()
+        {
+            long main = Env.Long("DLA_CAPTURE_MAIN_ALLOC", 0);
+            if (main > 0)
+            {
+                return MainStartBytes >= 0 ? MainStartBytes + main : main;
+            }
+            return Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
+        }
+
+        private static bool HasTargetMs()
+        {
+            return Env.Long("DLA_CAPTURE_MAIN_MS", 0) > 0 || Env.Long("DLA_CAPTURE_AT_MS", 0) > 0;
+        }
+
         /// <summary>Starts the capture thread when DLA_CAPTURE names heap or histogram (command mode).</summary>
         internal static void StartInRun()
         {
@@ -393,7 +446,7 @@ namespace DlaAgent
         /// </summary>
         private static void ReadyRequest()
         {
-            if (Env.Long("DLA_CAPTURE_AT_MS", 0) <= 0 || !Kinds.Contains("heap"))
+            if (!HasTargetMs() || !Kinds.Contains("heap"))
             {
                 return;
             }
@@ -546,8 +599,10 @@ namespace DlaAgent
             try
             {
                 string d = Directory.CreateDirectory(Path.Combine(Env.Get("DLA_CAPTURE_DIR")!, Environment.ProcessId.ToString())).FullName;
-                long at = Env.Long("DLA_CAPTURE_AT_MS", 0);
-                long alloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
+                // The targets count from the start of Main, which the start-up hook stamps as its last statement.
+                MainStamped.Wait(10000);
+                long at = TargetMs();
+                long alloc = TargetBytes();
                 if (at > 0)
                 {
                     InRunAt(d, at, alloc);
@@ -693,7 +748,16 @@ namespace DlaAgent
             }
             if (heapRound)
             {
-                InRunHeap(d, true, (long)Math.Ceiling(askedAt), true);
+                bool taken = InRunHeap(d, true, (long)Math.Ceiling(askedAt), true);
+                if (StopAfterDump && taken)
+                {
+                    // A dump-only process: the dump is what it was started for. The exit goes through the normal path (the
+                    // exit record, with the capture note of the dump, is still written) on a thread of its own, so this
+                    // thread, which the exit path waits for, has ended by then.
+                    var exit = new Thread(() => Environment.Exit(0)) { IsBackground = true, Name = "dla-capture-exit" };
+                    exit.Start();
+                    return;
+                }
             }
             if (Kinds.Contains("histogram") && !Draining && !InStopped())
             {
@@ -764,6 +828,28 @@ namespace DlaAgent
             {
                 note.AllocCal = cal;
             }
+            if (MainStartBytes >= 0)
+            {
+                note.MainStartBytes = MainStartBytes;
+                note.MainStartMs = MainStartMs;
+            }
+            long calMain = Env.Long("DLA_CAPTURE_CAL_MAIN_ALLOC", 0);
+            if (calMain > 0)
+            {
+                note.CalMainBytes = calMain;
+            }
+            long scale = Env.Long("DLA_CAPTURE_DUMP_SCALE", 0);
+            if (scale > 0)
+            {
+                note.DumpScale = scale;
+            }
+            note.DumpOnly = StopAfterDump;
+        }
+
+        /// <summary>DLA_CAPTURE_STOP_AFTER_DUMP: the process was started only for its in-run heap dump and ends once it is taken. Never set on a measured process.</summary>
+        internal static bool StopAfterDump
+        {
+            get { return Env.Long("DLA_CAPTURE_STOP_AFTER_DUMP", 0) > 0; }
         }
 
         /// <summary>
@@ -885,7 +971,7 @@ namespace DlaAgent
                             FreezeWitness? witness = FreezeWitness.Begin();
                             try
                             {
-                                why = DiagIpc.WriteHeapDump(dump, out requested);
+                                why = DiagIpc.WriteHeapDump(dump, out _, out requested);
                             }
                             finally
                             {
@@ -969,6 +1055,7 @@ namespace DlaAgent
                     h2.AllocFrozen = froze.Bytes;
                     h2.GapMs = froze.GapMs;
                     h2.GapAt = froze.GapAt;
+                    h2.FrozeAtMs = froze.GapAt;
                     h2.Moved = froze.Moved;
                     h2.Across = froze.Across;
                 }
@@ -1167,19 +1254,19 @@ namespace DlaAgent
                 return Heap(d, seq, false);
             }
             limitations.Add("dotnet command mode: " + heapRounds + " in-run heap capture(s) taken, the newest " + held.Count + " kept");
-            long atMs = Env.Long("DLA_CAPTURE_AT_MS", 0);
+            long atMs = TargetMs();
             HeldDump newest = held[held.Count - 1];
-            limitations.Add("dotnet command mode: in-run heap dump requested at " + Ms0(newest.Ms) + " ms" + (atMs > 0 ? " (DLA_CAPTURE_AT_MS " + atMs + ")" : "") + " through " + newest.Via + ", written by " + Ms0(newest.WrittenMs) + " ms");
+            limitations.Add("dotnet command mode: in-run heap dump requested at " + Ms0(newest.Ms) + " ms" + (atMs > 0 ? " (" + (Env.Long("DLA_CAPTURE_MAIN_MS", 0) > 0 ? "DLA_CAPTURE_MAIN_MS " + Env.Long("DLA_CAPTURE_MAIN_MS", 0) + " after Main started at " + Ms0(MainStartMs) + " ms" : "DLA_CAPTURE_AT_MS " + atMs) + ")" : "") + " through " + newest.Via + ", written by " + Ms0(newest.WrittenMs) + " ms");
             foreach (HeldDump k in held)
             {
                 limitations.Add(k.AllocFrozen >= 0
                     ? "dotnet command mode: the in-run heap dump froze when the run had allocated " + k.AllocFrozen + " bytes (the agent's clock stood still for " + Ms0(k.GapMs) + " ms from " + Ms0(k.GapAt) + " ms" + (k.Moved ? "; " + k.Across + " bytes were allocated across that pause, so it may have been a stall of the agent's thread and not the freeze, which came in the same request" : "") + ")"
                     : "dotnet command mode: the freeze of the in-run heap dump was not seen (" + k.FreezeWhy + "); the dump series it belongs to is ordered by the points' n");
             }
-            long atAlloc = Env.Long("DLA_CAPTURE_AT_ALLOC", 0);
+            long atAlloc = TargetBytes();
             if (atAlloc > 0)
             {
-                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (DLA_CAPTURE_AT_ALLOC); " + newest.AllocAtRequest +  " bytes allocated when it was requested" + (bytesReachedMs >= 0 ? ", the bytes reached at " + Ms0(bytesReachedMs) + " ms" : "") + (startBytes >= 0 ? ", " + startBytes + " bytes allocated before Main started" + (startBytes >= atAlloc ? " (the target was reached then)" : "") : ""));
+                limitations.Add("dotnet command mode: the in-run heap dump was set for when the run had allocated " + atAlloc + " bytes (" + (Env.Long("DLA_CAPTURE_MAIN_ALLOC", 0) > 0 ? "DLA_CAPTURE_MAIN_ALLOC " + Env.Long("DLA_CAPTURE_MAIN_ALLOC", 0) + " on top of the " + MainStartBytes + " bytes allocated when Main started" : "DLA_CAPTURE_AT_ALLOC") + "); " + newest.AllocAtRequest +  " bytes allocated when it was requested" + (bytesReachedMs >= 0 ? ", the bytes reached at " + Ms0(bytesReachedMs) + " ms" : "") + (startBytes >= 0 ? ", " + startBytes + " bytes allocated before Main started" + (startBytes >= atAlloc ? " (the target was reached then)" : "") : ""));
             }
             string file = "dotnet-" + seq + ".heap.json";
             string helper = HelperDll();
@@ -1233,6 +1320,8 @@ namespace DlaAgent
                         Bytes = new FileInfo(final).Length,
                         DumpBytes = h.Bytes,
                         Ms = sw.ElapsedMilliseconds,
+                        RequestedMs = h.Ms,
+                        FrozeAtMs = h.FrozeAtMs >= 0 ? h.FrozeAtMs : null,
                     };
                     Stamp(chosen, h.AllocFrozen);
                     chosen.AfterMain = afterMain;

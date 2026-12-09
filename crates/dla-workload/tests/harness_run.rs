@@ -5067,3 +5067,310 @@ fn a_dotnet_series_without_a_heap_capture_runs_no_calibration() {
     assert!(!seen.contains("cal n="), "{seen}");
     assert!(!said(&out).contains("calibration"), "{}", said(&out));
 }
+
+/// A .NET command-mode workload that is a shell script, for the series whose first heavy point is
+/// too short for a dump while `Main` runs. `Main` starts at 10 ms with 300000 bytes allocated and
+/// allocates 50000 + 1000 * n bytes in `MAINSPAN` ms; the exit-time allocation after `Main` adds 20000.
+/// A process with `DLA_CAPTURE_STOP_AFTER_DUMP` (a dump-only process) writes a heap note: its dump
+/// froze while `Main` ran when `n >= LAND_N` (a request time in the note), else after `Main`
+/// returned (`after_main`). A measured run with the heap capture (`DLA_CAPTURE` names heap) writes
+/// the same note, landed unless its bytes target is over `LATE_ALLOC`. `FAIL_DUMP_N` makes the dump
+/// process at that n exit with code 3. Every run logs what it was told.
+fn dotnet_short_fixture(extra_env: Vec<(String, String)>) -> (Fx, HarnessManifest, PathBuf) {
+    let fx = fixture("", &[], &[1]);
+    let log = fx.hdir.join("seen.txt");
+    let script = r#"n=$1
+label=$2
+case "$label" in
+  *-cal) kind=cal ;;
+  *-dump-native) kind=dump ;;
+  *) kind=run ;;
+esac
+main_start=300000
+main_bytes=$((50000 + 1000 * n))
+total=$((main_start + main_bytes + 20000))
+end=$((10 + MAINSPAN))
+echo "$kind n=$n label=$label capture=${DLA_CAPTURE:-none} at_ms=${DLA_CAPTURE_MAIN_MS:-none} main_alloc=${DLA_CAPTURE_MAIN_ALLOC:-none} cal_main=${DLA_CAPTURE_CAL_MAIN_ALLOC:-none} scale=${DLA_CAPTURE_DUMP_SCALE:-none} stop=${DLA_CAPTURE_STOP_AFTER_DUMP:-none}" >> "$LOG"
+notes=""
+heap=0
+case ",${DLA_CAPTURE:-}," in *,heap,*) heap=1 ;; esac
+if [ "$heap" = 1 ]; then
+  mkdir -p "$DLA_CAPTURE_DIR/$$"
+  echo '{}' > "$DLA_CAPTURE_DIR/$$/dotnet-1.heap.json"
+  frozen=$((main_start + ${DLA_CAPTURE_MAIN_ALLOC:-0} + 5000))
+  landed=1
+  if [ "$kind" = dump ] && [ "$n" -lt "$LAND_N" ]; then landed=0; fi
+  if [ "$kind" = run ] && [ "${DLA_CAPTURE_MAIN_ALLOC:-0}" -gt "${LATE_ALLOC:-999999999}" ]; then landed=0; fi
+  if [ "$kind" = dump ] && [ "$n" = "${FAIL_DUMP_N:-0}" ]; then exit 3; fi
+  if [ "$landed" = 1 ]; then
+    notes=',"captures":[{"kind":"heap","file":"dotnet-1.heap.json","role":"heap graph, taken in the run at 30 ms","bytes":2,"ms":5,"alloc_frozen":'$frozen',"main_start_bytes":'$main_start',"cal_main_bytes":'${DLA_CAPTURE_CAL_MAIN_ALLOC:-0}',"requested_ms":30.0,"froze_at_ms":36.0,"dump_scale":'${DLA_CAPTURE_DUMP_SCALE:-0}',"dump_only":'$([ -n "$DLA_CAPTURE_STOP_AFTER_DUMP" ] && echo true || echo false)'}]'
+  else
+    notes=',"captures":[{"kind":"heap","file":"dotnet-1.heap.json","role":"heap graph, requested in the run at 31 ms but frozen after Main returned (an exit dump)","bytes":2,"ms":5,"after_main":true,"alloc_frozen":'$total',"main_start_bytes":'$main_start',"cal_main_bytes":'${DLA_CAPTURE_CAL_MAIN_ALLOC:-0}'}]'
+  fi
+fi
+if [ -n "$DLA_CAPTURE_STOP_AFTER_DUMP" ]; then end=40; fi
+printf '{"dla_harness":1,"phase":"exit","pid":%s,"runtime":"dotnet","x":%s,"t_ms":%s,"argv":["p.sh","%s"],"values":{"dotnet.heap_used":1000,"dotnet.allocated_bytes":%s},"main_start_ms":10,"main_start_bytes":%s,"in_run":{"end_ms":%s,"samples":3}%s}\n' $$ "$n" "$end" "$n" "$total" "$main_start" "$end" "$notes" >> "$DLA_HARNESS_OUT"
+"#;
+    fs::write(fx.work.join("p.sh"), script).unwrap();
+    let mut env = vec![
+        (s("LOG"), log.display().to_string()),
+        (s("LAND_N"), s("30")),
+        (s("MAINSPAN"), s("40")),
+    ];
+    env.extend(extra_env);
+    let mut m = manifest(Runtime::Dotnet, &["sh", "p.sh", "{n}", "{label}"], env, 10);
+    m.iterations = 8;
+    write_manifest(&fx, &m);
+    (fx, m, log)
+}
+
+fn heap_files(out: &RunOutput) -> Vec<&dla_core::harness::CaptureFile> {
+    let mut v: Vec<_> = out
+        .captures
+        .iter()
+        .filter(|c| c.kind == dla_core::harness::CaptureKind::Heap)
+        .collect();
+    v.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+    v
+}
+
+#[test]
+fn a_series_whose_first_heavy_point_is_too_short_takes_its_dumps_in_dump_only_processes_at_m_times_n()
+ {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_short_fixture(vec![]);
+    // The plain series first: the measured series of the capture run must be the same one.
+    let plain = run_points(&fx.ctx, &m, &RunOptions::default()).unwrap();
+    let plain_x: Vec<f64> = load(&fx, &plain, 0).points.iter().map(|p| p.x).collect();
+    fs::remove_file(&log).unwrap();
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    // The measured series: nine points at n = step * k, one process each, no heap dump asked of them.
+    let series = load(&fx, &out, 0);
+    let xs: Vec<f64> = series.points.iter().map(|p| p.x).collect();
+    assert_eq!(xs, plain_x);
+    assert_eq!(xs, (1..=9).map(|k| k as f64 * 10.0).collect::<Vec<_>>());
+    assert_eq!(
+        out.processes, 9,
+        "dump-only processes are not measured processes: {seen}"
+    );
+    assert_eq!(out.exits.len(), 9, "{:?}", out.exits);
+    assert!(
+        out.exits.iter().all(|(l, _)| !l.contains("dump")),
+        "{:?}",
+        out.exits
+    );
+    for k in [1u64, 4, 6, 9] {
+        let n = k * 10;
+        // Main ran 40 ms: half of its bytes is half of 50000 + 1000 n, and the time is 20 ms.
+        let want = format!(
+            "run n={n} label=p{k}-native capture=none at_ms=20 main_alloc={} cal_main={} scale=none stop=none\n",
+            (70_000 + 1000 * n) / 2,
+            70_000 + 1000 * n
+        );
+        assert!(seen.contains(&want), "p{k}: {seen}");
+    }
+    // The first heavy point: m = 2 (n = 20) froze after Main, m = 3 (n = 30) landed; the same m after it.
+    // The bytes target is an affine fit of Main's bytes against n (50000 + 1000 n exactly).
+    for (label, n, m) in [
+        ("p1", 20u64, 2),
+        ("p1", 30, 3),
+        ("p4", 120, 3),
+        ("p6", 180, 3),
+        ("p9", 270, 3),
+    ] {
+        let want = format!(
+            "dump n={n} label={label}-dump-native capture=heap at_ms=1 main_alloc={} cal_main={} scale={m} stop=1\n",
+            (70_000 + 1000 * n) / 2,
+            70_000 + 1000 * n
+        );
+        let want = want.replace(
+            "at_ms=1 ",
+            &format!("at_ms={} ", seen_at_ms(&seen, &label.replace('p', ""), n)),
+        );
+        assert!(seen.contains(&want), "{label} n={n}: {seen}");
+    }
+    // Every dump process comes after the last measured point.
+    let last_run = seen.rfind("run n=90 ").unwrap();
+    assert!(seen.find("dump n=20").unwrap() > last_run, "{seen}");
+    // The captures: heap files at the dump n, labelled so, with the factor, and nothing at the points.
+    let heap = heap_files(&out);
+    assert_eq!(
+        heap.iter()
+            .map(|c| (c.label.as_str(), c.x))
+            .collect::<Vec<_>>(),
+        vec![
+            ("p1-dump-native", Some(30.0)),
+            ("p4-dump-native", Some(120.0)),
+            ("p6-dump-native", Some(180.0)),
+            ("p9-dump-native", Some(270.0)),
+        ]
+    );
+    assert!(heap.iter().all(|c| c.dump_scale == Some(3) && c.dump_only));
+    // x_work: n_dump times the share of Main's work at the freeze, (95000 + 5000) / 190000 at p4.
+    assert_eq!(heap[1].x_work, Some(63.2), "{:?}", heap[1]);
+    assert_eq!(out.dump_scale, Some(3));
+    // Only the landed attempt of the first heavy point is left on disk.
+    let cap1 = fx.hdir.join("out/p1-dump-native/capture");
+    assert_eq!(
+        fs::read_dir(&cap1).unwrap().count(),
+        1,
+        "one attempt's files"
+    );
+    let said = said(&out);
+    assert!(
+        said.contains("p1-native: Main ran 40 ms, under the 300 ms a dump needs"),
+        "{said}"
+    );
+    assert!(
+        said.contains("m=2 (n=20): the dump froze after Main returned"),
+        "{said}"
+    );
+    assert!(
+        said.contains("at m=3 times n of each heavy point"),
+        "{said}"
+    );
+    // The summarize command reads the four dump files in x order, once.
+    let cmds =
+        dla_workload::harness::capture::summarize_commands(&out.captures, &|p| p.to_owned(), false);
+    let heap_cmds: Vec<&String> = cmds
+        .iter()
+        .filter(|c| c.starts_with("dla summarize heap-graph"))
+        .collect();
+    assert_eq!(heap_cmds.len(), 1, "{cmds:?}");
+    let at = |l: &str| heap_cmds[0].find(&format!("{l}/capture")).unwrap();
+    assert!(
+        at("p1-dump-native") < at("p4-dump-native") && at("p6-dump-native") < at("p9-dump-native")
+    );
+}
+
+/// The `DLA_CAPTURE_MAIN_MS` the log shows for the dump-only process `p<k>` at `n`.
+fn seen_at_ms(seen: &str, k: &str, n: u64) -> String {
+    let line = seen
+        .lines()
+        .find(|l| l.starts_with(&format!("dump n={n} label=p{k}-dump-native")))
+        .unwrap_or_else(|| panic!("no dump line for p{k} at {n}: {seen}"));
+    line.split("at_ms=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_dump_process_that_exits_with_a_code_is_dropped_and_is_no_failed_point() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_short_fixture(vec![(s("FAIL_DUMP_N"), s("120"))]);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    // The p4 dump process ran once at m = 3 and exited with 3: no retry at another m, no failed point.
+    assert_eq!(seen.matches("label=p4-dump-native").count(), 1, "{seen}");
+    assert_eq!(out.processes, 9);
+    assert!(
+        out.exits.iter().all(|(_, c)| *c == Some(0)),
+        "{:?}",
+        out.exits
+    );
+    assert_eq!(load(&fx, &out, 0).points.len(), 9);
+    let labels: Vec<&str> = heap_files(&out)
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec!["p1-dump-native", "p6-dump-native", "p9-dump-native"]
+    );
+    assert!(
+        said(&out)
+            .contains("dump-only processes dropped: p4-dump-native (n=120): it exited with code 3"),
+        "{}",
+        said(&out)
+    );
+}
+
+#[test]
+fn a_long_main_keeps_its_dump_in_the_measured_run_and_retries_at_30_percent_of_main() {
+    if !have(&["sh"]) {
+        return;
+    }
+    // Main runs 400 ms: long enough. The 50% share (over LATE_ALLOC) freezes after Main; the 30% one lands.
+    let (fx, m, log) = dotnet_short_fixture(vec![
+        (s("MAINSPAN"), s("400")),
+        (s("LATE_ALLOC"), s("35000")),
+    ]);
+    let opts = RunOptions {
+        capture: heap_only(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    assert!(!seen.contains("dump n="), "no dump-only process: {seen}");
+    assert_eq!(out.dump_scale, None);
+    // p1: n = 10, Main bytes 80000: the first run asks for 40000 bytes (50%) and 200 ms, the rerun for
+    // 24000 (30%) and 120 ms; both counted from Main's own start.
+    let first = "run n=10 label=p1-native capture=heap at_ms=200 main_alloc=40000 cal_main=80000";
+    let again = "run n=10 label=p1-native capture=heap at_ms=120 main_alloc=24000 cal_main=80000";
+    let (a, b) = (
+        seen.find(first).expect(first),
+        seen.find(again).expect(again),
+    );
+    assert!(a < b, "{seen}");
+    assert!(
+        said(&out).contains("the in-run heap dump froze after Main returned (requested at 31 ms); the point ran again with the dump requested at 30% of its work"),
+        "{}",
+        said(&out)
+    );
+    let heap = heap_files(&out);
+    assert_eq!(heap.len(), 4);
+    assert!(
+        heap.iter()
+            .all(|c| c.label.ends_with("-native") && !c.label.contains("dump") && !c.dump_only)
+    );
+    assert!(
+        said(&out).contains("taken in the measured runs"),
+        "{}",
+        said(&out)
+    );
+}
+
+#[test]
+fn a_histogram_capture_next_to_a_dump_only_heap_keeps_its_round_at_the_share_and_takes_no_heap() {
+    if !have(&["sh"]) {
+        return;
+    }
+    let (fx, m, log) = dotnet_short_fixture(vec![]);
+    let opts = RunOptions {
+        capture: "heap,histogram".parse().unwrap(),
+        ..RunOptions::default()
+    };
+    let out = run_points(&fx.ctx, &m, &opts).unwrap();
+    let seen = fs::read_to_string(&log).unwrap();
+    // Calibration does not depend on the heap kind being in the measured run's capture set: the
+    // heavy points calibrated, the measured run keeps the histogram and its share targets, no heap.
+    assert_eq!(seen.matches("cal n=").count(), 4, "{seen}");
+    assert!(
+        seen.contains(
+            "run n=40 label=p4-native capture=histogram at_ms=20 main_alloc=55000 cal_main=110000"
+        ),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("run n=40 label=p4-native capture=heap"),
+        "{seen}"
+    );
+    assert_eq!(heap_files(&out).len(), 4);
+}

@@ -75,6 +75,8 @@ mod tests {
             sha256: None,
             pruned: false,
             x_work: None,
+            dump_scale: None,
+            dump_only: false,
         }
     }
 

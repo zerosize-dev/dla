@@ -45,6 +45,20 @@ namespace DlaAgent
         internal long? AllocCal;
         /// <summary>Heap capture: the in-run dump was requested while Main ran but frozen after Main returned (an exit dump).</summary>
         internal bool AfterMain;
+        /// <summary>Heap capture: when the in-run dump froze the process (ms on the agent's clock, the start of the pause the freeze witness saw).</summary>
+        internal double? FrozeAtMs;
+        /// <summary>Heap capture: when the dump was requested (ms on the agent's clock), stamped before any DLA_TEST_FREEZE_DELAY_MS.</summary>
+        internal double? RequestedMs;
+        /// <summary>Heap capture: bytes allocated when Main started, the start-up hook's last statement (the base of the share targets).</summary>
+        internal long? MainStartBytes;
+        /// <summary>Heap capture: ms when Main started (the same stamp).</summary>
+        internal double? MainStartMs;
+        /// <summary>Heap capture: DLA_CAPTURE_DUMP_SCALE, the factor m of a dump-only process (n = m * n of the point).</summary>
+        internal long? DumpScale;
+        /// <summary>Heap capture: the process was run only for this dump (DLA_CAPTURE_STOP_AFTER_DUMP).</summary>
+        internal bool DumpOnly;
+        /// <summary>Heap capture: the bytes of Main the dump's share is taken of (DLA_CAPTURE_CAL_MAIN_ALLOC).</summary>
+        internal long? CalMainBytes;
     }
 
     /// <summary>One probe reading.</summary>
@@ -250,6 +264,13 @@ namespace DlaAgent
                 w.WriteStartObject();
                 Head(w, phase, x);
                 w.WriteBoolean("gc_forced", forceGc);
+                if (phase == "exit" && Capture.MainStartMs >= 0)
+                {
+                    // The start-up hook's last statement, stamped in every command-mode run (a calibration run too):
+                    // the base the share targets of a capture run and the shares of a dump are counted from.
+                    w.WriteNumber("main_start_ms", Math.Round(Capture.MainStartMs, 1));
+                    w.WriteNumber("main_start_bytes", Capture.MainStartBytes);
+                }
                 WriteMap(w, "values", values);
                 if (pre != null)
                 {
@@ -268,6 +289,7 @@ namespace DlaAgent
                     w.WriteNumber("window_samples", inRun.WindowSamples);
                     w.WriteNumber("reading_ms", inRun.ReadingMs);
                     w.WriteNumber("end_ms", inRun.EndMs);
+                    if (inRun.HalfMs >= 0) { w.WriteNumber("half_ms", Math.Round(inRun.HalfMs, 1)); }
                     w.WriteNumber("spent_ms", inRun.SpentMs);
                     w.WriteString("statistic", "floor-at-three-quarters");
                     w.WriteString("how", inRun.How);
@@ -338,6 +360,13 @@ namespace DlaAgent
                         if (c.AllocStart != null) { w.WriteNumber("alloc_start", c.AllocStart.Value); }
                         if (c.AllocCal != null) { w.WriteNumber("alloc_cal", c.AllocCal.Value); }
                         if (c.AfterMain) { w.WriteBoolean("after_main", true); }
+                        if (c.FrozeAtMs != null) { w.WriteNumber("froze_at_ms", Math.Round(c.FrozeAtMs.Value, 1)); }
+                        if (c.RequestedMs != null) { w.WriteNumber("requested_ms", Math.Round(c.RequestedMs.Value, 1)); }
+                        if (c.MainStartBytes != null) { w.WriteNumber("main_start_bytes", c.MainStartBytes.Value); }
+                        if (c.MainStartMs != null) { w.WriteNumber("main_start_ms", Math.Round(c.MainStartMs.Value, 1)); }
+                        if (c.CalMainBytes != null) { w.WriteNumber("cal_main_bytes", c.CalMainBytes.Value); }
+                        if (c.DumpScale != null) { w.WriteNumber("dump_scale", c.DumpScale.Value); }
+                        if (c.DumpOnly) { w.WriteBoolean("dump_only", true); }
                         if (c.Error != null) { w.WriteString("error", c.Error); }
                         w.WriteEndObject();
                     }

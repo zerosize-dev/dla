@@ -13,6 +13,9 @@ using System.Threading;
 // window, as a collection of the sampler does; only a test of the gate wait sets it.
 // INRUN_FINE=<kb> makes each pass add one array of that many KB and sleep 1 ms, so the bytes allocated grow in
 // small steps; only a test of the request time for a small target sets it.
+// INRUN_QUAD=<n> makes Main do n passes instead: pass i spins for i units and adds one array of 1 KB, so its bytes grow
+// linearly and its time quadratically with n, as the price-feed fixture's does; only the tests of the dump-only process
+// (it ends when its heap dump is taken) and of the share targets set it.
 public sealed class Bag
 {
     public List<byte[]> Items = new List<byte[]>();
@@ -25,6 +28,16 @@ public static class Program
         int ms = args.Length > 0 ? int.Parse(args[0]) : 3000;
         HoldGate();
         var bag = new Bag();
+        if (int.TryParse(Environment.GetEnvironmentVariable("INRUN_QUAD"), out int quad) && quad > 0)
+        {
+            for (int i = 0; i < quad; i++)
+            {
+                Thread.SpinWait(i * 8);
+                bag.Items.Add(new byte[1024]);
+            }
+            GC.KeepAlive(bag);
+            return 0;
+        }
         DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
         int fineKb = int.TryParse(Environment.GetEnvironmentVariable("INRUN_FINE"), out int kb) ? kb : 0;
         while (DateTime.UtcNow < end)

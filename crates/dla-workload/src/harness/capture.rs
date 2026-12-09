@@ -266,6 +266,17 @@ impl FromStr for NativeTool {
     }
 }
 
+/// The label of the dump-only process of point `k`: `p<k>-dump-native`. It keeps the `-native`
+/// suffix the summaries read a command-mode series by, and it is unique among the heap captures.
+pub fn dump_label(k: u32) -> String {
+    format!("p{k}-dump-native")
+}
+
+/// Whether `label` (or a directory name under `out/`) is that of a dump-only process.
+pub fn is_dump_label(label: &str) -> bool {
+    label.starts_with('p') && label.ends_with("-dump-native")
+}
+
 /// The points `k` (1-based, of `total`) that take the heavy captures in command mode: the
 /// end of the warm-up, the last point and evenly spaced points between, at most `want`.
 pub fn select_points(total: u32, warmup: u32, want: u32) -> BTreeSet<u32> {
@@ -858,6 +869,13 @@ pub fn gather(
                 } else {
                     None
                 },
+                dump_scale: if kind == CaptureKind::Heap {
+                    note.and_then(|(_, c)| c.dump_scale)
+                } else {
+                    None
+                },
+                dump_only: kind == CaptureKind::Heap
+                    && note.is_some_and(|(_, c)| c.dump_only == Some(true)),
             });
         }
     }
@@ -865,15 +883,34 @@ pub fn gather(
 }
 
 /// The iterations a .NET command-mode heap dump had done when it froze the process: the
-/// point's `x` times the share of the run's allocated bytes done by then, from the bytes
-/// allocated at the freeze (`alloc_frozen`), before `Main` (`alloc_start`) and by the
-/// calibration run (`alloc_cal`). `None` when a number is missing or out of range. One decimal.
-fn x_work(c: &DumpCapture, x: Option<f64>) -> Option<f64> {
-    let (frozen, start, cal) = (c.alloc_frozen?, c.alloc_start?, c.alloc_cal?);
-    if cal <= start || frozen < start {
-        return None;
-    }
-    let w = x? * (frozen - start) as f64 / (cal - start) as f64;
+/// point's `x` times the share of `Main`'s allocated bytes done by then.
+///
+/// A new record (the agent stamped the start of `Main`, `main_start_bytes`, and was given the
+/// calibration run's `Main` bytes, `cal_main_bytes`) counts the share as `(alloc_frozen -
+/// main_start_bytes) / cal_main_bytes`: the base is `Main`'s own work in the calibration run
+/// (its whole-run bytes less its own start bytes), and the start is this run's own stamp, so
+/// neither the run's start-up nor the exit-time allocation after `Main` is counted twice. An
+/// old record (without the two fields) keeps the old share, `(alloc_frozen - alloc_start) /
+/// (alloc_cal - alloc_start)`, `alloc_start` being the bytes before the warm-up of the request.
+/// `None` when a number is missing or out of range. One decimal.
+pub(crate) fn x_work(c: &DumpCapture, x: Option<f64>) -> Option<f64> {
+    let frozen = c.alloc_frozen?;
+    let share = match (c.main_start_bytes, c.cal_main_bytes) {
+        (Some(start), Some(base)) => {
+            if base == 0 || frozen < start {
+                return None;
+            }
+            (frozen - start) as f64 / base as f64
+        }
+        _ => {
+            let (start, cal) = (c.alloc_start?, c.alloc_cal?);
+            if cal <= start || frozen < start {
+                return None;
+            }
+            (frozen - start) as f64 / (cal - start) as f64
+        }
+    };
+    let w = x? * share;
     let w = (w * 10.0).round() / 10.0;
     (w.is_finite() && w > 0.0).then_some(w)
 }
@@ -1271,7 +1308,8 @@ pub fn shim_dump_commands(
     let mut found: Vec<(String, u64, String)> = Vec::new();
     for e in rd.flatten() {
         let label = e.file_name().to_string_lossy().into_owned();
-        if !e.path().join(SHIM_DUMP).is_file() {
+        // A dump-only process of a short .NET point is no point of the series: whatever it left is not read as one.
+        if is_dump_label(&label) || !e.path().join(SHIM_DUMP).is_file() {
             continue;
         }
         let rest = label.strip_prefix('p').unwrap_or(&label);
@@ -1385,6 +1423,8 @@ mod tests {
             sha256: None,
             pruned: false,
             x_work: None,
+            dump_scale: None,
+            dump_only: false,
         }
     }
 
@@ -1753,6 +1793,190 @@ mod tests {
         assert_eq!(x_work(note(Some(4), Some(5), Some(10)), x), None);
         assert_eq!(x_work(note(Some(5), Some(5), Some(10)), x), None);
         assert_eq!(x_work(note(Some(8), Some(1), Some(10)), None), None);
+    }
+
+    /// The `x_work` of one heap note read by `gather`, and the file it made.
+    fn heap_file_of(note: DumpCapture, x: Option<f64>) -> CaptureFile {
+        let dir = tempfile::tempdir().unwrap();
+        let label_dir = dir.path().join("p1-dump-native");
+        let d = label_dir.join(DIR).join("100");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("dotnet-1.heap.json"), b"{}").unwrap();
+        let notes = AgentNotes {
+            records: vec![(x, vec![note])],
+        };
+        let (mut files, _) = gather(
+            &label_dir,
+            "harness/H1/out/p1-dump-native",
+            "p1-dump-native",
+            Some(100),
+            &notes,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(files.len(), 1, "{files:?}");
+        files.remove(0)
+    }
+
+    #[test]
+    fn four_dump_only_heap_files_and_four_measured_alloc_files_give_one_heap_graph_command_in_x_order()
+     {
+        let dump = |k: u32, x: f64, seq: u32| {
+            let mut f = file(
+                CaptureKind::Heap,
+                &dump_label(k),
+                seq,
+                x,
+                &format!(
+                    "harness/H1/out/{}/capture/1/dotnet-1.heap.json",
+                    dump_label(k)
+                ),
+            );
+            f.dump_scale = Some(4);
+            f.dump_only = true;
+            f
+        };
+        let alloc = |k: u32, x: f64| {
+            file(
+                CaptureKind::Alloc,
+                &format!("p{k}-native"),
+                1,
+                x,
+                &format!("harness/H1/out/p{k}-native/capture/1/dotnet-1.alloc.json"),
+            )
+        };
+        // Listed out of order: the command reads the dumps by x, the dump-only n (4 times the point's).
+        let files = vec![
+            dump(9, 32040.0, 1),
+            alloc(1, 890.0),
+            dump(1, 3560.0, 1),
+            alloc(4, 3560.0),
+            dump(6, 21360.0, 1),
+            alloc(6, 5340.0),
+            dump(4, 14240.0, 1),
+            alloc(9, 8010.0),
+        ];
+        let cmds = summarize_commands(&files, &|p| p.to_owned(), false);
+        let graphs: Vec<&String> = cmds
+            .iter()
+            .filter(|c| c.starts_with("dla summarize heap-graph"))
+            .collect();
+        assert_eq!(graphs.len(), 1, "{cmds:?}");
+        let paths: Vec<&str> = graphs[0]
+            .strip_prefix("dla summarize heap-graph ")
+            .unwrap()
+            .split(' ')
+            .collect();
+        assert_eq!(
+            paths,
+            [1, 4, 6, 9]
+                .map(|k| format!(
+                    "harness/H1/out/{}/capture/1/dotnet-1.heap.json",
+                    dump_label(k)
+                ))
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        // The labels are heap-unique and command-mode ones (`-native`), so no group per label is made.
+        assert!(files.iter().all(|f| f.label.ends_with("-native")));
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.contains("p1-native/capture") && c.contains("heap-graph"))
+        );
+    }
+
+    #[test]
+    fn a_dump_only_directory_is_no_point_for_the_shim_dump_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        for label in ["p1-native", "p2-native", "p1-dump-native", "p4-dump-native"] {
+            fs::create_dir_all(out.join(label)).unwrap();
+            fs::write(out.join(label).join(SHIM_DUMP), b"{}\n").unwrap();
+        }
+        assert!(is_dump_label("p4-dump-native") && !is_dump_label("p4-native"));
+        let cmds = shim_dump_commands(out, "H1", &|p| p.to_owned());
+        assert!(!cmds.is_empty(), "the measured points are listed");
+        assert!(cmds.iter().all(|c| !c.contains("dump-native")), "{cmds:?}");
+        assert!(
+            cmds[0].contains("p1-native") && cmds[0].contains("p2-native"),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn x_work_counts_a_new_record_from_its_own_main_start_against_the_calibrations_main_bytes() {
+        let heap = |frozen, start, cal_main, alloc_start, alloc_cal| DumpCapture {
+            kind: Some("heap".into()),
+            file: Some("dotnet-1.heap.json".into()),
+            bytes: Some(2),
+            alloc_frozen: frozen,
+            main_start_bytes: start,
+            cal_main_bytes: cal_main,
+            alloc_start,
+            alloc_cal,
+            ..DumpCapture::default()
+        };
+        // New: n * (frozen - main_start) / cal_main_bytes. Frozen 1.25 MB after the stamp of a
+        // 2.5 MB Main: half of 4000.
+        let new = heap(
+            Some(1_900_000),
+            Some(650_000),
+            Some(2_500_000),
+            Some(10),
+            Some(3_300_000),
+        );
+        assert_eq!(heap_file_of(new, Some(4000.0)).x_work, Some(2000.0));
+        // The start before the warm-up (alloc_start) and the whole-run bytes (alloc_cal) of the old record are not used
+        // when the two new fields are there: they would give 4000 * 1_899_990 / 3_299_990 = 2303.0.
+        let old = heap(Some(1_900_000), None, None, Some(10), Some(3_300_000));
+        assert_eq!(heap_file_of(old, Some(4000.0)).x_work, Some(2303.0));
+        // One of the two new fields alone is an old record.
+        let half = heap(
+            Some(1_900_000),
+            Some(650_000),
+            None,
+            Some(10),
+            Some(3_300_000),
+        );
+        assert_eq!(heap_file_of(half, Some(4000.0)).x_work, Some(2303.0));
+        // Frozen before the stamp, or an empty base: no x_work.
+        let before = heap(Some(600_000), Some(650_000), Some(2_500_000), None, None);
+        assert_eq!(heap_file_of(before, Some(4000.0)).x_work, None);
+        let empty = heap(Some(900_000), Some(650_000), Some(0), None, None);
+        assert_eq!(heap_file_of(empty, Some(4000.0)).x_work, None);
+    }
+
+    #[test]
+    fn a_dump_only_note_makes_a_file_with_the_scale_and_the_flag_and_an_old_note_has_neither() {
+        let note = |scale, only| DumpCapture {
+            kind: Some("heap".into()),
+            file: Some("dotnet-1.heap.json".into()),
+            bytes: Some(2),
+            dump_scale: scale,
+            dump_only: only,
+            ..DumpCapture::default()
+        };
+        let f = heap_file_of(note(Some(4), Some(true)), Some(3560.0));
+        assert_eq!(
+            (f.dump_scale, f.dump_only, f.x),
+            (Some(4), true, Some(3560.0))
+        );
+        let f = heap_file_of(note(None, None), Some(890.0));
+        assert_eq!((f.dump_scale, f.dump_only), (None, false));
+        // A reader of an old captures.json: the fields are absent and read as unset.
+        let old: CaptureFile = serde_json::from_value(serde_json::json!({
+            "kind": "heap", "path": "p", "label": "p1-native", "seq": 1, "bytes": 1,
+            "captured_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!((old.dump_scale, old.dump_only), (None, false));
+        assert!(
+            !serde_json::to_string(&old).unwrap().contains("dump_"),
+            "unset fields are left out"
+        );
     }
 
     #[test]

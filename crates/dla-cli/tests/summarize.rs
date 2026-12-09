@@ -936,6 +936,94 @@ fn per_point_dumps_are_ordered_by_the_work_done_when_each_froze() {
     assert_eq!(v["gate"], "pass", "{v}");
 }
 
+impl Project {
+    /// Marks every heap capture of `captures.json` as taken in a dump-only process with factor `m`.
+    fn mark_dump_only(&self, m: u32) {
+        let list = self.run_dir.join("harness/H1/captures.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&list).unwrap()).unwrap();
+        for f in v["files"].as_array_mut().unwrap() {
+            f["dump_scale"] = serde_json::json!(m);
+            f["dump_only"] = serde_json::json!(true);
+        }
+        fs::write(&list, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn dumps_taken_in_dump_only_processes_say_so_and_do_not_call_their_n_points_of_the_series() {
+    let dump = |items| model(8, T0, items, 5).dump;
+    // Heavy points 1, 4, 6 at m = 4: n = 3560, 14240, 21360, placed by the work done at the freeze.
+    let p = Project::new();
+    let files = [
+        p.capture_work(
+            "p6-dump-native",
+            3,
+            Some(21360.0),
+            Some(12000.0),
+            &dump(600),
+        ),
+        p.capture_work("p1-dump-native", 1, Some(3560.0), Some(1800.0), &dump(200)),
+        p.capture_work("p4-dump-native", 2, Some(14240.0), Some(7000.0), &dump(400)),
+    ];
+    p.mark_dump_only(4);
+    let v = ok(p.path(), &heap_graph_args(&files));
+    assert_eq!(v["gate"], "pass", "{v}");
+    assert_eq!(v["n_values"], serde_json::json!([1800.0, 7000.0, 12000.0]));
+    assert_eq!(v["dump_scale"], 4);
+    assert_eq!(v["dump_only"], true);
+    let s: Value =
+        serde_json::from_str(&fs::read_to_string(p.run_dir.join("series/S1.json")).unwrap())
+            .unwrap();
+    let lim = s["limitations"][0].as_str().unwrap();
+    assert!(
+        lim.contains("dump-only processes at n = m * n_k of the measured points (m = 4)"),
+        "{lim}"
+    );
+    assert!(
+        lim.contains("n of the processes: 3560, 21360, 14240")
+            || lim.contains("n of the processes: 3560, 14240, 21360"),
+        "{lim}"
+    );
+    assert!(
+        !lim.contains("against its calibration run") && !lim.contains("n of the points"),
+        "{lim}"
+    );
+    let g = &p.evidence("growth-series")[0];
+    let lines: Vec<&str> = g["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.as_str())
+        .collect();
+    assert!(
+        lines.iter().any(|l| l
+            .contains("one dump-only process per dump (m = 4 times n of the measured point)")
+            && !l.contains("calibration run;")),
+        "{lines:?}"
+    );
+    // Without the marks (dumps of the measured runs) the text is the old one, and carries no scale.
+    let q = Project::new();
+    let plain = [
+        q.capture_work("p6-native", 3, Some(6000.0), Some(5200.0), &dump(600)),
+        q.capture_work("p1-native", 1, Some(1000.0), Some(900.0), &dump(200)),
+        q.capture_work("p4-native", 2, Some(4000.0), Some(3500.0), &dump(400)),
+    ];
+    let v = ok(q.path(), &heap_graph_args(&plain));
+    assert!(
+        v.get("dump_scale").is_none() && v.get("dump_only").is_none(),
+        "{v}"
+    );
+    let s: Value =
+        serde_json::from_str(&fs::read_to_string(q.run_dir.join("series/S1.json")).unwrap())
+            .unwrap();
+    let lim = s["limitations"][0].as_str().unwrap();
+    assert!(
+        lim.contains("against its calibration run (n of the points:"),
+        "{lim}"
+    );
+    assert!(!lim.contains("dump-only"), "{lim}");
+}
+
 #[test]
 fn a_per_point_series_that_mixes_modes_or_repeats_x_is_refused() {
     let msg = |e: &Value| e["message"].as_str().unwrap().to_owned();

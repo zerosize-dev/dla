@@ -329,14 +329,25 @@ pub struct Estimate {
     pub modes: u64,
     /// The largest heap dump of the harness's earlier captures, else of any harness.
     pub largest: u64,
+    /// A .NET command-mode series, whose dumps may be taken in dump-only processes at `m`
+    /// times n (see `dump_plan`). A dump of a process that ran 8 times n is not 8 times larger:
+    /// its size is a runtime base of about 150 MB plus a small slope per iteration (about
+    /// 2.3 KB), so the estimate is the largest dump kept before times 1.5, not scaled by `m`.
+    pub scaled: bool,
 }
 
 impl Estimate {
     /// Bytes the run writes.
     pub fn bytes(&self) -> u64 {
-        self.dumps
+        let bytes = self
+            .dumps
             .saturating_mul(self.modes)
-            .saturating_mul(self.largest)
+            .saturating_mul(self.largest);
+        if self.scaled {
+            bytes.saturating_add(bytes / 2)
+        } else {
+            bytes
+        }
     }
 }
 
@@ -387,6 +398,8 @@ pub fn estimate(ctx: &ToolCtx, manifest: &HarnessManifest, opts: &RunOptions) ->
         dumps,
         modes,
         largest,
+        scaled: manifest.runtime == dla_core::runtime::Runtime::Dotnet
+            && manifest.mode == HarnessMode::Command,
     })
 }
 
@@ -620,6 +633,8 @@ mod tests {
             sha256: None,
             pruned: false,
             x_work: None,
+            dump_scale: None,
+            dump_only: false,
         }
     }
 
@@ -656,6 +671,31 @@ mod tests {
             None
         );
         assert_eq!(largest_dump(&lists, "H2"), Some(5_000_000));
+    }
+
+    #[test]
+    fn a_scaled_run_is_estimated_at_one_and_a_half_times_not_at_m_times() {
+        // Dumps of 155 MB at n = 890 and 171 MB at 8010 (a base plus about 2.3 KB per iteration).
+        let plain = Estimate {
+            dumps: 4,
+            modes: 1,
+            largest: 171_339_776,
+            scaled: false,
+        };
+        let scaled = Estimate {
+            scaled: true,
+            ..plain
+        };
+        assert_eq!(plain.bytes(), 4 * 171_339_776);
+        assert!(scaled.bytes() > plain.bytes());
+        assert!(
+            scaled.bytes() <= plain.bytes() * 3 / 2,
+            "{} against {}",
+            scaled.bytes(),
+            plain.bytes()
+        );
+        // The dump of the process that ran 8 times n (about 225 MB) fits the margin; 8 times the size would not.
+        assert!(225_000_000 < scaled.largest * 3 / 2 && 8 * scaled.largest > scaled.bytes());
     }
 
     #[test]

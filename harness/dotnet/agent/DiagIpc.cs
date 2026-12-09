@@ -68,9 +68,10 @@ namespace DlaAgent
         /// <paramref name="sentMs"/> is the agent time at which the request was sent: the heap is
         /// frozen a few milliseconds later.
         /// </summary>
-        internal static string? WriteHeapDump(string path, out double sentMs)
+        internal static string? WriteHeapDump(string path, out double sentMs, out double requestedMs)
         {
             sentMs = Dump.ElapsedMs;
+            requestedMs = sentMs;
             try
             {
                 string pathToUse = OperatingSystem.IsWindows() ? "\"" + path + "\"" : path;
@@ -102,6 +103,15 @@ namespace DlaAgent
                         {
                             byte[] msg = Message((byte)id, pathToUse);
                             sentMs = Dump.ElapsedMs;
+                            requestedMs = sentMs;
+                            // Test only: a slow runtime is simulated by a pause between the request time that is recorded
+                            // and the write to the socket (macOS freezes 20 to 44 ms after the request). Unset: ignored.
+                            long testDelay = Env.Long("DLA_TEST_FREEZE_DELAY_MS", 0);
+                            if (testDelay > 0)
+                            {
+                                Thread.Sleep((int)Math.Min(testDelay, int.MaxValue));
+                                sentMs = Dump.ElapsedMs;
+                            }
                             s.Write(msg, 0, msg.Length);
                             s.Flush();
                             string? error = ReadAnswer(s, out uint hr);

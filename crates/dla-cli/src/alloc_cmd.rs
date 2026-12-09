@@ -5650,4 +5650,60 @@ mod tests {
         let a = dla_core::testloop::Attributed::parse(&p.to_string()).unwrap();
         assert!(attribution_summary(&a).contains_key("parallel"));
     }
+    #[test]
+    fn a_series_whose_run_took_its_heap_dumps_in_dump_only_processes_is_reused_as_before() {
+        // The measured series of a short .NET run is the plain one (n = step * k); its heap dumps
+        // are captures at m times n (labels `p<k>-dump-native`), which this reads nothing of.
+        let dir = tempfile::tempdir().unwrap();
+        let m: HarnessManifest = serde_json::from_value(json!({
+            "id": "H1", "runtime": "dotnet", "mode": "command", "scratch": "harness/H1/work",
+            "run": {"argv": ["dotnet", "app.dll", "{n}"], "cwd": "."}, "warmup": 1,
+            "iterations": 8, "step": 890, "key_modes": ["native"], "agent": "dotnet-startup-hook",
+            "timeout_secs": 300
+        }))
+        .unwrap();
+        let mut source = SeriesSource::new(SeriesSourceKind::Harness);
+        source.harness = Some("H1".to_owned());
+        source.mode = Some(KeyMode::Native);
+        let series = SeriesFile {
+            schema_version: 1,
+            id: "S1".to_owned(),
+            source,
+            axis: Axis::N,
+            warmup: 1,
+            columns: vec![col("os.rss")],
+            points: (1..=9)
+                .map(|k| Point {
+                    x: 890.0 * f64::from(k),
+                    t_ms: 100,
+                    values: vec![Some(5e8)],
+                })
+                .collect(),
+            events: vec![],
+            limitations: vec![],
+        };
+        series.save(dir.path()).unwrap();
+        let hdir = dir.path().join("harness/H1");
+        fs::create_dir_all(&hdir).unwrap();
+        // The heap captures the run left: four dump-only processes at 4 times n of the heavy points.
+        let files: Vec<serde_json::Value> = [(1u32, 3560.0), (4, 14240.0), (6, 21360.0), (9, 32040.0)]
+            .iter()
+            .map(|(k, x)| {
+                json!({
+                    "kind": "heap", "path": format!("harness/H1/out/p{k}-dump-native/capture/1/dotnet-1.heap.json"),
+                    "label": format!("p{k}-dump-native"), "seq": 1, "x": x, "bytes": 10,
+                    "captured_at": "2026-01-01T00:00:00Z", "dump_scale": 4, "dump_only": true,
+                })
+            })
+            .collect();
+        fs::write(
+            hdir.join("captures.json"),
+            json!({"files": files}).to_string(),
+        )
+        .unwrap();
+        let reused =
+            complete_series(dir.path(), &m, KeyMode::Native).expect("the series is reused");
+        assert_eq!(reused.id, "S1");
+        assert_eq!(reused.points.len(), 9);
+    }
 }
