@@ -100,6 +100,7 @@ use super::{
     capture::{self, AgentNotes, CaptureSet, NativeTool},
     cover::{self, CoverageOutcome},
     cover_cache::{self, Cached, LongerPlan},
+    dump_plan,
     dumps::{self, DumpFile, Rec},
     harness_dir, keep, limit, lines,
     pace::{self, Pace},
@@ -301,6 +302,9 @@ pub struct RunOutput {
     pub earlier_full_series: bool,
     /// The `dla summarize` commands that read this run's captures, most useful first.
     pub capture_commands: Vec<String>,
+    /// The factor `m` of the dump-only processes of a short .NET series (their dumps were taken
+    /// at `n = m * n_k`, see [`dump_plan`]); `None` when the dumps were taken in the measured runs.
+    pub dump_scale: Option<u32>,
     /// The allocator-shim records of `--capture alloc` on a Rust harness
     /// (`out/p<k>-alloc/shim-dump.jsonl`): capture files too, counted in the run record.
     pub shim_dumps: Vec<ShimDumpFile>,
@@ -1846,6 +1850,12 @@ struct ModeRun {
     hung_at_exit: Vec<String>,
     /// Labels of the drivers that ended their series on purpose.
     stopped_early: Vec<String>,
+    /// The factor of the dump-only processes, when the series took its heap dumps in them.
+    dump_scale: Option<u32>,
+    /// Dump-only processes run (their own counter: never in `processes` or `exits`).
+    dump_processes: u32,
+    /// Dump-only processes whose dump was dropped (a non-zero exit, a timeout, no dump).
+    dump_dropped: u32,
 }
 
 /// The time the run may still use: the nearest deadline less a reserve for the work that
@@ -2263,6 +2273,7 @@ fn exit_note(label: &str, res: &ExecResult) -> Option<String> {
 }
 
 /// What the calibration run of a .NET heap point found.
+#[derive(Clone)]
 struct Calibration {
     /// Seconds the calibration process took.
     secs: f64,
@@ -2270,8 +2281,27 @@ struct Calibration {
     run_ms: Option<f64>,
     /// The bytes the run allocated (`dotnet.allocated_bytes` of its exit record), when it gave them.
     allocated: Option<f64>,
+    /// When `Main` started, ms on the agent's clock (the start-up hook's last statement).
+    main_start_ms: Option<f64>,
+    /// The bytes allocated when `Main` started.
+    main_start_bytes: Option<f64>,
+    /// When `Main` had allocated half of its bytes (the sampler's pairs), ms.
+    half_ms: Option<f64>,
     /// Why there is no length.
     failure: Option<String>,
+}
+
+impl Calibration {
+    /// The time `Main` ran, ms (its end less its start), when the run stamped its start.
+    fn main_ms(&self) -> Option<f64> {
+        let (end, start) = (self.run_ms?, self.main_start_ms?);
+        (end > start).then_some(end - start)
+    }
+
+    /// The bytes `Main` allocated: the whole run's less the bytes at its start.
+    fn main_bytes(&self) -> Option<f64> {
+        dump_plan::main_bytes(self.allocated, self.main_start_bytes)
+    }
 }
 
 /// Runs the point of `pe` once more with no capture: the same command and environment, its own
@@ -2313,6 +2343,9 @@ fn calibrate(
         secs,
         run_ms: None,
         allocated: None,
+        main_start_ms: None,
+        main_start_bytes: None,
+        half_ms: None,
         failure: Some(format!("{why} (log {log})")),
     };
     if let Some(e) = &res.spawn_error {
@@ -2339,11 +2372,26 @@ fn calibrate(
         .as_ref()
         .and_then(|s| s.rec.value("dotnet.allocated_bytes"))
         .filter(|b| b.is_finite() && *b > 0.0);
+    let main_start_ms = chosen
+        .as_ref()
+        .and_then(|s| s.rec.dump.main_start_ms)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0);
+    let main_start_bytes = chosen
+        .as_ref()
+        .and_then(|s| s.rec.dump.main_start_bytes)
+        .map(|b| b as f64);
+    let half_ms = chosen
+        .as_ref()
+        .and_then(|s| s.rec.dump.in_run.as_ref().and_then(|i| i.half_ms))
+        .filter(|ms| ms.is_finite() && *ms > 0.0);
     Ok(match end {
         Some(ms) => Calibration {
             secs,
             run_ms: Some(ms),
             allocated,
+            main_start_ms,
+            main_start_bytes,
+            half_ms,
             failure: None,
         },
         None => failed("its exit record has no in-run end time".to_owned()),
@@ -2396,9 +2444,10 @@ fn capture_env(run_ms: f64, allocated: Option<f64>) -> Vec<(&'static str, String
     env
 }
 
-/// The part of the calibration run's work and time at which the rerun of a point asks for its
-/// in-run heap dump, when the first dump was frozen after `Main` returned.
-const RETRY_AT_FRACTION: f64 = 0.1;
+/// The part of `Main`'s work and time at which the rerun of a point asks for its in-run heap
+/// dump, when the first dump was frozen after `Main` returned (30%, see
+/// [`dump_plan::RETRY_AT_FRACTION`]).
+const RETRY_AT_FRACTION: f64 = dump_plan::RETRY_AT_FRACTION;
 
 /// What the capture note of a point whose in-run heap dump froze after `Main` returned says
 /// about the dump.
@@ -2444,9 +2493,11 @@ fn retry_has_time(usable_secs: Option<f64>, first_run_secs: f64) -> bool {
     usable_secs.is_none_or(|u| u >= 2.0 * first_run_secs)
 }
 
-/// The environment of the rerun of a point whose in-run heap dump froze after `Main` returned:
-/// the dump is asked for at a tenth of the calibration run's work (counted from the bytes
-/// allocated before `Main` started, when the note has them) and of its time.
+/// The environment of the rerun of a point whose in-run heap dump froze after `Main` returned,
+/// when the calibration run did not stamp the start of `Main` (an old agent): the dump is asked
+/// for at [`RETRY_AT_FRACTION`] of the calibration run's work (counted from the bytes allocated
+/// before `Main` started, when the note has them) and of its time. A calibration run that
+/// stamped `Main`'s start gives [`retry_share_env`].
 fn retry_env(run_ms: f64, allocated: f64, alloc_start: Option<u64>) -> Vec<(&'static str, String)> {
     let at_ms = ((RETRY_AT_FRACTION * run_ms).round() as u64).max(1);
     let mut env = vec![(dla_core::harness::ENV_CAPTURE_AT_MS, at_ms.to_string())];
@@ -2466,6 +2517,530 @@ fn retry_env(run_ms: f64, allocated: f64, alloc_start: Option<u64>) -> Vec<(&'st
         ));
     }
     env
+}
+
+/// The environment of the rerun of a point (or of a dump-only process) whose in-run heap dump
+/// froze after `Main` returned: a [`RETRY_AT_FRACTION`] share of the calibration run's `Main`
+/// bytes and time, counted from the rerun's own start of `Main`.
+fn retry_share_env(cal: &Calibration, alloc_start: Option<u64>) -> Vec<(&'static str, String)> {
+    match (cal.main_ms(), cal.run_ms, cal.allocated) {
+        (Some(ms), _, _) => dump_plan::share_env(RETRY_AT_FRACTION, ms, cal.main_bytes()),
+        (None, Some(run), Some(bytes)) => retry_env(run, bytes, alloc_start),
+        (None, Some(run), None) => vec![(
+            dla_core::harness::ENV_CAPTURE_AT_MS,
+            ((RETRY_AT_FRACTION * run).round() as u64)
+                .max(1)
+                .to_string(),
+        )],
+        (None, None, _) => Vec::new(),
+    }
+}
+
+/// What the calibration run of a heavy point left for the dump phase.
+struct CalPoint {
+    n: u64,
+    /// Seconds the calibration process took.
+    secs: f64,
+    /// Bytes `Main` allocated.
+    main_bytes: Option<f64>,
+}
+
+/// Where the heap dumps of the series are taken, and what the dump phase needs.
+#[derive(Default)]
+struct DumpState {
+    /// Decided at the first heavy point's calibration: `Some(true)` the dumps are taken in
+    /// dump-only processes (that point is too short for a dump while `Main` runs), `Some(false)`
+    /// in the measured runs; `None` before it.
+    dump_only: Option<bool>,
+    cals: Vec<CalPoint>,
+    /// The heavy points whose measured run finished.
+    done: Vec<u32>,
+}
+
+/// Removes the directories of the dump-only processes of an earlier run (`p*-dump-native`).
+fn clear_dump_dirs(paths: &Paths) {
+    let Ok(rd) = fs::read_dir(&paths.out) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if capture::is_dump_label(&e.file_name().to_string_lossy()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The measured point `label` of a dump-only process: the heap capture alone, at `n`.
+fn dump_point_env<'a>(
+    manifest: &'a HarnessManifest,
+    paths: &'a Paths,
+    mode: KeyMode,
+    label: String,
+    n: u64,
+    dumps: u32,
+) -> PointEnv<'a> {
+    PointEnv {
+        manifest,
+        paths,
+        label,
+        mode,
+        n,
+        purge: None,
+        rounds: 0,
+        capture: Some((
+            CaptureSet {
+                heap: true,
+                ..CaptureSet::default()
+            },
+            true,
+        )),
+        dumps,
+    }
+}
+
+/// Where the heap note of a dump-only process says its dump froze, and at what share of `Main`'s
+/// work. A heap capture with no request time is an exit capture: the process ended before the
+/// request went out.
+fn heap_landing(
+    file: &DumpFile,
+    runtime: dla_core::runtime::Runtime,
+    n: u64,
+) -> (dump_plan::Landing, Option<f64>) {
+    use dump_plan::Landing;
+    let Some(sel) = dumps::select_measured(file, runtime, Some(n)) else {
+        return (Landing::NoDump, None);
+    };
+    let Some(note) = sel
+        .rec
+        .dump
+        .captures
+        .as_ref()
+        .and_then(|c| c.iter().find(|c| c.kind.as_deref() == Some("heap")))
+    else {
+        return (Landing::NoDump, None);
+    };
+    if note.error.is_some() || note.file.is_none() {
+        return (Landing::NoDump, None);
+    }
+    let share = dump_plan::realised_share(
+        note.alloc_frozen,
+        note.main_start_bytes,
+        note.cal_main_bytes,
+    );
+    if note.after_main == Some(true) || note.requested_ms.is_none() {
+        return (Landing::AfterMain, share);
+    }
+    (Landing::InMain(share), share)
+}
+
+/// One dump-only process that ran.
+struct DumpRun {
+    res: ExecResult,
+    file: DumpFile,
+    landing: dump_plan::Landing,
+    share: Option<f64>,
+    secs: f64,
+}
+
+impl DumpRun {
+    /// Why the process is dropped (no dump is read from it), when it is.
+    fn dropped(&self) -> Option<String> {
+        if let Some(e) = &self.res.spawn_error {
+            return Some(e.clone());
+        }
+        if self.res.timed_out {
+            return Some("it did not finish in its time and was killed".to_owned());
+        }
+        match self.res.code {
+            Some(0) => None,
+            Some(c) => Some(format!("it exited with code {c}")),
+            None => Some("it ended without an exit code (signal)".to_owned()),
+        }
+    }
+}
+
+/// Runs the dump-only process `label` at `n`, with `env` on top of the capture environment.
+#[allow(clippy::too_many_arguments)]
+fn exec_dump(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    paths: &Paths,
+    mode: KeyMode,
+    label: &str,
+    n: u64,
+    dumps: u32,
+    timeout: Duration,
+    env: &[(&'static str, String)],
+    run: &mut ModeRun,
+) -> Result<DumpRun, Refusal> {
+    let pe = dump_point_env(manifest, paths, mode, label.to_owned(), n, dumps);
+    let dump = pe.dump_path();
+    if let Some(d) = dump.parent() {
+        fs::create_dir_all(d).map_err(|e| io_refusal(d, e))?;
+    }
+    let _ = fs::remove_file(&dump);
+    clear_phase(&dump);
+    let command = subst(
+        &manifest.run.argv.join(" "),
+        &[("n", n.to_string()), ("label", label.to_owned())],
+    );
+    let spec = pe.exec_spec(timeout, &command, env);
+    let res = exec(ctx, &spec)?;
+    // Its own counter: a dump-only process is no point of the series (not in `processes`,
+    // `exits`, `failed_exits`, the detectors, the coverage or the pace).
+    run.dump_processes += 1;
+    let log = paths.rel(ctx, &spec.log);
+    if !run.logs.contains(&log) {
+        run.logs.push(log);
+    }
+    let file = dumps::read_dumps(&dump);
+    let (landing, share) = heap_landing(&file, manifest.runtime, n);
+    let secs = res.wall_ms as f64 / 1000.0;
+    Ok(DumpRun {
+        res,
+        file,
+        landing,
+        share,
+        secs,
+    })
+}
+
+/// The heap dumps of a series whose first heavy point is too short for a dump while `Main`
+/// runs, taken in separate dump-only processes at `n = m * n_k` of each heavy point `k`
+/// (see [`dump_plan`]). The measured series is already written: this adds capture files only.
+///
+/// `m` is the smallest of 2, 3, 4, 6, 8 that lands at the first heavy point (its dump froze
+/// while `Main` ran), with no retry at a lower share; the other points use the same `m` and get
+/// one retry at 30% of `Main`'s work when theirs froze after `Main` returned. A process's
+/// bytes target is an affine fit of `Main`'s bytes against n over the calibrations. The cost is
+/// projected from a fit over the calibrations and checked before every process; after each process the projections of the rest are multiplied by the larger of the factor so far and its actual/projected time (a ratio rescale, never below 1: no fit is made over the dump processes, so the projection stays pessimistic).
+#[allow(clippy::too_many_arguments)]
+fn run_dump_processes(
+    ctx: &ToolCtx,
+    manifest: &HarnessManifest,
+    opts: &RunOptions,
+    paths: &Paths,
+    mode: KeyMode,
+    base_timeout: Duration,
+    allow: Option<&Allowance>,
+    dumps: u32,
+    st: &DumpState,
+    run: &mut ModeRun,
+) -> Result<(), Refusal> {
+    use dump_plan::{Affine, Landing, TimeFit};
+    let _ = opts;
+    let mut ks = st.done.clone();
+    ks.sort_unstable();
+    ks.dedup();
+    let n_of = |k: u32| manifest.step.saturating_mul(u64::from(k));
+    let series_max = ks.last().map_or(0, |k| n_of(*k));
+    let Some(&k1) = ks.first() else {
+        run.limitations.push(
+            "no heavy point of the series finished, so no dump-only process was run for the heap dumps"
+                .to_owned(),
+        );
+        return Ok(());
+    };
+    let need = dump_plan::MIN_DUMP_PROCESSES.min(ks.len());
+    let share = dla_core::harness::CAPTURE_AT_FRACTION;
+    let bytes_pairs: Vec<(f64, f64)> = st
+        .cals
+        .iter()
+        .filter_map(|c| c.main_bytes.map(|b| (c.n as f64, b)))
+        .collect();
+    let bytes_fit = Affine::fit(&bytes_pairs);
+    let time_pairs: Vec<(f64, f64)> = st.cals.iter().map(|c| (c.n as f64, c.secs)).collect();
+    let fit = TimeFit::fit(&time_pairs).or_else(|| {
+        // One calibration (or one n): the whole time taken as quadratic in n.
+        st.cals.iter().max_by_key(|c| c.n).map(|c| TimeFit {
+            a: 0.0,
+            b: c.secs / (c.n as f64).powi(2),
+            e: 2.0,
+        })
+    });
+    let Some(fit) = fit else {
+        run.limitations.push(
+            "no calibration run of a heavy point gave a time, so the dump-only processes were not run and the heap dumps are missing"
+                .to_owned(),
+        );
+        return Ok(());
+    };
+    let est_bytes = |n: f64| bytes_fit.map(|f| f.at(n));
+    let est_ms = |n: f64| (fit.at(n) * 1000.0).max(1.0);
+    let free = dump_plan::free_memory();
+    let rungs = dump_plan::ladder(|m| {
+        dump_plan::memory_ok(
+            est_bytes(f64::from(m) * series_max as f64).unwrap_or(0.0),
+            free,
+        )
+    });
+    if rungs.is_empty() {
+        run.limitations.push(format!(
+            "the dump-only processes were not run: at 2 times the largest n of the series ({}) Main would allocate about {:.0} MB, over half of the {} MB of free memory, so the heap dumps are missing",
+            series_max,
+            est_bytes(2.0 * series_max as f64).unwrap_or(0.0) / 1_048_576.0,
+            free.map_or(0, |f| f / 1_048_576)
+        ));
+        return Ok(());
+    }
+    let usable = || allow.map_or(f64::INFINITY, Allowance::usable);
+    let timeout_for = || allow.map_or(base_timeout, |a| a.cap(base_timeout).0);
+    let write = dump_plan::DUMP_WRITE_SECS;
+    let scaled = |scale: f64| TimeFit {
+        a: fit.a * scale,
+        b: fit.b * scale,
+        e: fit.e,
+    };
+    let list = |m: u32, from: usize| -> Vec<(u32, f64)> {
+        ks[from..]
+            .iter()
+            .map(|k| (*k, (u64::from(m) * n_of(*k)) as f64))
+            .collect()
+    };
+    // Fewer than three that can finish: none, and the series says so.
+    let first_try = dump_plan::plan_dumps(&list(rungs[0], 0), &fit, write, usable(), need);
+    if first_try.len() < need {
+        run.limitations.push(format!(
+            "the dump-only processes for the heap dumps were not run: at {} times n the {} of them need about {:.0} s together and {:.0} s remain before the {}, which would not finish three dumps; the heap dumps are missing",
+            rungs[0],
+            ks.len(),
+            ks.iter()
+                .map(|k| fit.at((u64::from(rungs[0]) * n_of(*k)) as f64) + write)
+                .sum::<f64>(),
+            usable().min(1e9),
+            allow.map_or("run deadline", |a| a.deadline.as_str())
+        ));
+        return Ok(());
+    }
+    let env_for = |m: u32, n_d: u64, share: f64| {
+        let nf = n_d as f64;
+        let mut env = dump_plan::dump_env(share, m, est_ms(nf), est_bytes(nf).unwrap_or(0.0));
+        if est_bytes(nf).is_none() {
+            // The calibrations gave no bytes: the time decides.
+            env.retain(|(k, _)| {
+                *k != dla_core::harness::ENV_CAPTURE_MAIN_ALLOC
+                    && *k != dla_core::harness::ENV_CAPTURE_CAL_MAIN_ALLOC
+            });
+        }
+        env
+    };
+    let mut scale = 1.0_f64;
+    let mut taken: Vec<(u32, u64, Option<f64>)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut attempts: Vec<String> = Vec::new();
+    let mut m_used = 0u32;
+
+    // The first heavy point: the smallest m of the ladder that lands.
+    let label1 = capture::dump_label(k1);
+    let mut stop_all = false;
+    for &m in &rungs {
+        let n_d = u64::from(m) * n_of(k1);
+        let projected = (scaled(scale).at(n_d as f64) + write * scale).max(0.0);
+        if usable() < projected {
+            attempts.push(format!(
+                "m={m} (n={n_d}) was not run: it needs about {projected:.0} s and {:.0} s remain before the {}",
+                usable().min(1e9),
+                allow.map_or("run deadline", |a| a.deadline.as_str())
+            ));
+            if m_used > 0 {
+                // The earlier attempt froze after Main returned and was not gathered: it takes
+                // no dump of this point, and its files (a dump of about 150 MB) are not kept.
+                let _ = fs::remove_dir_all(paths.out.join(&label1));
+                run.dump_dropped += 1;
+            }
+            break;
+        }
+        // The directory of the label holds one attempt only: an earlier one appears in the notes.
+        let _ = fs::remove_dir_all(paths.out.join(&label1));
+        let d = exec_dump(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            &label1,
+            n_d,
+            dumps,
+            timeout_for(),
+            &env_for(m, n_d, share),
+            run,
+        )?;
+        scale = dump_plan::rescale(scale, d.secs, projected);
+        m_used = m;
+        if let Some(why) = d.dropped() {
+            // No retry at a higher m: the process did not fail for want of length.
+            run.dump_dropped += 1;
+            dropped.push(format!("{label1} (m={m}, n={n_d}): {why}"));
+            let _ = fs::remove_dir_all(paths.out.join(&label1).join(capture::DIR));
+            break;
+        }
+        let last_rung = dump_plan::next_rung(&rungs, m).is_none();
+        if d.landing.landed() || last_rung || d.landing == Landing::NoDump {
+            if !d.landing.landed() {
+                attempts.push(format!(
+                    "m={m} (n={n_d}): {}",
+                    if d.landing == Landing::NoDump {
+                        "no heap dump was written"
+                    } else {
+                        "the dump froze after Main returned and no larger factor is left; it is kept as an exit dump"
+                    }
+                ));
+            }
+            let pe = dump_point_env(manifest, paths, mode, label1.clone(), n_d, dumps);
+            let pid =
+                dumps::select_measured(&d.file, manifest.runtime, Some(n_d)).and_then(|s| s.pid);
+            gather_captures(ctx, paths, &pe, pid, &d.file, Some(n_d as f64), false, run);
+            taken.push((k1, n_d, d.share));
+            stop_all = d.landing == Landing::NoDump;
+            break;
+        }
+        attempts.push(format!(
+            "m={m} (n={n_d}): the dump froze after Main returned (at {} of Main's work); the next factor was tried",
+            d.share.map_or("an unknown share".to_owned(), |s| format!("{:.0}%", s * 100.0))
+        ));
+    }
+    if m_used == 0 || stop_all {
+        run.limitations.push(format!(
+            "{label1}: the dump-only processes for the heap dumps stopped at the first heavy point ({}); the heap dumps of the other points were not taken",
+            if attempts.is_empty() { "it could not run in the time left".to_owned() } else { attempts.join("; ") }
+        ));
+        if m_used > 0 {
+            run.dump_scale = Some(m_used);
+        }
+        return Ok(());
+    }
+    let m = m_used;
+    // The others, at the same m, in ascending k.
+    for (at, &k) in ks.iter().enumerate().skip(1) {
+        let n_d = u64::from(m) * n_of(k);
+        let remaining = list(m, at);
+        let plan = dump_plan::plan_dumps(
+            &remaining,
+            &scaled(scale),
+            write * scale,
+            usable(),
+            need.saturating_sub(taken.len()),
+        );
+        if !plan.contains(&k) {
+            let left: Vec<String> = ks[at..].iter().map(|k| capture::dump_label(*k)).collect();
+            dropped.push(format!(
+                "{} left out for time: {} needs about {:.0} s and {:.0} s remain before the {}",
+                left.join(", "),
+                capture::dump_label(k),
+                scaled(scale).at(n_d as f64) + write * scale,
+                usable().min(1e9),
+                allow.map_or("run deadline", |a| a.deadline.as_str())
+            ));
+            run.dump_dropped += left.len() as u32;
+            break;
+        }
+        let label = capture::dump_label(k);
+        let projected = scaled(scale).at(n_d as f64) + write * scale;
+        let _ = fs::remove_dir_all(paths.out.join(&label));
+        let mut d = exec_dump(
+            ctx,
+            manifest,
+            paths,
+            mode,
+            &label,
+            n_d,
+            dumps,
+            timeout_for(),
+            &env_for(m, n_d, share),
+            run,
+        )?;
+        scale = dump_plan::rescale(scale, d.secs, projected);
+        if d.dropped().is_none() && d.landing == Landing::AfterMain {
+            // One retry at the same n, asking for the dump at 30% of Main's work, or more when
+            // that would sort it before the dump taken before it (x is n_dump times the share).
+            let retry_at = dump_plan::retry_share(
+                taken.last().and_then(|t| t.2.map(|s| s * t.1 as f64)),
+                n_d,
+                share,
+            );
+            let again = scaled(scale).at(n_d as f64) + write * scale;
+            if retry_at.is_none() {
+                dropped.push(format!(
+                    "{label}: the dump froze after Main returned and a retry could not freeze it at a share that keeps the dumps in the order of their work: it is kept as an exit dump"
+                ));
+            } else if usable() < again {
+                dropped.push(format!(
+                    "{label}: the dump froze after Main returned and the retry needs about {again:.0} s with {:.0} s left: it is kept as an exit dump",
+                    usable().min(1e9)
+                ));
+            } else if let Some(retry) = retry_at {
+                run.limitations.push(format!(
+                    "{label}: the dump froze after Main returned (n={n_d}); the process ran again with the dump requested at {:.0}% of Main's work",
+                    retry * 100.0
+                ));
+                let _ = fs::remove_dir_all(paths.out.join(&label));
+                let again_run = exec_dump(
+                    ctx,
+                    manifest,
+                    paths,
+                    mode,
+                    &label,
+                    n_d,
+                    dumps,
+                    timeout_for(),
+                    &env_for(m, n_d, retry),
+                    run,
+                )?;
+                scale = dump_plan::rescale(scale, again_run.secs, again);
+                d = again_run;
+            }
+        }
+        if let Some(why) = d.dropped() {
+            run.dump_dropped += 1;
+            dropped.push(format!("{label} (n={n_d}): {why}"));
+            let _ = fs::remove_dir_all(paths.out.join(&label).join(capture::DIR));
+            continue;
+        }
+        if d.landing == Landing::NoDump {
+            // A process that wrote no heap dump takes none: it is no taken dump.
+            run.dump_dropped += 1;
+            dropped.push(format!("{label} (n={n_d}): no heap dump was written"));
+            let _ = fs::remove_dir_all(paths.out.join(&label).join(capture::DIR));
+            continue;
+        }
+        let pe = dump_point_env(manifest, paths, mode, label.clone(), n_d, dumps);
+        let pid = dumps::select_measured(&d.file, manifest.runtime, Some(n_d)).and_then(|s| s.pid);
+        gather_captures(ctx, paths, &pe, pid, &d.file, Some(n_d as f64), false, run);
+        taken.push((k, n_d, d.share));
+    }
+    if !taken.is_empty() {
+        run.dump_scale = Some(m);
+    }
+    // What was done, in the plain words of the other limitation lines.
+    let shares: Vec<String> = taken
+        .iter()
+        .map(|(k, n, s)| {
+            format!(
+                "{} n={n} {}",
+                capture::dump_label(*k),
+                s.map_or("share unknown".to_owned(), |s| format!(
+                    "froze at {:.0}% of Main's work",
+                    s * 100.0
+                ))
+            )
+        })
+        .collect();
+    run.limitations.push(format!(
+        "the heap dumps of this series were taken in separate dump-only processes at m={m} times n of each heavy point (the measured runs took none): {}{}; each ran only until its dump was written, and n beyond the series' largest ({series_max}) was run, up to {}; their bytes target was an affine fit of Main's bytes against n over {} calibration(s)",
+        shares.join("; "),
+        if attempts.is_empty() {
+            String::new()
+        } else {
+            format!(" (first heavy point: {})", attempts.join("; "))
+        },
+        taken.iter().map(|t| t.1).max().unwrap_or(0),
+        bytes_pairs.len()
+    ));
+    if !dropped.is_empty() {
+        run.limitations.push(format!(
+            "dump-only processes dropped: {}",
+            dropped.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 /// Seconds the calibration runs of the heavy points `ks` add, estimated as one more run of each.
@@ -2514,6 +3089,11 @@ fn run_command_mode(
     let mut kept_warm = 0;
     let capturing = capture_active(manifest, opts);
     let base_timeout = timeout;
+    // A dump-only process of an earlier run is no point of this one.
+    if capturing {
+        clear_dump_dirs(paths);
+    }
+    let mut dump_state = DumpState::default();
     for k in first..=total {
         let n = manifest.step.saturating_mul(u64::from(k));
         let label = format!("p{k}-{}", mode.as_str());
@@ -2544,7 +3124,7 @@ fn run_command_mode(
             }
             None => (timeout, false),
         };
-        let pe = PointEnv {
+        let mut pe = PointEnv {
             manifest,
             paths,
             label: label.clone(),
@@ -2571,34 +3151,105 @@ fn run_command_mode(
         let mut env_extra: Vec<(&str, String)> = Vec::new();
         let mut timeout = timeout;
         let mut capped = capped;
-        // The calibration run's length and allocated bytes, for the rerun of a point whose
-        // dump froze after Main returned.
-        let mut cal_run: Option<(f64, f64)> = None;
-        if pe.calibrates() {
+        // The calibration run, for the rerun of a point whose dump froze after Main returned.
+        let mut cal_run: Option<Calibration> = None;
+        // Read before the capture set is cut: calibration does not depend on the measured run
+        // taking the heap dump (it does not, when the dump is taken in a dump-only process).
+        let needs_cal = pe.calibrates();
+        if needs_cal {
             let cal = calibrate(ctx, &pe, paths, timeout)?;
-            let (run_ms, failure, cal_secs) = (cal.run_ms, cal.failure, cal.secs);
-            if let (Some(ms), Some(b)) = (run_ms, cal.allocated) {
-                cal_run = Some((ms, b));
+            let cal_secs = cal.secs;
+            // The first heavy point (the shortest) decides where the series takes its dumps.
+            if dump_state.dump_only.is_none() {
+                let verdict = cal
+                    .run_ms
+                    .and_then(|end| dump_plan::judge(cal.main_start_ms, end, cal.half_ms));
+                match verdict {
+                    Some(v) => {
+                        dump_state.dump_only = Some(v.too_short);
+                        run.limitations.push(v.line(&label));
+                    }
+                    None => {
+                        dump_state.dump_only = Some(false);
+                        if cal.run_ms.is_none() {
+                            run.limitations.push(format!(
+                                "{label}: the length of Main is not known (the calibration run failed), so whether a dump can freeze while it runs is not known: the heap dumps are taken in the measured runs, and one may freeze after Main returned"
+                            ));
+                        }
+                    }
+                }
             }
-            match (run_ms, failure) {
+            let dump_only = dump_state.dump_only == Some(true);
+            match (cal.run_ms, cal.failure.clone()) {
                 (Some(ms), _) => {
-                    env_extra.extend(capture_env(ms, cal.allocated));
                     let pct = dla_core::harness::CAPTURE_AT_FRACTION * 100.0;
-                    run.limitations.push(match cal.allocated {
-                        Some(b) => format!(
-                            "{label}: the in-run heap dump was set for when the run had allocated {} bytes, {pct:.0}% of the {b:.0} bytes the calibration run of this point allocated",
-                            (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64,
-                        ),
-                        None => format!(
-                            "{label}: the in-run heap dump was set for {} ms, {pct:.0}% of the {ms:.0} ms the calibration run of this point lasted (its exit record had no allocated bytes)",
-                            capture_at_ms(ms),
-                        ),
-                    });
+                    if let Some(main_ms) = cal.main_ms() {
+                        // The targets are shares of Main's own work; the agent counts them from its
+                        // own start of Main.
+                        let bytes = cal.main_bytes();
+                        env_extra.extend(dump_plan::share_env(
+                            dla_core::harness::CAPTURE_AT_FRACTION,
+                            main_ms,
+                            bytes,
+                        ));
+                        let what = if dump_only {
+                            "the histogram round"
+                        } else {
+                            "the in-run heap dump"
+                        };
+                        run.limitations.push(match bytes {
+                            Some(b) => format!(
+                                "{label}: {what} was set for when Main had allocated {} bytes, {pct:.0}% of the {b:.0} bytes Main allocated in the calibration run of this point",
+                                (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64,
+                            ),
+                            None => format!(
+                                "{label}: {what} was set for {} ms after Main started, {pct:.0}% of the {main_ms:.0} ms Main ran in the calibration run of this point (its exit record had no allocated bytes)",
+                                (dla_core::harness::CAPTURE_AT_FRACTION * main_ms).round() as u64,
+                            ),
+                        });
+                    } else {
+                        // No stamp of Main's start (an agent from before it): absolute targets.
+                        env_extra.extend(capture_env(ms, cal.allocated));
+                        run.limitations.push(match cal.allocated {
+                            Some(b) => format!(
+                                "{label}: the in-run heap dump was set for when the run had allocated {} bytes, {pct:.0}% of the {b:.0} bytes the calibration run of this point allocated",
+                                (dla_core::harness::CAPTURE_AT_FRACTION * b).round() as u64,
+                            ),
+                            None => format!(
+                                "{label}: the in-run heap dump was set for {} ms, {pct:.0}% of the {ms:.0} ms the calibration run of this point lasted (its exit record had no allocated bytes)",
+                                capture_at_ms(ms),
+                            ),
+                        });
+                    }
+                    if dump_only {
+                        dump_state.cals.push(CalPoint {
+                            n,
+                            secs: cal_secs,
+                            main_bytes: cal.main_bytes(),
+                        });
+                    }
+                    if cal.allocated.is_some() {
+                        cal_run = Some(cal.clone());
+                    }
                 }
                 (None, why) => run.limitations.push(format!(
                     "{label}: the calibration run failed ({}); the in-run heap dump follows the agent's own schedule, which may fall after the run",
                     why.unwrap_or_default()
                 )),
+            }
+            if dump_only {
+                // The measured run takes no heap dump (it is taken in a dump-only process); its
+                // histogram round still fires once, at the same share.
+                if let Some((kinds, full)) = pe.capture {
+                    pe.capture = Some((
+                        CaptureSet {
+                            heap: false,
+                            ..kinds
+                        },
+                        full,
+                    ));
+                }
+                cal_run = None;
             }
             if let Some(a) = allow {
                 spent += cal_secs;
@@ -2614,7 +3265,8 @@ fn run_command_mode(
         if res.code == Some(0)
             && !res.timed_out
             && res.spawn_error.is_none()
-            && let Some((cal_ms, cal_bytes)) = cal_run
+            && let Some(cal) = &cal_run
+            && let Some(cal_ms) = cal.run_ms
             && let Some(am) = retry_after_main(&early_file, manifest.runtime, n)
         {
             let first_secs = res.wall_ms as f64 / 1000.0;
@@ -2645,7 +3297,7 @@ fn run_command_mode(
                     "{label}: the in-run heap dump froze after Main returned (requested at {at} ms); the point ran again with the dump requested at {:.0}% of its work",
                     RETRY_AT_FRACTION * 100.0
                 ));
-                let retry = retry_env(cal_ms, cal_bytes, am.alloc_start);
+                let retry = retry_share_env(cal, am.alloc_start);
                 let _ = fs::remove_file(&dump);
                 clear_phase(&dump);
                 clear_stale_capture_files(paths, &label, capturing);
@@ -2801,8 +3453,25 @@ fn run_command_mode(
             os_last,
             os_peak,
         });
+        if needs_cal {
+            dump_state.done.push(k);
+        }
     }
     run.warmup = kept_warm;
+    if dump_state.dump_only == Some(true) {
+        run_dump_processes(
+            ctx,
+            manifest,
+            opts,
+            paths,
+            mode,
+            base_timeout,
+            allow,
+            dumps,
+            &dump_state,
+            &mut run,
+        )?;
+    }
     Ok(run)
 }
 
@@ -4822,6 +5491,7 @@ pub fn run_points(
         out.hung_at_exit.extend(run.hung_at_exit.iter().cloned());
         out.stopped_early.extend(run.stopped_early.iter().cloned());
         out.captures.extend(run.captures.iter().cloned());
+        out.dump_scale = out.dump_scale.or(run.dump_scale);
         first_log = first_log.or_else(|| run.logs.first().cloned());
         scan_logs.extend(run.scan_logs.iter().cloned());
         dump_cov.extend(run.dump_cov.iter().cloned());
@@ -5629,6 +6299,10 @@ fn run_loaded(
     if manifest.mode == HarnessMode::Command {
         result["n_range"] = json!(out.x_range);
         result["step"] = json!(manifest.step);
+        if let Some(m) = out.dump_scale {
+            // The heap dumps were taken in separate processes at m times n of their points.
+            result["dump_scale"] = json!(m);
+        }
     } else {
         result["units"] = json!(out.units);
     }
@@ -6208,27 +6882,73 @@ mod tests {
     }
 
     #[test]
-    fn the_retry_asks_for_the_dump_at_a_tenth_of_the_work_past_the_start_bytes() {
+    fn the_retry_asks_for_the_dump_at_30_percent_of_the_work_past_the_start_bytes() {
+        assert_eq!(super::RETRY_AT_FRACTION, 0.3);
         let env = super::retry_env(400.0, 5_000_000.0, Some(1_000_000));
         assert_eq!(
             env,
             vec![
-                ("DLA_CAPTURE_AT_MS", "40".to_owned()),
-                ("DLA_CAPTURE_AT_ALLOC", "1400000".to_owned()),
+                ("DLA_CAPTURE_AT_MS", "120".to_owned()),
+                ("DLA_CAPTURE_AT_ALLOC", "2200000".to_owned()),
                 ("DLA_CAPTURE_CAL_ALLOC", "5000000".to_owned())
             ]
         );
-        // No start bytes in the note: a tenth of the whole.
+        // No start bytes in the note: 30% of the whole.
         let env = super::retry_env(400.0, 5_000_000.0, None);
-        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
-        // Start bytes at or past the calibration bytes: a tenth of the whole too.
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "1500000".to_owned()));
+        // Start bytes at or past the calibration bytes: 30% of the whole too.
         let env = super::retry_env(400.0, 5_000_000.0, Some(5_000_000));
-        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "1500000".to_owned()));
         let env = super::retry_env(400.0, 5_000_000.0, Some(9_000_000));
-        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "500000".to_owned()));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "1500000".to_owned()));
         // The time is at least 1 ms.
-        let env = super::retry_env(3.0, 5_000_000.0, None);
+        let env = super::retry_env(1.0, 5_000_000.0, None);
         assert_eq!(env[0], ("DLA_CAPTURE_AT_MS", "1".to_owned()));
+    }
+
+    fn calibration(
+        run_ms: f64,
+        allocated: f64,
+        main_start_ms: Option<f64>,
+        main_start_bytes: Option<f64>,
+    ) -> super::Calibration {
+        super::Calibration {
+            secs: 0.1,
+            run_ms: Some(run_ms),
+            allocated: Some(allocated),
+            main_start_ms,
+            main_start_bytes,
+            half_ms: None,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn a_retry_counts_30_percent_from_the_start_of_main_when_the_calibration_stamped_it() {
+        // Main ran 90 ms and allocated 3 MB of the run's 3.3 MB: 27 ms and 900 kB.
+        let cal = calibration(100.0, 3_300_000.0, Some(10.0), Some(300_000.0));
+        assert_eq!(
+            super::retry_share_env(&cal, Some(650_000)),
+            vec![
+                ("DLA_CAPTURE_MAIN_MS", "27".to_owned()),
+                ("DLA_CAPTURE_MAIN_ALLOC", "900000".to_owned()),
+                ("DLA_CAPTURE_CAL_MAIN_ALLOC", "3000000".to_owned()),
+            ]
+        );
+        // No stamp: the absolute targets of an old agent, 30% of the whole past the start bytes.
+        let old = calibration(100.0, 3_300_000.0, None, None);
+        let env = super::retry_share_env(&old, Some(300_000));
+        assert_eq!(env[0], ("DLA_CAPTURE_AT_MS", "30".to_owned()));
+        assert_eq!(env[1], ("DLA_CAPTURE_AT_ALLOC", "1200000".to_owned()));
+    }
+
+    #[test]
+    fn a_calibration_gives_main_s_time_and_bytes_from_its_own_stamp() {
+        let cal = calibration(100.0, 3_300_000.0, Some(10.0), Some(300_000.0));
+        assert_eq!(cal.main_ms(), Some(90.0));
+        assert_eq!(cal.main_bytes(), Some(3_000_000.0));
+        let old = calibration(100.0, 3_300_000.0, None, None);
+        assert_eq!((old.main_ms(), old.main_bytes()), (None, None));
     }
 
     fn heap_note_file(note: serde_json::Value) -> crate::harness::dumps::DumpFile {
@@ -7324,9 +8044,12 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         // Rust has no stack on signal: the Unsupported marker is written on every platform.
+        // The loop runs shell builtins only: an external command (sleep) forks through MSYS on
+        // Windows, and a half-forked child orphaned by the kill writes its own errors over the
+        // stop lines.
         let spec = sh_spec(
             dir.path(),
-            "while :; do echo tick; sleep 0.05; done",
+            "while :; do echo tick; i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done",
             1,
             Some(dla_core::runtime::Runtime::Rust),
         );

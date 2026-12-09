@@ -1634,16 +1634,112 @@ fn deciding_need(results: &[ColumnResult], picked: &pick::Picked) -> Option<u32>
         .max()
 }
 
-/// Whether `n` extra points fit the time left, going by the `secs` the run of `extra` points
-/// took (an overestimate where the run also held the main window) and the reserve every run
-/// keeps for what follows its points. No deadline known: it fits.
-fn window_fits(tc: &ToolCtx, secs: f64, extra: u32, n: u32) -> bool {
-    let Some((left, _)) = tc.time_left() else {
+/// Seconds one point of the run that took `secs` for `points` points costs. A run that counted
+/// no points gives the figure the whole run implies over its `extra` window.
+fn pace_per_point(secs: f64, points: u32, extra: u32) -> f64 {
+    secs / f64::from(if points == 0 { extra.max(1) } else { points })
+}
+
+/// The points one run of an extra window of `extra` points runs: the main window and the
+/// warm-up too, unless a complete series of the same mode holds them (command mode), when only
+/// the extra points are run.
+fn points_of_run(main_reused: bool, warmup: u32, iterations: u32, extra: u32) -> u32 {
+    if main_reused {
+        extra
+    } else {
+        warmup.saturating_add(iterations).saturating_add(extra)
+    }
+}
+
+/// Whether a run of `points` points, at `per_point` seconds each, fits the time left to the run
+/// (`run_left`, `None`: no deadline known) with the reserve every run keeps for what follows its
+/// points.
+fn widening_fits_run(per_point: f64, points: u32, run_left: Option<f64>) -> bool {
+    let Some(left) = run_left else {
         return true;
     };
-    let left = left.as_secs_f64();
-    let need = secs * f64::from(n) / f64::from(extra.max(1));
-    need + dla_workload::harness::pace::reserve_secs(left) <= left
+    per_point * f64::from(points) + dla_workload::harness::pace::reserve_secs(left) <= left
+}
+
+/// Whether the same run fits the time one command may take (`command_secs`), of which `elapsed`
+/// seconds this command has already used: the start-up and reading time around the points and
+/// the reserve for what follows them stay free.
+fn widening_fits_command(per_point: f64, points: u32, elapsed: f64, command_secs: u64) -> bool {
+    let limit = command_secs as f64;
+    let reserve = dla_workload::harness::pace::reserve_secs((limit - elapsed).max(0.0));
+    elapsed
+        + per_point * f64::from(points)
+        + dla_workload::harness::limit::START_UP_SECS as f64
+        + reserve
+        <= limit
+}
+
+/// Whether a longer run of `points` points, at `per_point` seconds each, fits both the time left
+/// to the run and the time one command may take, `elapsed` seconds of which are spent.
+fn widening_fits(
+    per_point: f64,
+    points: u32,
+    elapsed: f64,
+    command_secs: u64,
+    run_left: Option<f64>,
+) -> bool {
+    widening_fits_run(per_point, points, run_left)
+        && widening_fits_command(per_point, points, elapsed, command_secs)
+}
+
+/// The command that runs the longer window on its own, as the command line that was run names
+/// its harness and finding.
+fn longer_window_command(harness: &str, finding: Option<&FindingId>, n: u32) -> String {
+    match finding {
+        Some(f) => format!("dla alloc-test {harness} --finding {f} --extra {n}"),
+        None => format!("dla alloc-test {harness} --extra {n}"),
+    }
+}
+
+/// The limitation a widening refused for the time one command may take leaves.
+fn command_limit_limitation(
+    extra: u32,
+    n: u32,
+    elapsed: f64,
+    need: f64,
+    command_secs: u64,
+    command: &str,
+) -> String {
+    format!(
+        "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the longer run was not made because this command would pass the {command_secs} s one command may take (DLA_COMMAND_SECS): {elapsed:.0} s are used and the longer run would take about {need:.0} s more. Run the longer window on its own with DLA_COMMAND_SECS set to a larger number of seconds (the call that runs it must outlive that limit: use the longest tool timeout, in the background), then run: {command}"
+    )
+}
+
+/// The limitation a refused widening leaves (None where the widening fits): the time left for
+/// the run, or the time one command may take, whichever refused it.
+#[allow(clippy::too_many_arguments)]
+fn widening_refusal(
+    extra: u32,
+    n: u32,
+    per_point: f64,
+    points: u32,
+    elapsed: f64,
+    command_secs: u64,
+    run_left: Option<f64>,
+    command: &str,
+) -> Option<String> {
+    if widening_fits(per_point, points, elapsed, command_secs, run_left) {
+        return None;
+    }
+    Some(if widening_fits_run(per_point, points, run_left) {
+        command_limit_limitation(
+            extra,
+            n,
+            elapsed,
+            per_point * f64::from(points),
+            command_secs,
+            command,
+        )
+    } else {
+        format!(
+            "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the time left does not allow the longer run"
+        )
+    })
 }
 
 /// What one measurement of an alloc-test holds: the series, its trend, and every column tested.
@@ -1658,8 +1754,13 @@ struct Measured {
     series: SeriesFile,
     trend: TrendReport,
     all_trends: Vec<TrendReport>,
-    /// Seconds the points took.
+    /// Seconds the points took (the build and, for a Go driver, the coverage process too).
     secs: f64,
+    /// Points the run ran (warm-up included; the extra points only where the main window was
+    /// reused).
+    points: u32,
+    /// Whether the main window came from an earlier series.
+    main_reused: bool,
 }
 
 /// Runs the points of an alloc-test with an extra window of `extra` points, joins them to the
@@ -1813,11 +1914,15 @@ fn measure(
         trend,
         all_trends,
         secs: began.elapsed().as_secs_f64(),
+        points: points_of_run(reuse.is_some(), manifest.warmup, manifest.iterations, extra),
+        main_reused: reuse.is_some(),
     })
 }
 
 /// Runs `dla alloc-test`.
 pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: AllocTestArgs) -> Res<Value> {
+    // The time this command has used, for the widenings: one command may take `command_secs()`.
+    let command_began = std::time::Instant::now();
     if !a.harness.starts_with('H') {
         return Err(bad_harness_id(&a.harness));
     }
@@ -1900,10 +2005,22 @@ pub fn run(ctx: &Ctx, project: &Path, data: Option<&PathBuf>, a: AllocTestArgs) 
         ) else {
             break;
         };
-        if !window_fits(&tc, m.secs, extra, n) {
-            m.limitations.push(format!(
-                "the extra window of {extra} points is too short for a plateau to stand against the purge that kept the growth ({n} points would be); the time left does not allow the longer run"
-            ));
+        let elapsed = command_began.elapsed().as_secs_f64();
+        let command_secs = dla_workload::harness::limit::command_secs();
+        let per_point = pace_per_point(m.secs, m.points, extra);
+        let points = points_of_run(m.main_reused, manifest.warmup, manifest.iterations, n);
+        let run_left = tc.time_left().map(|(left, _)| left.as_secs_f64());
+        if let Some(limitation) = widening_refusal(
+            extra,
+            n,
+            per_point,
+            points,
+            elapsed,
+            command_secs,
+            run_left,
+            &longer_window_command(&a.harness, a.finding.as_ref(), n),
+        ) {
+            m.limitations.push(limitation);
             break;
         }
         match measure(&tc, &manifest, &a, &ledger, bound.as_ref(), &purge_kind, n) {
@@ -4842,6 +4959,111 @@ mod tests {
     }
 
     #[test]
+    fn a_widening_past_the_command_limit_is_refused_although_the_run_budget_pays_for_it() {
+        // 60 points at 5 s: 300 s of a run with two hours left, 100 s already used, 420 s a command.
+        assert!(widening_fits_run(5.0, 60, Some(7200.0)));
+        assert!(!widening_fits(5.0, 60, 100.0, 420, Some(7200.0)));
+        // The same run fits a command that has used nothing yet.
+        assert!(widening_fits(5.0, 60, 0.0, 420, Some(7200.0)));
+    }
+
+    #[test]
+    fn the_time_this_command_already_used_counts_against_the_second_widening() {
+        // 100 points at 2 s fit a fresh command, not one that spent 200 s on the earlier runs.
+        assert!(widening_fits(2.0, 100, 0.0, 420, Some(7200.0)));
+        assert!(!widening_fits(2.0, 100, 200.0, 420, Some(7200.0)));
+        // A command past its limit takes no widening at all.
+        assert!(!widening_fits(0.0, 1, 421.0, 420, None));
+    }
+
+    #[test]
+    fn the_run_deadline_still_decides_when_it_is_nearer() {
+        // 95 s in a run with 100 s left (reserve 10 s): over the run's time, inside the command's.
+        assert!(widening_fits_command(1.0, 95, 0.0, 420));
+        assert!(!widening_fits(1.0, 95, 0.0, 420, Some(100.0)));
+        assert!(widening_fits(1.0, 85, 0.0, 420, Some(100.0)));
+    }
+
+    #[test]
+    fn with_no_run_deadline_known_the_command_limit_alone_decides() {
+        assert!(widening_fits(1.0, 300, 0.0, 420, None));
+        assert!(!widening_fits(1.0, 400, 0.0, 420, None));
+        // A longer limit lets the longer window through.
+        assert!(widening_fits(1.0, 400, 0.0, 900, None));
+    }
+
+    #[test]
+    fn the_estimate_is_the_pace_per_point_times_the_points_of_the_new_run() {
+        // A run of 5 warm-up, 10 measured and 8 extra points took 115 s: 5 s a point. The run of
+        // 24 extra points has 39 points, 195 s; the whole previous run scaled by 24/8 said 345 s.
+        let per_point = pace_per_point(115.0, 23, 8);
+        assert!((per_point - 5.0).abs() < 1e-9);
+        let points = points_of_run(false, 5, 10, 24);
+        assert_eq!(points, 39);
+        assert!((per_point * f64::from(points) - 195.0).abs() < 1e-9);
+        // 195 s fit a command of 420 s with 100 s used; the scaled 345 s would not.
+        assert!(widening_fits(per_point, points, 100.0, 420, None));
+        assert!(!widening_fits(
+            115.0 * 24.0 / 8.0 / f64::from(points),
+            points,
+            100.0,
+            420,
+            None
+        ));
+        // Command mode with the main window reused: only the extra points were run, and only the
+        // extra points of the longer run are.
+        assert_eq!(points_of_run(true, 5, 10, 8), 8);
+        assert_eq!(points_of_run(true, 5, 10, 24), 24);
+        assert!((pace_per_point(40.0, 8, 8) - 5.0).abs() < 1e-9);
+        // A run that counted no points falls back to the whole run over its extra window.
+        assert!((pace_per_point(40.0, 0, 8) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_refused_widening_leaves_the_limitation_of_the_limit_that_refused_it() {
+        // 10 s a point, 24 points: 240 s. Command limit 420 s with 200 s used: the command refuses.
+        let by_command = widening_refusal(
+            8,
+            24,
+            10.0,
+            24,
+            200.0,
+            420,
+            Some(7200.0),
+            "dla alloc-test H1 --extra 24",
+        )
+        .expect("refused");
+        assert!(by_command.contains("DLA_COMMAND_SECS"), "{by_command}");
+        // The run deadline refuses first: no command-limit text.
+        let by_run = widening_refusal(8, 24, 10.0, 24, 0.0, 420, Some(30.0), "c").expect("refused");
+        assert!(by_run.contains("the time left does not allow"), "{by_run}");
+        assert!(!by_run.contains("DLA_COMMAND_SECS"));
+        // Fits both: no limitation.
+        assert!(widening_refusal(8, 24, 1.0, 24, 0.0, 420, Some(7200.0), "c").is_none());
+    }
+
+    #[test]
+    fn the_refusal_names_the_command_for_the_longer_window_and_the_variable_of_the_limit() {
+        let f = FindingId::new(7);
+        let bound = longer_window_command("H1", Some(&f), 24);
+        assert_eq!(bound, "dla alloc-test H1 --finding F7 --extra 24");
+        let unbound = longer_window_command("H2", None, 16);
+        assert_eq!(unbound, "dla alloc-test H2 --extra 16");
+        let text = command_limit_limitation(8, 24, 130.4, 195.0, 420, &bound);
+        for want in [
+            "dla alloc-test H1 --finding F7 --extra 24",
+            "DLA_COMMAND_SECS",
+            "420 s",
+            "130 s are used",
+            "about 195 s",
+            "24 points",
+        ] {
+            assert!(text.contains(want), "{want:?} not in {text}");
+        }
+        assert!(!command_limit_limitation(8, 24, 1.0, 2.0, 420, &unbound).contains("--finding"));
+    }
+
+    #[test]
     fn a_staircase_cut_short_is_lengthened_to_the_window_that_covers_its_expected_gap() {
         // Main points end at x = 3520 (the step of 17.4 MB), the extra window starts at 3960:
         // flat until 5720, 2200 after the last step, where the gaps call for 3520.
@@ -5427,5 +5649,72 @@ mod tests {
         p["parallel"] = json!(true);
         let a = dla_core::testloop::Attributed::parse(&p.to_string()).unwrap();
         assert!(attribution_summary(&a).contains_key("parallel"));
+    }
+    #[test]
+    fn a_series_whose_run_took_its_heap_dumps_in_dump_only_processes_is_reused_as_before() {
+        // The measured series of a short .NET run is the plain one (n = step * k); its heap dumps
+        // are captures at m times n (labels `p<k>-dump-native`), which this reads nothing of.
+        let dir = tempfile::tempdir().unwrap();
+        let m: HarnessManifest = serde_json::from_value(json!({
+            "id": "H1", "runtime": "dotnet", "mode": "command", "scratch": "harness/H1/work",
+            "run": {"argv": ["dotnet", "app.dll", "{n}"], "cwd": "."}, "warmup": 1,
+            "iterations": 8, "step": 890, "key_modes": ["native"], "agent": "dotnet-startup-hook",
+            "timeout_secs": 300
+        }))
+        .unwrap();
+        let mut source = SeriesSource::new(SeriesSourceKind::Harness);
+        source.harness = Some("H1".to_owned());
+        source.mode = Some(KeyMode::Native);
+        let series = SeriesFile {
+            schema_version: 1,
+            id: "S1".to_owned(),
+            source,
+            axis: Axis::N,
+            warmup: 1,
+            columns: vec![col("os.rss")],
+            points: (1..=9)
+                .map(|k| Point {
+                    x: 890.0 * f64::from(k),
+                    t_ms: 100,
+                    values: vec![Some(5e8)],
+                })
+                .collect(),
+            events: vec![],
+            limitations: vec![],
+        };
+        series.save(dir.path()).unwrap();
+        let hdir = dir.path().join("harness/H1");
+        fs::create_dir_all(&hdir).unwrap();
+        // The heap captures the run left: four dump-only processes at 4 times n of the heavy points.
+        let files: Vec<serde_json::Value> = [(1u32, 3560.0), (4, 14240.0), (6, 21360.0), (9, 32040.0)]
+            .iter()
+            .map(|(k, x)| {
+                json!({
+                    "kind": "heap", "path": format!("harness/H1/out/p{k}-dump-native/capture/1/dotnet-1.heap.json"),
+                    "label": format!("p{k}-dump-native"), "seq": 1, "x": x, "bytes": 10,
+                    "captured_at": "2026-01-01T00:00:00Z", "dump_scale": 4, "dump_only": true,
+                })
+            })
+            .collect();
+        fs::write(
+            hdir.join("captures.json"),
+            json!({"files": files}).to_string(),
+        )
+        .unwrap();
+        let reused =
+            complete_series(dir.path(), &m, KeyMode::Native).expect("the series is reused");
+        assert_eq!(reused.id, "S1");
+        assert_eq!(reused.points.len(), 9);
+        // The dump-only captures change nothing it reads: without captures.json the same series
+        // comes back, point for point. (The other half, that a capturing run writes the same
+        // measured series, is `a_series_whose_first_heavy_point_is_too_short...` in dla-workload's
+        // harness_run tests, which drives run_points with and without the heap capture.)
+        fs::remove_file(hdir.join("captures.json")).unwrap();
+        let without =
+            complete_series(dir.path(), &m, KeyMode::Native).expect("the series is reused");
+        assert_eq!(
+            serde_json::to_value(&reused).unwrap(),
+            serde_json::to_value(&without).unwrap()
+        );
     }
 }

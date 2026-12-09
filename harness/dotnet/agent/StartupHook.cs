@@ -118,6 +118,8 @@ namespace DlaAgent
                     // captures see what the locals of Main hold while it runs.
                     Sampler.Start();
                     Capture.StartInRun();
+                    // The last statement of the hook: the start of Main, in every command-mode run.
+                    Capture.StampMain();
                     break;
                 case "testloop":
                     LoopHook.Run(entryAsm!);

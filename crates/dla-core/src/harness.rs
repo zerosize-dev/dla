@@ -82,6 +82,27 @@ pub const ENV_CAPTURE_AT_MS: &str = "DLA_CAPTURE_AT_MS";
 /// `CAPTURE_AT_FRACTION` of what the calibration run allocated, so the dump is set by work
 /// done and not by the clock. Without it the time in `DLA_CAPTURE_AT_MS` decides.
 pub const ENV_CAPTURE_AT_ALLOC: &str = "DLA_CAPTURE_AT_ALLOC";
+/// Environment variable with the share target of a .NET command-mode process's in-run heap dump
+/// in milliseconds of `Main`: the dump is requested no earlier than this long after the start
+/// of `Main`, which the agent stamps as the last statement of its start-up hook (the run's own
+/// clock, so the run's start-up is not counted). The share of the calibration run's `Main`
+/// time. Without it `DLA_CAPTURE_AT_MS` is an absolute time.
+pub const ENV_CAPTURE_MAIN_MS: &str = "DLA_CAPTURE_MAIN_MS";
+/// Environment variable with the share target in bytes of `Main`: the in-run heap dump is
+/// requested when the process has allocated this many bytes more than it had at the start of
+/// `Main` (the agent adds its own start bytes). A share of the calibration run's `Main` bytes
+/// ([`ENV_CAPTURE_CAL_MAIN_ALLOC`]).
+pub const ENV_CAPTURE_MAIN_ALLOC: &str = "DLA_CAPTURE_MAIN_ALLOC";
+/// Environment variable with the bytes `Main` allocated in the calibration run (its
+/// whole-run bytes less its bytes at the start of `Main`). The agent writes it back in the
+/// note of its heap capture (`cal_main_bytes`): the base the share of the dump is counted in.
+pub const ENV_CAPTURE_CAL_MAIN_ALLOC: &str = "DLA_CAPTURE_CAL_MAIN_ALLOC";
+/// Environment variable with the factor `m` of a dump-only process (it runs at `n = m * n_k`
+/// of the point `k` whose dump it takes). Only written back in the heap capture note.
+pub const ENV_CAPTURE_DUMP_SCALE: &str = "DLA_CAPTURE_DUMP_SCALE";
+/// Environment variable that makes the process end, through its normal exit path, as soon as
+/// its in-run heap dump is taken: a dump-only process. Never set on a measured process.
+pub const ENV_CAPTURE_STOP_AFTER_DUMP: &str = "DLA_CAPTURE_STOP_AFTER_DUMP";
 /// Environment variable with the number of bytes the calibration run of a .NET command-mode
 /// point allocated (`GC.GetTotalAllocatedBytes`). The agent writes it back in the note of
 /// its heap capture (`alloc_cal`), so a reader can tell how far into its work the process
@@ -218,6 +239,16 @@ pub struct CaptureFile {
     /// What this file is, in a few words (`threads.json`, `nmt summary`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// For a .NET heap dump taken in a dump-only process (see `dump_only`): the factor `m`, so
+    /// the process ran at `n = m * n_k` of the point `k` it belongs to, and `x` is that `n`
+    /// (the iterations the process was run for), not a point of the measured series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_scale: Option<u32>,
+    /// The file was taken in a process that was started only for it, at `n = dump_scale * n_k`;
+    /// no calibration run of its own, its share is counted against the estimate of its `Main`
+    /// bytes (an affine fit over the calibrations of the heavy points).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dump_only: bool,
     /// Size in bytes.
     pub bytes: u64,
     /// Size in bytes of the dump a small capture file was made from (a .NET heap summary
@@ -1889,6 +1920,13 @@ pub struct HarnessDump {
     /// Position on the axis (units completed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
+    /// .NET command mode, exit record: milliseconds on the agent's clock when `Main` started
+    /// (the start-up hook's last statement), stamped in every run, a calibration run too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_start_ms: Option<f64>,
+    /// .NET command mode, exit record: the bytes allocated when `Main` started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_start_bytes: Option<u64>,
     /// Milliseconds since the process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t_ms: Option<u64>,
@@ -2093,6 +2131,10 @@ pub struct DumpInRun {
     /// The statistic the reading is: `floor-at-three-quarters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statistic: Option<String>,
+    /// .NET: when `Main` had allocated half of the bytes it allocated in all, in ms on the
+    /// agent's clock, from the sampler's (time, bytes) pairs. Absent when it cannot be derived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_ms: Option<f64>,
 }
 
 /// One file an agent wrote next to a dump record (`DLA_CAPTURE`).
@@ -2134,6 +2176,31 @@ pub struct DumpCapture {
     /// returned (an exit dump). Written only when true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_main: Option<bool>,
+    /// .NET heap capture: when the dump froze the process, in ms on the agent's clock (the
+    /// start of the pause its freeze witness saw). Absent when the freeze was not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub froze_at_ms: Option<f64>,
+    /// .NET heap capture: when the dump was requested, in ms on the agent's clock, stamped
+    /// before any `DLA_TEST_FREEZE_DELAY_MS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ms: Option<f64>,
+    /// .NET heap capture: bytes allocated when `Main` started (the start-up hook's last
+    /// statement), the base of the shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_start_bytes: Option<u64>,
+    /// .NET heap capture: milliseconds on the agent's clock when `Main` started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_start_ms: Option<f64>,
+    /// .NET heap capture: the bytes `Main` allocated in the calibration run
+    /// (`DLA_CAPTURE_CAL_MAIN_ALLOC`); the dump's share of the work is counted against them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cal_main_bytes: Option<u64>,
+    /// .NET heap capture: the factor `m` of a dump-only process (`DLA_CAPTURE_DUMP_SCALE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_scale: Option<u32>,
+    /// .NET heap capture: the process was run only for this dump. Written only when true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_only: Option<bool>,
 }
 
 impl HarnessDump {

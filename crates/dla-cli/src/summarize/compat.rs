@@ -89,6 +89,10 @@ pub struct PerPoint {
     /// `xs` are the iterations done when each dump froze (`x_work` of captures.json), estimated
     /// from the bytes the process had allocated then. Else `xs` equal `n`.
     pub work: bool,
+    /// Every dump was taken in a dump-only process (a short .NET point's dump, taken at
+    /// `n = m * n_k` of the point) with this factor `m`: `n` are then the iterations those
+    /// processes were run for, not points of the measured series.
+    pub dump_scale: Option<u32>,
 }
 
 /// Whether `inputs` are the heap files of one command-mode harness run, one process per
@@ -112,6 +116,8 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<PerPoint>, S
         label: String,
         x: Option<f64>,
         x_work: Option<f64>,
+        /// The factor of a dump-only process (absent for a dump of a measured run).
+        dump_scale: Option<u32>,
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let mut known: Vec<(PathBuf, Cap)> = Vec::new();
@@ -149,6 +155,12 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<PerPoint>, S
                     label: label.to_owned(),
                     x: f.get("x").and_then(|x| x.as_f64()),
                     x_work: f.get("x_work").and_then(|x| x.as_f64()),
+                    dump_scale: f
+                        .get("dump_only")
+                        .and_then(|d| d.as_bool())
+                        .filter(|d| *d)
+                        .and_then(|_| f.get("dump_scale").and_then(|m| m.as_u64()))
+                        .map(|m| m as u32),
                 },
             ));
         }
@@ -207,6 +219,12 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<PerPoint>, S
         }
         xs.push(x);
     }
+    let dump_scale = caps
+        .iter()
+        .map(|c| c.dump_scale)
+        .collect::<Option<Vec<u32>>>()
+        .filter(|m| m.windows(2).all(|w| w[0] == w[1]))
+        .and_then(|m| m.first().copied());
     let work: Option<Vec<f64>> = caps
         .iter()
         .map(|c| c.x_work.filter(|w| w.is_finite() && *w > 0.0))
@@ -218,12 +236,14 @@ pub fn per_point(run_dir: &Path, inputs: &[Input]) -> Result<Option<PerPoint>, S
             xs: w,
             n: xs,
             work: true,
+            dump_scale,
         }));
     }
     Ok(Some(PerPoint {
         n: xs.clone(),
         xs,
         work: false,
+        dump_scale,
     }))
 }
 

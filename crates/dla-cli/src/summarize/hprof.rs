@@ -136,6 +136,8 @@ struct Dump {
     n: Option<f64>,
     /// `x` is the iterations done when the dump froze, not `n`.
     work: bool,
+    /// The factor `m` of the dump-only processes the dumps were taken in (all of them were).
+    dump_scale: Option<u32>,
 }
 
 /// A dump the series did not use, and the plain reason.
@@ -528,6 +530,7 @@ pub(super) fn heap_graph(
             x: per_point.as_ref().map(|p| p.xs[k]),
             n: per_point.as_ref().map(|p| p.n[k]),
             work: per_point.as_ref().is_some_and(|p| p.work),
+            dump_scale: per_point.as_ref().and_then(|p| p.dump_scale),
         });
         tc.require_time("dla summarize heap-graph")?;
     }
@@ -1080,6 +1083,7 @@ fn series_part(
     // The series is placed by the work done at each freeze: say so, with both numbers.
     let at_freeze = per_point.is_some() && dumps.iter().all(|d| d.work);
     let n_points: Vec<f64> = dumps.iter().filter_map(|d| d.n).collect();
+    let dump_scale = dumps.first().and_then(|d| d.dump_scale);
     let mut columns = Vec::new();
     for key in &keys {
         let tie = tie_for(key);
@@ -1129,8 +1133,12 @@ fn series_part(
     source.harness = ctx.capture_harness().map(str::to_owned);
     let mut series_limits: Vec<String> = match &per_point {
         Some(xs) => vec![
-            if at_freeze {
+            if at_freeze && let Some(m) = dump_scale {
+                format!("series: per-point; the dumps were taken in separate dump-only processes at n = m * n_k of the measured points (m = {m}); x is the iterations done when each dump froze, estimated from the bytes the process had allocated then against the estimate of the Main bytes of its n (an affine fit over the calibration runs of the points; n of the processes: {}; at the freeze: {}); every dump is a separate process", compat::n_list(&n_points), compat::n_list(xs))
+            } else if at_freeze {
                 format!("series: per-point; x is the iterations done when each dump froze, estimated from the bytes the process had allocated then against its calibration run (n of the points: {}; at the freeze: {}); every point is a separate process and heap dump", compat::n_list(&n_points), compat::n_list(xs))
+            } else if let Some(m) = dump_scale {
+                format!("series: per-point; the dumps were taken in separate dump-only processes at n = m * n_k of the measured points (m = {m}); x is the iteration count n of each process ({}), which are not points of the measured series", compat::n_list(xs))
             } else {
                 format!("series: per-point; x is the iteration count n of each point ({}); every point is a separate process and heap dump", compat::n_list(xs))
             },
@@ -1246,6 +1254,10 @@ fn series_part(
         if at_freeze {
             base["n_values_are"] = json!("iterations done when each dump froze");
             base["n_of_points"] = json!(n_points);
+            if let Some(m) = dump_scale {
+                base["dump_scale"] = json!(m);
+                base["dump_only"] = json!(true);
+            }
         }
     }
     if !left_out_dumps.is_empty() {
@@ -1282,7 +1294,9 @@ fn series_part(
             rule::LAST_OVER_FIRST * 100.0
         ),
         match &per_point {
+            Some(xs) if at_freeze && dump_scale.is_some() => format!("series: per-point; one dump-only process per dump (m = {} times n of the measured point), placed by the iterations done when each dump froze: {} (n of the processes: {}; estimated from allocated bytes against the estimate of the Main bytes of that n; harness captures; checked: HPROF version, identifier size)", dump_scale.unwrap_or(0), compat::n_list(xs), compat::n_list(&n_points)),
             Some(xs) if at_freeze => format!("series: per-point; one process per point, placed by the iterations done when each dump froze: {} (n of the points: {}; estimated from allocated bytes against the calibration run; harness captures; checked: HPROF version, identifier size)", compat::n_list(xs), compat::n_list(&n_points)),
+            Some(xs) if dump_scale.is_some() => format!("series: per-point; one dump-only process per dump at n = {} (m = {} times n of the measured point; not points of the measured series; harness captures; checked: HPROF version, identifier size)", compat::n_list(xs), dump_scale.unwrap_or(0)),
             Some(xs) => format!("series: per-point; one process per point at n = {} (harness captures; checked: HPROF version, identifier size)", compat::n_list(xs)),
             None => "the dumps are assumed to come from one process (checked: HPROF version, identifier size, timestamps, class set)".into(),
         },
@@ -1390,6 +1404,10 @@ fn series_part(
                 json!("iterations done when each dump froze"),
             );
             out.insert("n_of_points".into(), json!(n_points));
+            if let Some(m) = dump_scale {
+                out.insert("dump_scale".into(), json!(m));
+                out.insert("dump_only".into(), json!(true));
+            }
         }
     }
     out.insert(

@@ -16,8 +16,14 @@
 #   3. writes <driver>/run.args, the Java argument file `java @run.args <driver class>` runs with.
 # Offline is tried first; the online resolution is the fallback (the build tool then downloads
 # dependencies into its own cache, which the consent tier 1 build in the scratch copy covers).
+# The offline Maven attempts name the dependency plugin by its prefix (dependency:), which any
+# cached version answers; the online Maven fallback names it by pinned coordinates, so it does not
+# depend on a plugin-prefix metadata lookup that a slow network can fail.
 set -eu
 kind=$1; tool=$2; d=$3; jar=$4; sep=$5; mode=${6:-test}; src=${7:-$d/DlaJUnitLoop.java}
+
+# The dependency plugin by pinned coordinates, for the online Maven fallback only.
+dep=org.apache.maven.plugins:maven-dependency-plugin:3.7.0
 
 run_tool() {
     if [ -f "$tool" ] && [ ! -x "$tool" ]; then sh "$tool" "$@"; else "$tool" "$@"; fi
@@ -43,7 +49,7 @@ elif [ "$mode" = main ]; then
     run_tool -q -B -o compile dependency:build-classpath -Dmdep.includeScope=runtime "-Dmdep.outputFile=$mvn_cp" ||
         {
             retry
-            run_tool -q -B compile dependency:build-classpath -Dmdep.includeScope=runtime "-Dmdep.outputFile=$mvn_cp"
+            run_tool -q -B compile "$dep:build-classpath" -Dmdep.includeScope=runtime "-Dmdep.outputFile=$mvn_cp"
         }
     cp="target/classes${sep}$(tr '\\' / < "$mvn_cp")"
     printf '%s' "$cp" > "$d/cp.txt"
@@ -52,7 +58,7 @@ else
     run_tool -q -B -o test-compile dependency:build-classpath -Dmdep.includeScope=test "-Dmdep.outputFile=$mvn_cp" ||
         {
             retry
-            run_tool -q -B test-compile dependency:build-classpath -Dmdep.includeScope=test "-Dmdep.outputFile=$mvn_cp"
+            run_tool -q -B test-compile "$dep:build-classpath" -Dmdep.includeScope=test "-Dmdep.outputFile=$mvn_cp"
         }
     # Relative to the project directory, where the run starts too (an absolute path from a POSIX
     # shell, /c/..., is not one a native Windows java resolves). Maven's own paths may carry
@@ -75,7 +81,7 @@ else
             run_tool -q -B -o dependency:get "-Dartifact=org.junit.platform:junit-platform-launcher:$ver" ||
                 {
                     retry
-                    run_tool -q -B dependency:get "-Dartifact=org.junit.platform:junit-platform-launcher:$ver"
+                    run_tool -q -B "$dep:get" "-Dartifact=org.junit.platform:junit-platform-launcher:$ver"
                 }
         fi
         if [ ! -f "$launcher" ]; then

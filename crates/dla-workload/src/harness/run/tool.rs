@@ -266,6 +266,8 @@ fn file_entry(
         sha256: capture::sha256_file(path),
         pruned: false,
         x_work: None,
+        dump_scale: None,
+        dump_only: false,
     })
 }
 

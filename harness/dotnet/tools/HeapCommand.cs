@@ -21,6 +21,7 @@ namespace DlaDotnetTools
         public const int FanOut = 16;
         public const int DefaultMaxObjects = 5_000_000;
         public const int FanOutWalkLimit = 100_000;
+        public const int FanOutOutsideLimit = 10_000;
 
         // A synthetic node above the objects: one per static field, thread static field, thread or
         // group of handle roots.
@@ -949,7 +950,10 @@ namespace DlaDotnetTools
                 // set. The container where the set fans out does not move, and the program's field nearest above it
                 // is the one the program adds to. The walk goes backwards from that point, shortest first. It never
                 // enters the objects below the point (members that point back up), and it only passes through the
-                // dominator subtree of the top member: an object outside it can only hold the top member itself.
+                // dominator subtree of the top member: an object outside it can only hold the top member itself. When the
+                // top member hangs directly under a thread or root, because a conservative word or a local holds it, its
+                // dominator subtree stops at the container and the runtime objects that hold it (the delegate of an event)
+                // are outside it; the walk then also passes those runtime objects, so the name does not depend on the root.
                 int[]? revStart = null;
                 int[]? revSrc = null;
                 void BuildReverse()
@@ -1005,6 +1009,7 @@ namespace DlaDotnetTools
                         BuildReverse();
                     }
                     bool[] inTop = SubtreeOf(top);
+                    bool underSynthetic = idom[top] >= n;
                     bool[] belowAt = SubtreeOf(at);
                     var live = new bool[n];
                     foreach (int v in order)
@@ -1016,6 +1021,11 @@ namespace DlaDotnetTools
                     }
                     var visited = new HashSet<int> { at };
                     var frontier = new List<int> { at };
+                    // Runtime objects outside the top's subtree (reached only when the top hangs under a
+                    // synthetic node) are bounded separately, so they cannot use up the in-top budget.
+                    // If two program fields hold the same such runtime object at the same depth, the
+                    // ordinal-smaller key wins, exactly as for any other tie; that is accepted.
+                    int outsideSeen = 0;
                     while (frontier.Count > 0)
                     {
                         (string Key, int Holder, int Held, (string Decl, string Raw, string Name) Field)? best = null;
@@ -1025,7 +1035,7 @@ namespace DlaDotnetTools
                             for (int e = revStart![x]; e < revStart[x + 1]; e++)
                             {
                                 int r = revSrc![e];
-                                if (r == x || !live[r] || belowAt[r] || (!inTop[r] && x != top))
+                                if (r == x || !live[r] || belowAt[r] || (!inTop[r] && x != top && !(underSynthetic && !inTop[x])))
                                 {
                                     continue;
                                 }
@@ -1039,10 +1049,14 @@ namespace DlaDotnetTools
                                         best = (key, r, x, f.Value);
                                     }
                                 }
-                                else if (inTop[r] && visited.Add(r))
+                                else if ((inTop[r] || (underSynthetic && IsRuntimeType(holderType) && outsideSeen < FanOutOutsideLimit)) && visited.Add(r))
                                 {
                                     next.Add(r);
-                                    if (visited.Count > FanOutWalkLimit)
+                                    if (!inTop[r])
+                                    {
+                                        outsideSeen++;
+                                    }
+                                    if (visited.Count - outsideSeen > FanOutWalkLimit)
                                     {
                                         summary.Notes.Add("the walk that names a set by its fan-out stopped after " + FanOutWalkLimit + " objects; the set keeps the name of the first field below its root");
                                         return null;

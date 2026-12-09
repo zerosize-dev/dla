@@ -409,6 +409,22 @@ namespace DlaDotnet.Tests
             Assert.Empty(Directory.GetFiles(capDir, "*.tmp", SearchOption.AllDirectories));
         }
 
+        // What the sampler recorded about one run's in-run reading: the statistic and how it was read, the sample count,
+        // the run's end and the reading time, the time the samples spent, and the last samples' times and values.
+        private static string InRunDetail(JsonElement rec)
+        {
+            if (!rec.TryGetProperty("in_run", out JsonElement r))
+            {
+                return "no in_run record";
+            }
+            return "statistic=" + r.GetProperty("statistic").GetString() + " how=" + r.GetProperty("how").GetString()
+                + " samples=" + r.GetProperty("samples").GetInt32() + " window_samples=" + r.GetProperty("window_samples").GetInt32()
+                + " end_ms=" + r.GetProperty("end_ms").GetDouble().ToString("F0") + " reading_ms=" + r.GetProperty("reading_ms").GetDouble().ToString("F0")
+                + " spent_ms=" + r.GetProperty("spent_ms").GetDouble().ToString("F0") + " last_sample_ms=" + r.GetProperty("last_sample_ms").GetDouble().ToString("F0")
+                + " sample_ms=[" + string.Join(",", r.GetProperty("sample_ms").EnumerateArray().Select(x => x.GetDouble().ToString("F0"))) + "]"
+                + " sample_live=[" + string.Join(",", r.GetProperty("sample_live").EnumerateArray().Select(x => x.GetDouble().ToString("F0"))) + "]";
+        }
+
         private static long Heap(JsonElement section, string name)
         {
             return (long)Math.Round(section.GetProperty(name).GetDouble());
@@ -417,22 +433,41 @@ namespace DlaDotnet.Tests
         [Fact]
         public void Command_mode_reads_the_heap_while_Main_runs_and_the_exit_reading_stays_flat()
         {
+            InRunReadingRisesWithTheRun("flat", null);
+        }
+
+        [Fact]
+        public void The_in_run_reading_still_rises_with_the_run_when_the_machine_does_not_run_the_app_for_a_while()
+        {
+            // The long run's Main is not run for 2.5 s, 0.5 s into it, as on a machine that is starved or paused for a while.
+            InRunReadingRisesWithTheRun("stalled", "500,2500");
+        }
+
+        private void InRunReadingRisesWithTheRun(string tag, string? stallLongRun)
+        {
+            // The runs do a fixed number of passes (not a fixed time), so what they hold does not depend on the speed of the machine.
             var shortRun = Proc.Run("dotnet", new[] { apps.InRun, "1500" },
-                env: Proc.HookEnv("command", "inrun", Temp("inrun-short.jsonl"), ("DLA_ITER", "1")));
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-" + tag + "-short.jsonl"), ("DLA_ITER", "1"), ("INRUN_PASSES", "150")));
+            var longEnv = new List<(string, string)> { ("DLA_ITER", "2"), ("INRUN_PASSES", "400") };
+            if (stallLongRun != null)
+            {
+                longEnv.Add(("INRUN_STALL", stallLongRun));
+            }
             var longRun = Proc.Run("dotnet", new[] { apps.InRun, "4000" },
-                env: Proc.HookEnv("command", "inrun", Temp("inrun-long.jsonl"), ("DLA_ITER", "2")));
+                env: Proc.HookEnv("command", "inrun", Temp("inrun-" + tag + "-long.jsonl"), longEnv.ToArray()));
             Assert.True(shortRun.Code == 0 && longRun.Code == 0, shortRun.Err + longRun.Err);
-            JsonElement a = Assert.Single(Proc.Records(Temp("inrun-short.jsonl")));
-            JsonElement b = Assert.Single(Proc.Records(Temp("inrun-long.jsonl")));
+            JsonElement a = Assert.Single(Proc.Records(Temp("inrun-" + tag + "-short.jsonl")));
+            JsonElement b = Assert.Single(Proc.Records(Temp("inrun-" + tag + "-long.jsonl")));
             Assert.Equal("exit", b.GetProperty("phase").GetString());
             JsonElement inRun = b.GetProperty("in_run");
             Assert.True(inRun.GetProperty("samples").GetInt32() >= 5, inRun.ToString());
             Assert.Equal("floor-at-three-quarters", inRun.GetProperty("statistic").GetString());
             Assert.True(Math.Abs(inRun.GetProperty("reading_ms").GetDouble() - 0.75 * inRun.GetProperty("end_ms").GetDouble()) < 1);
-            // The reading rises with the run: the list holds about 2.7 MB a second.
+            // The reading rises with the run: the short run holds about 30 MB when it ends, the long run about 80 MB.
             long inShort = Heap(a.GetProperty("values_in_run"), "dotnet.heap_used");
             long inLong = Heap(b.GetProperty("values_in_run"), "dotnet.heap_used");
-            Assert.True(inLong > inShort + 2_000_000, "in-run " + inShort + " then " + inLong);
+            Assert.True(inLong > inShort + 2_000_000,
+                "in-run " + inShort + " then " + inLong + "; short run: " + InRunDetail(a) + "; long run: " + InRunDetail(b));
             // The exit reading is taken after Main returned: the list is gone and the two runs read alike.
             long exitShort = a.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
             long exitLong = b.GetProperty("values").GetProperty("dotnet.heap_used").GetInt64();
@@ -553,6 +588,141 @@ namespace DlaDotnet.Tests
             // Polled every millisecond, so the request is not far past the target (a pass adds 200 KB).
             Assert.True(at < target + 3_000_000, "requested after " + at + " bytes, asked for " + target);
             Assert.True(double.Parse(role.Groups[1].Value) > 100, "requested at " + role.Groups[1].Value + " ms, the clock time was 100 ms");
+        }
+
+        private static double Num(JsonElement e, string name)
+        {
+            Assert.True(e.TryGetProperty(name, out JsonElement v), name + " is missing in " + e);
+            return v.GetDouble();
+        }
+
+        [Fact]
+        public void A_calibration_like_run_stamps_the_start_of_Main_and_the_time_it_had_allocated_half_of_its_bytes()
+        {
+            // No capture at all: the stamp is made in every command-mode run, so a calibration run carries it.
+            string outFile = Temp("main-start.jsonl");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "800" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4")), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            double startMs = Num(rec, "main_start_ms");
+            double startBytes = Num(rec, "main_start_bytes");
+            double total = Num(rec.GetProperty("values"), "dotnet.allocated_bytes");
+            JsonElement inRun = rec.GetProperty("in_run");
+            double end = Num(inRun, "end_ms");
+            // The sampler records the bytes with the times of its samples, so the half time is derived.
+            double half = Num(inRun, "half_ms");
+            Assert.True(startBytes > 0 && startBytes < total, startBytes + " of " + total);
+            Assert.InRange(startMs, 0, end);
+            Assert.InRange(half, startMs, end);
+            // The app allocates at a steady rate, so half of its bytes come at about half of its time.
+            double share = (half - startMs) / (end - startMs);
+            Assert.InRange(share, 0.35, 0.65);
+        }
+
+        [Fact]
+        public void A_share_target_is_requested_at_that_share_of_the_work_of_Main_counted_from_its_own_start()
+        {
+            // The calibration-like run gives Main's bytes; the capture run is asked for half of them on top of its own start.
+            var cal = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
+                env: Proc.HookEnv("command", "inrun", Temp("share-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_FINE", "4")), seconds: 120);
+            Assert.True(cal.Code == 0, cal.Err);
+            JsonElement calRec = Assert.Single(Proc.Records(Temp("share-cal.jsonl")));
+            long calMain = (long)(Num(calRec.GetProperty("values"), "dotnet.allocated_bytes") - Num(calRec, "main_start_bytes"));
+            string outFile = Temp("share.jsonl");
+            string capDir = Temp("captures-share");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
+                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString())), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            long start = heap.GetProperty("main_start_bytes").GetInt64();
+            Assert.Equal(start, (long)Num(rec, "main_start_bytes"));
+            Assert.Equal(calMain, heap.GetProperty("cal_main_bytes").GetInt64());
+            long frozen = heap.GetProperty("alloc_frozen").GetInt64();
+            double ownMain = Num(rec.GetProperty("values"), "dotnet.allocated_bytes") - start;
+            double share = (frozen - start) / ownMain;
+            Assert.InRange(share, 0.35, 0.7);
+            string line = Limit(rec, "bytes allocated when it was requested");
+            Assert.Contains("DLA_CAPTURE_MAIN_ALLOC " + (calMain / 2) + " on top of the " + start + " bytes allocated when Main started", line);
+            // The same share of the calibration's bytes, so the share counted by the calibration's base is about the same.
+            Assert.InRange((frozen - start) / (double)calMain, 0.4, 0.75);
+        }
+
+        [Fact]
+        public void The_test_freeze_delay_is_between_the_recorded_request_and_the_freeze_and_the_role_shows_the_request_time()
+        {
+            string outFile = Temp("delay.jsonl");
+            string capDir = Temp("captures-delay");
+            var r = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "300"), ("DLA_TEST_FREEZE_DELAY_MS", "45")), seconds: 120);
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            double requested = Num(heap, "requested_ms");
+            double froze = Num(heap, "froze_at_ms");
+            // The sleep is 45 ms; the stamps are whole milliseconds on two threads and a sleep can end a tick early, so 40 ms.
+            double delayedGap = froze - requested;
+            Assert.True(delayedGap >= 40, "requested " + requested + " ms, froze " + froze + " ms");
+            // The role (and the note's request time, which the harness reads) is the time before the delay.
+            Match role = Regex.Match(heap.GetProperty("role").GetString()!, @"taken in the run at (\d+) ms");
+            Assert.True(role.Success, heap.GetProperty("role").GetString());
+            Assert.Equal(Math.Round(requested), double.Parse(role.Groups[1].Value), 1);
+            // Without the variable the two stamps are the request and the freeze a few ms apart (nothing was waited for).
+            string plainOut = Temp("no-delay.jsonl");
+            var p = Proc.Run("dotnet", new[] { apps.InRun, "3000" },
+                env: Proc.HookEnv("command", "inrun", plainOut, ("DLA_ITER", "1"), ("INRUN_FINE", "4"),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", Temp("captures-no-delay")), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_AT_MS", "300")), seconds: 120);
+            Assert.True(p.Code == 0, p.Err);
+            JsonElement plain = Assert.Single(Assert.Single(Proc.Records(plainOut)).GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
+            // The latency of the runtime's freeze varies with the load of the machine, so no fixed bound: the delayed
+            // run's gap is the plain latency plus the delay, and so is larger than the plain one.
+            Assert.True(Num(plain, "froze_at_ms") - Num(plain, "requested_ms") < delayedGap, plain + " against a gap of " + delayedGap + " ms");
+        }
+
+        [Fact]
+        public void A_dump_only_process_ends_when_its_heap_dump_is_taken_and_writes_its_exit_record_and_saves_the_time_of_a_quadratic_app()
+        {
+            // Main's bytes grow with n and its time with n squared: half of the bytes come at about a quarter of the time.
+            const string n = "6000";
+            var full = Stopwatch.StartNew();
+            var cal = Proc.Run("dotnet", new[] { apps.InRun },
+                env: Proc.HookEnv("command", "inrun", Temp("quad-cal.jsonl"), ("DLA_ITER", "1"), ("INRUN_QUAD", n)), seconds: 240);
+            full.Stop();
+            Assert.True(cal.Code == 0, cal.Err);
+            JsonElement calRec = Assert.Single(Proc.Records(Temp("quad-cal.jsonl")));
+            long calMain = (long)(Num(calRec.GetProperty("values"), "dotnet.allocated_bytes") - Num(calRec, "main_start_bytes"));
+            string outFile = Temp("quad-dump.jsonl");
+            var only = Stopwatch.StartNew();
+            var r = Proc.Run("dotnet", new[] { apps.InRun },
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_QUAD", n),
+                    ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", Temp("captures-quad")), ("DLA_DOTNET_TOOLS", apps.FakeTools),
+                    ("DLA_CAPTURE_MAIN_MS", "1"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
+                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString()), ("DLA_CAPTURE_STOP_AFTER_DUMP", "1"), ("DLA_CAPTURE_DUMP_SCALE", "2")), seconds: 240);
+            only.Stop();
+            // The normal exit path: exit code 0 and the exit record is there, with the note of the heap capture.
+            Assert.True(r.Code == 0, r.Err);
+            JsonElement rec = Assert.Single(Proc.Records(outFile));
+            Assert.Equal("exit", rec.GetProperty("phase").GetString());
+            JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), c => c.GetProperty("kind").GetString() == "heap");
+            Assert.False(heap.TryGetProperty("error", out JsonElement err), err.ToString());
+            Assert.True(heap.GetProperty("dump_only").GetBoolean());
+            Assert.Equal(2, heap.GetProperty("dump_scale").GetInt64());
+            Assert.False(heap.TryGetProperty("after_main", out _), heap.ToString());
+            // The agent's clock at the stop: Main's time saved. (The wall time of the process also holds the start of the
+            // runtime and the reading of the dump by the helper, which a full run with a heap capture has too.)
+            double saved = Num(rec.GetProperty("in_run"), "end_ms");
+            double whole = Num(calRec.GetProperty("in_run"), "end_ms");
+            Assert.True(saved < whole * 0.5, "dump-only ended at " + saved + " ms, the full run at " + whole + " ms");
+            Assert.True(only.Elapsed < full.Elapsed + TimeSpan.FromSeconds(3), "dump-only " + only.Elapsed + ", full run " + full.Elapsed);
         }
 
         private static string Limit(JsonElement rec, string part)

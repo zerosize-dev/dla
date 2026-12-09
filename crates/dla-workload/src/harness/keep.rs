@@ -329,14 +329,25 @@ pub struct Estimate {
     pub modes: u64,
     /// The largest heap dump of the harness's earlier captures, else of any harness.
     pub largest: u64,
+    /// A .NET command-mode series, whose dumps may be taken in dump-only processes at `m`
+    /// times n (see `dump_plan`). A dump of a process that ran 8 times n is not 8 times larger:
+    /// its size is a runtime base of about 150 MB plus a small slope per iteration (about
+    /// 2.3 KB), so the estimate is the largest dump kept before times 1.5, not scaled by `m`.
+    pub scaled: bool,
 }
 
 impl Estimate {
     /// Bytes the run writes.
     pub fn bytes(&self) -> u64 {
-        self.dumps
+        let bytes = self
+            .dumps
             .saturating_mul(self.modes)
-            .saturating_mul(self.largest)
+            .saturating_mul(self.largest);
+        if self.scaled {
+            bytes.saturating_add(bytes / 2)
+        } else {
+            bytes
+        }
     }
 }
 
@@ -381,12 +392,23 @@ fn dumps_and_modes(manifest: &HarnessManifest, opts: &RunOptions) -> Option<(u64
 /// The estimate of what the run writes; `None` when it takes no heap dump or no earlier dump
 /// of any harness tells its size.
 pub fn estimate(ctx: &ToolCtx, manifest: &HarnessManifest, opts: &RunOptions) -> Option<Estimate> {
+    estimate_in(&ctx.run_dir, manifest, opts)
+}
+
+fn estimate_in(run_dir: &Path, manifest: &HarnessManifest, opts: &RunOptions) -> Option<Estimate> {
     let (dumps, modes) = dumps_and_modes(manifest, opts)?;
-    let largest = largest_dump(&load_lists(&ctx.run_dir), &manifest.id)?;
+    let largest = largest_dump(&load_lists(run_dir), &manifest.id)?;
+    // `scaled` is set for every .NET command-mode run, whether or not its dumps will be taken in
+    // dump-only processes (that is decided at the first calibration, after this check). The 50%
+    // margin is deliberate: a dump of a larger n is a little larger, and the check must not
+    // under-estimate for the runs that need it; for a run that takes its dumps in the measured
+    // processes it over-estimates by that margin.
     Some(Estimate {
         dumps,
         modes,
         largest,
+        scaled: manifest.runtime == dla_core::runtime::Runtime::Dotnet
+            && manifest.mode == HarnessMode::Command,
     })
 }
 
@@ -620,6 +642,8 @@ mod tests {
             sha256: None,
             pruned: false,
             x_work: None,
+            dump_scale: None,
+            dump_only: false,
         }
     }
 
@@ -656,6 +680,65 @@ mod tests {
             None
         );
         assert_eq!(largest_dump(&lists, "H2"), Some(5_000_000));
+    }
+
+    #[test]
+    fn estimate_scales_only_a_dotnet_command_mode_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdir = dir.path().join(HARNESS_DIR).join("H1");
+        fs::create_dir_all(&hdir).unwrap();
+        let f = heap_file("p/capture/7/dotnet-1.heap.json", 10_000, Some(150_000_000));
+        fs::write(
+            hdir.join("captures.json"),
+            serde_json::json!({"files": [serde_json::to_value(&f).unwrap()]}).to_string(),
+        )
+        .unwrap();
+        let manifest = |runtime: &str, mode: &str| -> HarnessManifest {
+            serde_json::from_value(serde_json::json!({
+                "id": "H1", "runtime": runtime, "mode": mode, "scratch": "harness/H1/work",
+                "run": {"argv": ["x", "{n}"], "cwd": "."}, "warmup": 1, "iterations": 8,
+                "step": 10, "key_modes": ["native"], "agent": "none", "timeout_secs": 60
+            }))
+            .unwrap()
+        };
+        let opts = RunOptions {
+            capture: crate::harness::capture::CaptureSet {
+                heap: true,
+                ..Default::default()
+            },
+            ..RunOptions::default()
+        };
+        let dotnet = estimate_in(dir.path(), &manifest("dotnet", "command"), &opts).unwrap();
+        assert!(dotnet.scaled);
+        assert_eq!(dotnet.bytes(), dotnet.dumps * 150_000_000 * 3 / 2);
+        let other = estimate_in(dir.path(), &manifest("jvm", "command"), &opts).unwrap();
+        assert!(!other.scaled);
+        assert_eq!(other.bytes(), other.dumps * 150_000_000);
+    }
+
+    #[test]
+    fn a_scaled_run_is_estimated_at_one_and_a_half_times_not_at_m_times() {
+        // Dumps of 155 MB at n = 890 and 171 MB at 8010 (a base plus about 2.3 KB per iteration).
+        let plain = Estimate {
+            dumps: 4,
+            modes: 1,
+            largest: 171_339_776,
+            scaled: false,
+        };
+        let scaled = Estimate {
+            scaled: true,
+            ..plain
+        };
+        assert_eq!(plain.bytes(), 4 * 171_339_776);
+        assert!(scaled.bytes() > plain.bytes());
+        assert!(
+            scaled.bytes() <= plain.bytes() * 3 / 2,
+            "{} against {}",
+            scaled.bytes(),
+            plain.bytes()
+        );
+        // The dump of the process that ran 8 times n (about 225 MB) fits the margin; 8 times the size would not.
+        assert!(225_000_000 < scaled.largest * 3 / 2 && 8 * scaled.largest > scaled.bytes());
     }
 
     #[test]

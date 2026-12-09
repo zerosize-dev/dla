@@ -324,6 +324,8 @@ mod tests {
             sha256: None,
             pruned: false,
             x_work: None,
+            dump_scale: None,
+            dump_only: false,
         };
         assert!(is_large(&f(CaptureKind::Heap, "a/heap-1.hprof")));
         assert!(is_large(&f(CaptureKind::Heap, "a/heap-1.heapsnapshot")));

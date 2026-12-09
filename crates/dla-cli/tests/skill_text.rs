@@ -855,6 +855,12 @@ fn the_python_test_loop_is_never_put_under_a_shell_timeout_and_a_registration_ta
         ),
         "stages.md does not keep the loop out of the shell's timeout"
     );
+    assert!(
+        stages.contains(
+            "`dla alloc-test` lengthens its extra window only while the whole command stays inside `DLA_COMMAND_SECS` (default 420 s), and a longer window is left to `--extra`, run as a command of its own."
+        ),
+        "stages.md does not say that a widened alloc-test stays inside the command limit"
+    );
     let worker = read("agents/worker.md");
     for (name, text) in [("python.md", &python), ("stages.md", &stages)] {
         assert!(
