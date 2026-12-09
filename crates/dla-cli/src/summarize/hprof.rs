@@ -46,6 +46,8 @@ use crate::fail::{Failure, Res};
 type Peaks = Vec<(String, u64)>;
 
 /// Most holders a dump series tracks (two columns each; a series file holds 64).
+/// Said of the rules when the dumps are placed by the work done when each froze.
+const RATES_AT_FREEZE: &str = " (the last and first intervals are compared as rates per iteration over the iterations done when each dump froze)";
 const SERIES_HOLDERS: usize = 32;
 /// Most `dump-plateau` discriminators one run writes.
 const MAX_DISCRIMINATORS: usize = 5;
@@ -928,10 +930,16 @@ fn series_part(
     let latest = |key: &str| dumps.iter().rev().find_map(|d| find(d, key));
 
     // ---- the dump-series rule
+    // Whether the series is placed by the work done when each dump froze: then the last and
+    // first intervals are compared as rates per iteration (the dumps freeze at uneven
+    // fractions of their runs), over x that the series file carries as iterations.
+    let per_point: Option<Vec<f64>> = dumps.iter().map(|d| d.x).collect();
+    let at_freeze = per_point.is_some() && dumps.iter().all(|d| d.work);
+    let freeze_xs: Option<&[f64]> = per_point.as_deref().filter(|_| at_freeze);
     let mut passed: Vec<(String, rule::Growth)> = Vec::new();
     let mut best_failure: Option<(String, Vec<String>, u64)> = None;
     for key in &keys {
-        match rule::gate(&observed(key)) {
+        match rule::gate_at(&observed(key), freeze_xs) {
             Ok(g) => passed.push((key.clone(), g)),
             Err(why) => {
                 let size = latest(key).map_or(0, |h| h.retained);
@@ -1079,9 +1087,7 @@ fn series_part(
     // ---- the series file
     let id = tc.next_series_id();
     let t0 = dumps[0].summary.header.timestamp_ms;
-    let per_point: Option<Vec<f64>> = dumps.iter().map(|d| d.x).collect();
-    // The series is placed by the work done at each freeze: say so, with both numbers.
-    let at_freeze = per_point.is_some() && dumps.iter().all(|d| d.work);
+    // When the series is placed by the work done at each freeze, say so, with both numbers.
     let n_points: Vec<f64> = dumps.iter().filter_map(|d| d.n).collect();
     let dump_scale = dumps.first().and_then(|d| d.dump_scale);
     let mut columns = Vec::new();
@@ -1156,7 +1162,9 @@ fn series_part(
         schema_version: 1,
         id: id.clone(),
         source,
-        axis: if per_point.is_some() {
+        axis: if at_freeze {
+            Axis::Iteration
+        } else if per_point.is_some() {
             Axis::N
         } else {
             Axis::Dump
@@ -1242,7 +1250,7 @@ fn series_part(
         .collect();
     let mut base = json!({
         "series": id,
-        "axis": if per_point.is_some() { "n" } else { "dump" },
+        "axis": if at_freeze { "iteration" } else if per_point.is_some() { "n" } else { "dump" },
         "n": n,
         "gate": if gate_pass { "pass" } else { "fail" },
         "failed": keys.len() - passed.len(),
@@ -1289,9 +1297,10 @@ fn series_part(
     spec.coverage = complete(n as u64);
     spec.limitations = vec![
         format!(
-            "dump-series rule: at least {} dumps, retained bytes strictly increasing across every pair and dominated count too (or one constant number of blocks, a buffer that is resized), last interval at least {:.0}% of the first (provisional, not calibrated)",
+            "dump-series rule: at least {} dumps, retained bytes strictly increasing across every pair and dominated count too (or one constant number of blocks, a buffer that is resized), last interval at least {:.0}% of the first{} (provisional, not calibrated)",
             rule::MIN_DUMPS,
-            rule::LAST_OVER_FIRST * 100.0
+            rule::LAST_OVER_FIRST * 100.0,
+            if at_freeze { RATES_AT_FREEZE } else { "" }
         ),
         match &per_point {
             Some(xs) if at_freeze && dump_scale.is_some() => format!("series: per-point; one dump-only process per dump (m = {} times n of the measured point), placed by the iterations done when each dump froze: {} (n of the processes: {}; estimated from allocated bytes against the estimate of the Main bytes of that n; harness captures; checked: HPROF version, identifier size)", dump_scale.unwrap_or(0), compat::n_list(xs), compat::n_list(&n_points)),
@@ -1347,7 +1356,7 @@ fn series_part(
     interest.truncate(MAX_DISCRIMINATORS);
     let mut disc_json = Vec::new();
     for key in &interest {
-        let Some(p) = rule::plateau(&observed(key)) else {
+        let Some(p) = rule::plateau_at(&observed(key), freeze_xs) else {
             continue;
         };
         let finding: Option<String> = match &bound {
@@ -1381,9 +1390,10 @@ fn series_part(
         spec.authority = Authority::Dump;
         spec.source = Some(tc.artifact_source(&series_rel)?);
         spec.coverage = complete(n as u64);
-        spec.limitations = vec![
-            "dump-plateau thresholds: growth over every interval favors a leak; a last interval of at most 5% of the first (or none) favors a non-leak (provisional, not calibrated)".into(),
-        ];
+        spec.limitations = vec![format!(
+            "dump-plateau thresholds: growth over every interval favors a leak; a last interval of at most 5% of the first (or none) favors a non-leak{} (provisional, not calibrated)",
+            if at_freeze { RATES_AT_FREEZE } else { "" }
+        )];
         let rec = ctx.record(ledger, spec, &signal, &series_raw)?;
         disc_json.push(
             json!({"holder": key, "evidence": rec.id, "favors": p.favors, "finding": finding}),

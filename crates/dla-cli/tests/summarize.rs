@@ -1024,6 +1024,116 @@ fn dumps_taken_in_dump_only_processes_say_so_and_do_not_call_their_n_points_of_t
     assert!(!lim.contains("dump-only"), "{lim}");
 }
 
+/// Three dumps frozen at uneven fractions of their runs (the intervals are 4628 and 1780
+/// iterations), the holder growing by `items` objects (linear in the iterations when `items`
+/// is 320, 783, 961).
+fn uneven_at_freeze(p: &Project, items: [usize; 3], with_work: bool) -> Vec<String> {
+    let dump = |n| model(8, T0, n, 5).dump;
+    let xs = [3204.0, 7832.0, 9612.0];
+    let ns = [3560.0, 8700.0, 10680.0];
+    (0..3)
+        .map(|k| {
+            p.capture_work(
+                &format!("p{}-native", k + 1),
+                k as u32 + 1,
+                Some(ns[k]),
+                with_work.then_some(xs[k]),
+                &dump(items[k]),
+            )
+        })
+        .collect()
+}
+
+fn series_file(p: &Project) -> Value {
+    serde_json::from_str(&fs::read_to_string(p.run_dir.join("series/S1.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_holder_linear_in_the_iterations_at_freeze_passes_over_uneven_dump_intervals() {
+    let p = Project::new();
+    let files = uneven_at_freeze(&p, [320, 783, 961], true);
+    let v = ok(p.path(), &heap_graph_args(&files));
+    assert_eq!(v["gate"], "pass", "{v}");
+    assert_eq!(v["n_values"], serde_json::json!([3204.0, 7832.0, 9612.0]));
+    assert_eq!(v["passed"][0], "static:app.Holder.ITEMS");
+    let s = series_file(&p);
+    assert_eq!(s["axis"], "iteration", "{s}");
+    let g = &p.evidence("growth-series")[0];
+    assert_eq!(g["result"]["axis"], "iteration", "{g}");
+    let lines: Vec<&str> = g["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.as_str())
+        .collect();
+    assert!(
+        lines.iter().any(
+            |l| l.contains("rates per iteration over the iterations done when each dump froze")
+        ),
+        "{lines:?}"
+    );
+    // The plateau discriminator reads the same rates: a leak, not a stop.
+    let d = &p.evidence("discriminator")[0];
+    assert_eq!(d["result"]["test"], "dump-plateau", "{d}");
+    assert_eq!(d["result"]["favors"], "leak", "{d}");
+    assert!(
+        d["limitations"][0]
+            .as_str()
+            .unwrap()
+            .contains("rates per iteration over the iterations done when each dump froze"),
+        "{d}"
+    );
+    // dla trend judges the written series over the same x and agrees.
+    let t = ok(p.path(), &["trend", "S1"]);
+    assert!(
+        t["passed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["column"] == "holder:static:app.Holder.ITEMS"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_holder_that_rose_and_stopped_at_freeze_still_fails_over_uneven_dump_intervals() {
+    for items in [[320, 783, 785], [320, 783, 783], [320, 783, 790]] {
+        let p = Project::new();
+        let files = uneven_at_freeze(&p, items, true);
+        let v = ok(p.path(), &heap_graph_args(&files));
+        assert_eq!(v["gate"], "fail", "{items:?}: {v}");
+        assert_eq!(series_file(&p)["axis"], "iteration");
+        let t = ok(p.path(), &["trend", "S1"]);
+        assert!(
+            !t["passed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["column"] == "holder:static:app.Holder.ITEMS"),
+            "{items:?}: {t}"
+        );
+    }
+}
+
+#[test]
+fn a_per_point_series_without_the_work_keeps_axis_n_and_the_plain_rule() {
+    let p = Project::new();
+    let files = uneven_at_freeze(&p, [320, 783, 961], false);
+    let v = ok(p.path(), &heap_graph_args(&files));
+    // Placed by n, the last interval's raw increase is 38% of the first's: the plain rule.
+    assert_eq!(v["gate"], "fail", "{v}");
+    assert_eq!(series_file(&p)["axis"], "n");
+    let g = &p.evidence("growth-series")[0];
+    assert_eq!(g["result"]["axis"], "n", "{g}");
+    assert!(
+        !g["limitations"][0]
+            .as_str()
+            .unwrap()
+            .contains("rates per iteration"),
+        "{g}"
+    );
+}
+
 #[test]
 fn a_per_point_series_that_mixes_modes_or_repeats_x_is_refused() {
     let msg = |e: &Value| e["message"].as_str().unwrap().to_owned();

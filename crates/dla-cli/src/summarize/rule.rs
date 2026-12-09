@@ -249,8 +249,18 @@ pub struct Plateau {
 /// count that rose and then ends flat (a last interval of zero or a few bytes, not a fall), which is inconclusive: one block that is resized is flat
 /// between resizes, and the allocation test over a longer window says whether it stopped;
 /// anything else is inconclusive. `None` when a dump has no figure or there are fewer than
-/// three dumps.
+/// three dumps. The dumps are one unit apart: see [`plateau_at`] for dumps placed by x.
 pub fn plateau(o: &Observed) -> Option<Plateau> {
+    plateau_at(o, None)
+}
+
+/// [`plateau`] over dumps at the given `x` positions (one per dump): the stopped test then
+/// compares the last interval's increase per unit of x with the first's, so unevenly spaced
+/// dumps do not read a linear holder as stopped. The leak and resized branches are the same.
+/// With `None`, or positions that do not match the dumps, the dumps are one unit apart. `None`
+/// too when the first or the last interval does not advance in x (no verdict over x that do
+/// not increase).
+pub fn plateau_at(o: &Observed, xs: Option<&[f64]>) -> Option<Plateau> {
     if o.bytes.len() < MIN_DUMPS {
         return None;
     }
@@ -260,7 +270,32 @@ pub fn plateau(o: &Observed) -> Option<Plateau> {
     let dc = deltas(&counts);
     let first = db[0];
     let last = db[db.len() - 1];
-    let stopped = last <= 0 || (first > 0 && (last as f64) <= STOPPED_SHARE * first as f64);
+    let n = bytes.len();
+    let at = match xs {
+        Some(xs) if xs.len() == n => {
+            let (dx_first, dx_last) = (xs[1] - xs[0], xs[n - 1] - xs[n - 2]);
+            if !(dx_first > 0.0 && dx_last > 0.0) {
+                return None;
+            }
+            Some((dx_first, dx_last))
+        }
+        _ => None,
+    };
+    let stopped = match at {
+        Some((dx_first, dx_last)) => {
+            last <= 0
+                || (first > 0
+                    && (last as f64) / dx_last <= STOPPED_SHARE * (first as f64) / dx_first)
+        }
+        None => last <= 0 || (first > 0 && (last as f64) <= STOPPED_SHARE * first as f64),
+    };
+    // How the last interval is put against the first in the reason.
+    let against = |verb: &str| match at {
+        Some((dx_first, dx_last)) => format!(
+            "{verb} {last} bytes over {dx_last} units of x against {first} over {dx_first} in the first"
+        ),
+        None => format!("{verb} {last} bytes against {first} in the first"),
+    };
     let resized = constant_count(&counts);
     let grew = db.iter().all(|&d| d > 0) && (resized || dc.iter().all(|&d| d > 0));
     let (favors, supports, reason) = if stopped && resized && first > 0 && last >= 0 {
@@ -268,7 +303,8 @@ pub fn plateau(o: &Observed) -> Option<Plateau> {
             Favors::Inconclusive,
             Vec::new(),
             format!(
-                "one block count with bytes that rose and ended flat: a block that is resized is flat between resizes (the last interval added {last} bytes against {first} in the first); a longer window says whether it stopped"
+                "one block count with bytes that rose and ended flat: a block that is resized is flat between resizes (the last interval {}); a longer window says whether it stopped",
+                against("added")
             ),
         )
     } else if stopped {
@@ -276,7 +312,8 @@ pub fn plateau(o: &Observed) -> Option<Plateau> {
             Favors::NonLeak,
             vec!["N-WARM", "N-HWM"],
             format!(
-                "the increase stopped: the last interval added {last} bytes against {first} in the first"
+                "the increase stopped: the last interval {}",
+                against("added")
             ),
         )
     } else if grew {
@@ -393,6 +430,59 @@ mod tests {
         let why = gate_at(&o, Some(&xs)).unwrap_err();
         assert!(why[0].contains("rate of increase per unit of x"), "{why:?}");
         assert_eq!(plateau(&o).unwrap().favors, Favors::NonLeak);
+    }
+
+    #[test]
+    fn plateau_at_rates_a_short_last_interval_in_x_and_keeps_a_real_stop() {
+        // A holder linear in x (0.1 byte per unit): the last interval is short in x, so its
+        // raw increase is 38% of the first's, which is still not a stop.
+        let xs = [3204.0, 7832.0, 9612.0];
+        let o = obs(&[320, 783, 961], &[32, 78, 96]);
+        let p = plateau_at(&o, Some(&xs)).unwrap();
+        assert_eq!(p.favors, Favors::Leak, "{}", p.reason);
+        // A raw increase of 4% of the first over an interval a third as long in x is a rate
+        // of 12% of the first's: not stopped over x, stopped by the raw deltas.
+        let xs = [1000.0, 5000.0, 5400.0];
+        let o = obs(&[1000, 5000, 5160], &[10, 50, 52]);
+        assert_eq!(plateau(&o).unwrap().favors, Favors::NonLeak);
+        assert_eq!(plateau_at(&o, None).unwrap().favors, Favors::NonLeak);
+        assert_eq!(plateau_at(&o, Some(&xs)).unwrap().favors, Favors::Leak);
+        // A real stop: the rate of the last interval is 1% of the first's.
+        let xs = [3204.0, 7832.0, 9612.0];
+        let o = obs(&[320, 783, 785], &[32, 78, 79]);
+        let p = plateau_at(&o, Some(&xs)).unwrap();
+        assert_eq!(p.favors, Favors::NonLeak);
+        assert!(
+            p.reason.contains("1780") && p.reason.contains("4628"),
+            "{}",
+            p.reason
+        );
+        // No increase at all is a stop at any x.
+        let o = obs(&[320, 783, 783], &[32, 78, 78]);
+        assert_eq!(plateau_at(&o, Some(&xs)).unwrap().favors, Favors::NonLeak);
+    }
+
+    #[test]
+    fn plateau_at_gives_no_verdict_over_x_that_do_not_increase() {
+        let o = obs(&[100, 200, 300], &[1, 2, 3]);
+        assert!(plateau_at(&o, Some(&[5.0, 5.0, 9.0])).is_none());
+        assert!(plateau_at(&o, Some(&[1.0, 5.0, 5.0])).is_none());
+        assert!(plateau_at(&o, Some(&[1.0, 5.0, 4.0])).is_none());
+        // Positions that do not match the dumps are not read.
+        assert_eq!(plateau_at(&o, Some(&[1.0, 2.0])), plateau(&o));
+    }
+
+    #[test]
+    fn plateau_is_plateau_at_without_x() {
+        for (b, c) in [
+            (vec![1000u64, 2000, 2100], vec![10u64, 20, 21]),
+            (vec![1000, 2000, 2040], vec![10, 20, 21]),
+            (vec![100, 200, 300], vec![5, 5, 5]),
+            (vec![100, 200, 200], vec![1, 1, 1]),
+        ] {
+            let o = obs(&b, &c);
+            assert_eq!(plateau(&o), plateau_at(&o, None));
+        }
     }
 
     #[test]
