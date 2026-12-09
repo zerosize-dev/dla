@@ -2717,6 +2717,64 @@ fn premain_capture_notes_reach_the_exit_record() {
     );
 }
 
+// The exit record's post-GC heap must not depend on whether a tick record was written first:
+// the tick's one-time state would otherwise show as a step between points that ticked and
+// points that did not.
+#[test]
+fn exit_heap_does_not_depend_on_an_earlier_tick() {
+    if !have(&["java", "javac", "jar"]) {
+        return;
+    }
+    let fx = fixture("", &["jvm"], &[1]);
+    let jar = build_jvm_agent(&fx);
+    fs::create_dir_all(fx.work.join("app")).unwrap();
+    fs::write(
+        fx.work.join("app/Nap.java"),
+        "public class Nap { public static void main(String[] a) throws Exception { Thread.sleep(Long.parseLong(a[0])); } }\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("javac")
+            .args(["-d", "out", "app/Nap.java"])
+            .current_dir(&fx.work)
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let exit_heap = |tick_ms: &str, nap_ms: &str, expect_tick: bool| -> i64 {
+        let dump = fx.work.join(format!("dump-{tick_ms}.jsonl"));
+        let _ = fs::remove_file(&dump);
+        let st = Command::new("java")
+            .args(["-cp", "out", "Nap", nap_ms])
+            .current_dir(&fx.work)
+            .env("JAVA_TOOL_OPTIONS", format!("-javaagent:{}", jar.display()))
+            .env("DLA_HARNESS_OUT", &dump)
+            .env("DLA_TICK_MS", tick_ms)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let text = fs::read_to_string(&dump).unwrap();
+        let recs: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(
+            recs.iter().any(|r| r["phase"] == "tick"),
+            expect_tick,
+            "{text}"
+        );
+        let exit = recs.iter().find(|r| r["phase"] == "exit").expect("exit");
+        exit["values"]["jvm.heap_used"].as_i64().expect("heap")
+    };
+    let quiet = exit_heap("100000", "300", false);
+    let ticked = exit_heap("20", "300", true);
+    assert!(
+        (quiet - ticked).abs() < 200 * 1024,
+        "exit heap without a tick {quiet}, after a tick {ticked}"
+    );
+}
+
 /// A native program behind a wrapper script, built in the fixture's work directory.
 #[cfg(target_os = "linux")]
 fn wrapped_leak_fixture() -> Fx {

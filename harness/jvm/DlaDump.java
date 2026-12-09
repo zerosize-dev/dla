@@ -211,6 +211,16 @@ public final class DlaDump {
         Map<String, Object> preGc = new LinkedHashMap<>();
         Map<String, Object> osBeforeGc = null;
         if (!tick) {
+            // A record that is not a tick and not a checkpoint (a command-mode exit) would read a
+            // heap without the state a tick's own readings leave behind, so a JVM that ticked
+            // before exit reads about 660 KB higher than one that did not. One throwaway pass of
+            // those readings first, into a local sink, makes the two agree. It does not set
+            // `warmed`.
+            if (!phase.equals("checkpoint") && !warmed) {
+                jvmOther(new ArrayList<>());
+                osValues();
+                jvmHeap();
+            }
             preGc.putAll(jvmHeap());
             preGc.put("os.rss", osValues().get("os.rss"));
             if (wantPurge && purge.equals("gc")) {
