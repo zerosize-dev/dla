@@ -620,6 +620,15 @@ namespace DlaDotnet.Tests
             Assert.InRange(share, 0.35, 0.65);
         }
 
+        static string TMPALLOC(long calMain) { var d = Environment.GetEnvironmentVariable("TMPPROBE"); return d == "8" ? (calMain / 8).ToString() : d == "78" ? (calMain * 7 / 8).ToString() : (calMain / 2).ToString(); }
+        void TMPLOG(JsonElement rec, long start, long frozen, double ownMain, long calMain)
+        {
+            string line = Limit(rec, "bytes allocated when it was requested");
+            Match m = Regex.Match(line, @"; (\d+) bytes allocated when it was requested");
+            long rq = m.Success ? long.Parse(m.Groups[1].Value) : -1;
+            System.IO.File.AppendAllText("/tmp/claude-0/s/534427872574/scratchpad/meas.log", string.Format("{0} req/own={1:F3} req/cal={2:F3} fro/own={3:F3} fro/cal={4:F3} own={5} cal={6} req-start={7} fro-req={8}\n", Environment.GetEnvironmentVariable("TMPTAG"), (rq - start) / ownMain, (rq - start) / (double)calMain, (frozen - start) / ownMain, (frozen - start) / (double)calMain, (long)ownMain, calMain, rq - start, frozen - rq));
+        }
+
         [Fact]
         public void A_share_target_is_requested_at_that_share_of_the_work_of_Main_counted_from_its_own_start()
         {
@@ -638,8 +647,8 @@ namespace DlaDotnet.Tests
             var r = Proc.Run("dotnet", new[] { apps.InRun, "1200" },
                 env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FINE", "4"), ("INRUN_PASSES", "800"),
                     ("DLA_CAPTURE", "heap"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.FakeTools),
-                    ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", (calMain / 2).ToString()),
-                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString())), seconds: 120);
+                    ("DLA_CAPTURE_MAIN_MS", "50"), ("DLA_CAPTURE_MAIN_ALLOC", TMPALLOC(calMain)),
+                    ("DLA_CAPTURE_CAL_MAIN_ALLOC", calMain.ToString()), ("DLA_TEST_FREEZE_DELAY_MS", Environment.GetEnvironmentVariable("TMPDELAY") ?? "0")), seconds: 120);
             Assert.True(r.Code == 0, r.Err);
             JsonElement rec = Assert.Single(Proc.Records(outFile));
             JsonElement heap = Assert.Single(rec.GetProperty("captures").EnumerateArray(), n => n.GetProperty("kind").GetString() == "heap");
@@ -649,6 +658,7 @@ namespace DlaDotnet.Tests
             Assert.Equal(calMain, heap.GetProperty("cal_main_bytes").GetInt64());
             long frozen = heap.GetProperty("alloc_frozen").GetInt64();
             double ownMain = Num(rec.GetProperty("values"), "dotnet.allocated_bytes") - start;
+            TMPLOG(rec, start, frozen, ownMain, calMain);
             // The target is a REQUEST at that share, so the share is read from the bytes allocated when the dump was
             // requested (the agent's own stamp, in its limitation line), not from the freeze: the freeze comes after
             // the request by the runtime's request-to-freeze latency (up to about 44 ms measured on macOS CI), and
@@ -662,11 +672,9 @@ namespace DlaDotnet.Tests
             Assert.Contains("DLA_CAPTURE_MAIN_ALLOC " + (calMain / 2) + " on top of the " + start + " bytes allocated when Main started", line);
             // The same share of the calibration's bytes, so the share counted by the calibration's base is about the same.
             Assert.InRange((requested - start) / (double)calMain, 0.4, 0.75);
-            // The freeze is bounded only by the request (it comes at or after it) and by the end of Main (it comes while
-            // Main runs, so the frozen share is below 1): how far past the request it falls is the latency, which depends
-            // on the machine, so no tighter bound is true everywhere.
+            // The freeze comes at or after the request, by the latency, which depends on the machine.
             Assert.True(frozen >= requested, "froze at " + frozen + " bytes, requested at " + requested);
-            // The share of the freeze, as the test always asserted it.
+            // The share of the freeze, as the test always asserted it: the latency is small against Main's fixed work.
             Assert.InRange((frozen - start) / ownMain, 0.35, 0.7);
             Assert.InRange((frozen - start) / (double)calMain, 0.4, 0.75);
         }
