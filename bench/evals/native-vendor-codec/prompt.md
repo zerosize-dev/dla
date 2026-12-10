@@ -6,7 +6,7 @@ timeout_seconds: 1500
 allowed_tools: [Read, Glob, Grep, Skill, Bash]
 ---
 
-Use /dla:detect-leak-anywhere for this investigation.
+Use /dla:detect for this investigation.
 
 The capture tool's memory grows in proportion to the number of packets it
 decodes; during a long recording session it reaches several gigabytes. The

@@ -1353,7 +1353,7 @@ fn the_online_retry_of_the_build_step_says_what_it_downloads_and_the_tier_table_
     // The tier table of the safety reference says the same, with the same marker.
     let table = fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../skills/detect-leak-anywhere/references/safety-and-effects.md"),
+            .join("../../skills/detect/references/safety-and-effects.md"),
     )
     .unwrap();
     assert!(

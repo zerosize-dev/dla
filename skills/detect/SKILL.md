@@ -1,5 +1,5 @@
 ---
-name: detect-leak-anywhere
+name: detect
 description: Diagnose memory leaks in any runtime. Use when someone reports growing memory, a rising RSS, an OOM kill or OOMKilled pod, a heap that never shrinks, a slow leak, file descriptor or thread growth, or asks to find, prove or rule out a leak in JVM/Kotlin, Go, Rust, Node.js/TypeScript, Python, C#/.NET or native/FFI code, in a repository, a running process or captured heap dumps; also for a service whose memory keeps growing, leak named or not. Diagnosis only, never edits source; not CPU profiling or GC tuning.
 effort: high
 hooks:

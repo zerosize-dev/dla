@@ -68,7 +68,7 @@ pub const PRODUCED_KINDS: [EvidenceKind; 16] = [
 pub const UNCLASSIFIED_ROW: &str = "UNCLASSIFIED";
 
 /// The leak archetypes that have a row in a runtime's shipped
-/// `skills/detect-leak-anywhere/references/<runtime>-archetypes.md` (the rows with a
+/// `skills/detect/references/<runtime>-archetypes.md` (the rows with a
 /// decoy/control pair). `None` for a name that is not a runtime. A test keeps this list
 /// equal to the files.
 pub fn runtime_rows(runtime: &str) -> Option<&'static [&'static str]> {
@@ -286,8 +286,7 @@ summary = "A collection gains entries and nothing removes them."
 
     #[test]
     fn runtime_rows_match_the_shipped_reference_files() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../skills/detect-leak-anywhere/references");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/detect/references");
         for rt in ["jvm", "go", "node", "python", "rust", "native", "dotnet"] {
             let text = std::fs::read_to_string(dir.join(format!("{rt}-archetypes.md"))).unwrap();
             let in_file: Vec<&str> = text

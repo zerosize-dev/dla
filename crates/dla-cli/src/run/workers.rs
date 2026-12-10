@@ -41,9 +41,9 @@ pub(super) fn refuse_worker_mode(ctx: &Ctx, what: &str) -> Res<()> {
     }
 }
 
-/// The language reference of `runtime`: `<plugin root>/skills/detect-leak-anywhere/references/<runtime>.md`.
+/// The language reference of `runtime`: `<plugin root>/skills/detect/references/<runtime>.md`.
 fn reference_path(root: Option<&PathBuf>, runtime: &str) -> (String, bool) {
-    let rel = format!("skills/detect-leak-anywhere/references/{runtime}.md");
+    let rel = format!("skills/detect/references/{runtime}.md");
     match root {
         Some(r) => {
             let p = r.join(&rel);

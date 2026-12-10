@@ -338,7 +338,7 @@ jobs:
         run: |
           details=$(claude --plugin-dir . plugin details dla)
           printf '%s\n' "$details"
-          printf '%s\n' "$details" | grep -q 'detect-leak-anywhere' || { echo "::error::detect-leak-anywhere is not listed by 'claude plugin details dla'"; exit 1; }
+          printf '%s\n' "$details" | grep -Eq 'Skills \([0-9]+\) +(.*, )?detect(,|$)' || { echo "::error::the skill detect (/dla:detect) is not listed by 'claude plugin details dla'"; exit 1; }
       - name: Entry points keep their executable bit
         run: |
           for f in bin/dla hooks/fetch-dla.sh tests/shim/run.sh; do

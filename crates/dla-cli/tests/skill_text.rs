@@ -8,7 +8,7 @@ fn root() -> PathBuf {
 }
 
 fn skill() -> String {
-    fs::read_to_string(root().join("skills/detect-leak-anywhere/SKILL.md")).unwrap()
+    fs::read_to_string(root().join("skills/detect/SKILL.md")).unwrap()
 }
 
 /// The frontmatter between the first two `---` lines, and the body after them.
@@ -61,7 +61,10 @@ fn the_frontmatter_keeps_name_description_effort_and_hooks() {
         ["name", "description", "effort", "hooks"],
         "{front}"
     );
-    assert!(front.contains("name: detect-leak-anywhere"));
+    // The skill is invoked as `/dla:detect`: the frontmatter name sets the command and matches
+    // the directory, which some Claude Code versions key the skill by.
+    assert!(front.lines().any(|l| l == "name: detect"), "{front}");
+    assert!(root().join("skills/detect/SKILL.md").is_file());
     // The effort is a setting, not only advice: a headless session otherwise runs at the
     // client's default (medium for the model of the real runs), and an agent at that effort
     // stopped a run of 180 budget minutes after 11, saying it stopped at its own effort limit.
@@ -177,8 +180,7 @@ fn nothing_fits_and_before_you_stop_say_what_they_must() {
     ] {
         assert!(worker.contains(want), "worker.md lacks {want:?}");
     }
-    let node =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/node.md")).unwrap();
+    let node = fs::read_to_string(root().join("skills/detect/references/node.md")).unwrap();
     assert!(node.contains("Timers (`setInterval`, `setTimeout`), event listeners and subscriptions are `registration-table`"));
     let stop = section(body, "Before you stop");
     for want in [
@@ -197,9 +199,7 @@ fn nothing_fits_and_before_you_stop_say_what_they_must() {
 fn a_time_budget_refusal_that_names_a_smaller_plan_is_followed_not_ended() {
     // `harness run`, `alloc-test` and `intervene` refuse a plan the deadline cannot hold and
     // name a smaller one; the texts must not send the model straight to `time_budget`.
-    let recovery =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/recovery.md"))
-            .unwrap();
+    let recovery = fs::read_to_string(root().join("skills/detect/references/recovery.md")).unwrap();
     let texts = [
         ("SKILL.md", skill()),
         (
@@ -241,10 +241,9 @@ fn the_prose_arm_has_the_unclassified_wording_and_no_binary_commands() {
 
 #[test]
 fn the_runtime_row_rule_names_the_known_leaks_route() {
-    let text = std::fs::read_to_string(
-        root().join("skills/detect-leak-anywhere/references/evidence-and-report.md"),
-    )
-    .unwrap();
+    let text =
+        std::fs::read_to_string(root().join("skills/detect/references/evidence-and-report.md"))
+            .unwrap();
     let rule = text
         .lines()
         .find(|l| l.contains("`ledger label F3 --as L-X`"))
@@ -267,21 +266,15 @@ fn the_skill_asks_before_closing_for_time_and_never_extends_an_unattended_run() 
     ] {
         assert!(skill.contains(want), "SKILL.md lacks {want:?}");
     }
-    let recovery =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/recovery.md"))
-            .unwrap();
+    let recovery = fs::read_to_string(root().join("skills/detect/references/recovery.md")).unwrap();
     assert!(recovery.contains("dla run extend <dur>") && recovery.contains("never extends"));
-    let stages =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/stages.md"))
-            .unwrap();
+    let stages = fs::read_to_string(root().join("skills/detect/references/stages.md")).unwrap();
     assert!(
         stages.contains("clamp(20 + 15*R + 3*C, 60, 180)"),
         "stages.md states the formula"
     );
-    let report = fs::read_to_string(
-        root().join("skills/detect-leak-anywhere/references/evidence-and-report.md"),
-    )
-    .unwrap();
+    let report =
+        fs::read_to_string(root().join("skills/detect/references/evidence-and-report.md")).unwrap();
     assert!(report.contains("`Time:` line"));
 }
 
@@ -298,9 +291,9 @@ fn the_plugin_time_budget_defaults_to_auto_and_still_takes_a_fixed_value() {
 #[test]
 fn each_closing_reason_is_taught_with_when_it_is_true() {
     let read = |p: &str| fs::read_to_string(root().join(p)).unwrap();
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let recovery = read("skills/detect-leak-anywhere/references/recovery.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let stages = read("skills/detect/references/stages.md");
+    let recovery = read("skills/detect/references/recovery.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let worker = read("agents/worker.md");
     let skill = skill();
     // Every text that lists the reasons lists `inconclusive`, and says `time_budget` holds
@@ -391,10 +384,10 @@ fn the_keep_going_rules_sit_inside_before_you_stop_with_their_reason() {
 #[test]
 fn the_references_state_the_loop_the_final_items_and_the_closing_message() {
     let read = |p: &str| fs::read_to_string(root().join(p)).unwrap();
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
-    let recovery = read("skills/detect-leak-anywhere/references/recovery.md");
-    let jvm = read("skills/detect-leak-anywhere/references/jvm.md");
+    let stages = read("skills/detect/references/stages.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
+    let recovery = read("skills/detect/references/recovery.md");
+    let jvm = read("skills/detect/references/jvm.md");
     let worker = read("agents/worker.md");
     let verifier = read("agents/verifier.md");
     for (name, text, wants) in [
@@ -512,9 +505,9 @@ fn the_measurement_queue_loop_is_in_the_checklist_and_the_rules_and_nothing_clos
     let stop = section(body, "Before you stop");
     assert!(stop.contains("`dla ledger close-rest`") && stop.contains("No `queue` is open"));
     // The skill never mentions the switch of fixed policies.
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let recovery = read("skills/detect-leak-anywhere/references/recovery.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let stages = read("skills/detect/references/stages.md");
+    let recovery = read("skills/detect/references/recovery.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let worker = read("agents/worker.md");
     for (name, t) in [
         ("SKILL.md", &text),
@@ -572,11 +565,11 @@ fn every_text_that_offers_the_workload_blocker_names_the_runtime() {
         ("SKILL.md", skill()),
         (
             "references/stages.md",
-            read("skills/detect-leak-anywhere/references/stages.md"),
+            read("skills/detect/references/stages.md"),
         ),
         (
             "references/recovery.md",
-            read("skills/detect-leak-anywhere/references/recovery.md"),
+            read("skills/detect/references/recovery.md"),
         ),
         ("agents/worker.md", read("agents/worker.md")),
     ] {
@@ -602,9 +595,9 @@ fn the_references_teach_the_python_allocation_site_columns_and_their_route() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     // What the columns count, where they exist and how they tie.
     for want in [
         "`py.blocks@<file:line>`",
@@ -646,8 +639,8 @@ fn the_references_teach_the_stack_capture_after_an_alloc_test_at_a_growing_line(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let python = read("skills/detect/references/python.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let verify = read("docs/VERIFY.md");
     for want in [
         "After `dla alloc-test` favors leak, capture the stacks that lead to the line",
@@ -682,9 +675,9 @@ fn the_references_teach_a_measured_holder_first_and_that_a_line_the_unit_does_no
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let verifier = read("agents/verifier.md");
     let verify = read("docs/VERIFY.md");
     for want in [
@@ -752,9 +745,9 @@ fn the_references_teach_the_pytest_loop_as_the_first_pass_of_a_python_queue() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let skill = read("skills/detect-leak-anywhere/SKILL.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
+    let skill = read("skills/detect/SKILL.md");
     let readme = read("harness/python/README.md");
     let verifier = read("agents/verifier.md");
     for want in [
@@ -841,8 +834,8 @@ fn the_python_test_loop_is_never_put_under_a_shell_timeout_and_a_registration_ta
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
     assert!(
         python.contains(
             "A run with `--capture` ends by itself within `DLA_COMMAND_SECS` (default 420 s, seven minutes): the loop is given what is left after about 10 s of start-up and the time the capture may take (`DLA_HEAP_SECS` plus 24 s for two profiles plus 15 s), cuts its rounds (not below 3, so its allocation profiles and the retention record are taken) and then drops the slowest test files to fit, and `_attention` says what was shortened. A plain loop runs up to its limit of 1800 s (30 minutes) per key mode, or `DLA_COMMAND_SECS` when that is set, and the tool may move it to the background: wait for it. Run `dla harness run <H>` for it as a plain foreground command with the tool's longest timeout. When the tool moves the command to the background because it runs long, wait for the notice that it ended and do other read-only work meanwhile. Never start it with the shell's `&` or `nohup` and never put it under `timeout`: a shell background job is killed when the command returns, and a cut run writes no series."
@@ -885,7 +878,7 @@ fn the_python_test_loop_is_never_put_under_a_shell_timeout_and_a_registration_ta
         ),
         "python.md does not say that a direct finding cannot be confirmed"
     );
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     assert!(
         report.contains("(trigger `direct`; the fix gives one route, an entry-path harness whose unit does not call it, then `dla alloc-test`) | `registration-only` |"),
         "evidence-and-report.md does not list the registration-only refusal"
@@ -901,9 +894,9 @@ fn the_references_say_the_alloc_test_runs_on_a_harness_about_the_finding() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let verify = read("docs/VERIFY.md");
     assert!(
         python.contains(
@@ -939,8 +932,8 @@ fn the_references_say_a_finding_with_a_leak_favoring_alloc_test_is_confirmed_or_
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
-    let report = read("skills/detect-leak-anywhere/references/evidence-and-report.md");
+    let stages = read("skills/detect/references/stages.md");
+    let report = read("skills/detect/references/evidence-and-report.md");
     let verify = read("docs/VERIFY.md");
     let sentence = "After an alloc-test that favors leak on a driver made for the finding (a hook driver that targets it), run the commands of its `next` in order (the refute of each open non-leak sibling, then the confirm with the growth evidence); a finding with such an alloc-test is confirmed or refuted, never closed unresolved (`leak-favored`). An alloc-test of the project's whole workload or of a test loop that favors leak does not isolate the finding: its next step is a narrower driver, and closing it unresolved stays possible.";
     assert!(stages.contains(sentence), "stages.md lacks the sentence");
@@ -976,8 +969,8 @@ fn the_references_teach_who_holds_the_objects_of_a_growing_line() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
     let readme = read("harness/python/README.md");
     let verifier = read("agents/verifier.md");
     let verify = read("docs/VERIFY.md");
@@ -1050,9 +1043,7 @@ fn the_references_teach_who_holds_the_objects_of_a_growing_line() {
 
 #[test]
 fn the_texts_say_older_harness_copies_are_thinned_and_come_back_on_use() {
-    let stages =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/stages.md"))
-            .unwrap();
+    let stages = fs::read_to_string(root().join("skills/detect/references/stages.md")).unwrap();
     for want in [
         "Older harnesses keep only the files of their copy that differ from the project (`work-thinned.json` lists the others), and a harness that is used again gets its files back first.",
         "`work-copy-stale` means the project changed after a harness was thinned: `dla harness gen` writes a harness on the project as it is now.",
@@ -1072,8 +1063,7 @@ fn the_texts_say_older_harness_copies_are_thinned_and_come_back_on_use() {
 
 #[test]
 fn the_rust_texts_say_a_feature_gating_code_inside_functions_needs_to_be_on() {
-    let rust =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/rust.md")).unwrap();
+    let rust = fs::read_to_string(root().join("skills/detect/references/rust.md")).unwrap();
     for want in [
         "a crate whose type is a no-op unless its feature is on gates no `mod`, so a driver built without the feature never runs the code of the target.",
         "which repeats the `--workload`, `--no-default-features` and features of the generating call so that it runs as printed; `dla harness gen` prints it whole under `regenerate`, and its `_attention` line (one per feature) only says that the feature is off.",
@@ -1103,8 +1093,7 @@ fn the_rust_texts_say_a_feature_gating_code_inside_functions_needs_to_be_on() {
 
 #[test]
 fn the_node_texts_say_how_a_built_typescript_library_is_run_and_measured() {
-    let node =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/node.md")).unwrap();
+    let node = fs::read_to_string(root().join("skills/detect/references/node.md")).unwrap();
     for want in [
         "the work copy of a git project holds the build output that git ignores when a `package.json`",
         "`node_modules` beside such a `package.json` is a symbolic link to the project's own",
@@ -1133,7 +1122,7 @@ fn the_node_texts_say_how_a_built_typescript_library_is_run_and_measured() {
 
 #[test]
 fn the_texts_say_a_function_that_ran_is_not_a_writer_line_that_ran() {
-    let refs = root().join("skills/detect-leak-anywhere/references");
+    let refs = root().join("skills/detect/references");
     let stages = fs::read_to_string(refs.join("stages.md")).unwrap();
     for want in [
         "`writer_not_executed` (its function ran and every line that adds to its holder has a count of 0 in the coverage run: Rust, Go and Node count lines) is a miss, not a reading",
@@ -1187,8 +1176,8 @@ fn the_texts_say_a_cut_command_is_stopped_with_run_stop_and_not_aborted() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let python = read("skills/detect-leak-anywhere/references/python.md");
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
+    let python = read("skills/detect/references/python.md");
+    let stages = read("skills/detect/references/stages.md");
     let readme = read("harness/python/README.md");
     let cut = "A command that was cut anyway leaves its process running: `dla run stop` stops it and the run goes on (the next `dla harness run` of the same harness stops it at its start too, and says so in `_attention`); `dla run abort` ends the run for good, so it is never the answer to a cut command.";
     for (name, text) in [("python.md", &python), ("stages.md", &stages)] {
@@ -1239,7 +1228,7 @@ fn the_texts_say_what_a_site_column_counts_and_the_three_growth_first_changes() 
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let refs = "skills/detect-leak-anywhere/references";
+    let refs = "skills/detect/references";
     let report = read(&format!("{refs}/evidence-and-report.md"));
     let stages = read(&format!("{refs}/stages.md"));
     let node = read(&format!("{refs}/node.md"));
@@ -1270,7 +1259,7 @@ fn the_texts_say_what_a_site_column_counts_and_the_three_growth_first_changes() 
     ] {
         assert!(verify.contains(want), "VERIFY.md lacks the row: {want}");
     }
-    assert!(!read("skills/detect-leak-anywhere/SKILL.md").contains("capture-first"));
+    assert!(!read("skills/detect/SKILL.md").contains("capture-first"));
 }
 
 #[test]
@@ -1282,7 +1271,7 @@ fn the_texts_say_how_a_go_package_of_a_nested_module_is_driven_and_what_ranks_it
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let go = read("skills/detect-leak-anywhere/references/go.md");
+    let go = read("skills/detect/references/go.md");
     for want in [
         "The driver is built and run from the module that holds the package, the nearest `go.mod` at or above its directory, whatever module the workload is in",
         "gets a `go.work` at its root that lists every module directory of the copy, so the modules of the repository resolve from the copy, not as released versions",
@@ -1300,7 +1289,7 @@ fn the_texts_say_how_a_go_package_of_a_nested_module_is_driven_and_what_ranks_it
     ] {
         assert!(readme.contains(want), "harness/go/README.md lacks: {want}");
     }
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
+    let stages = read("skills/detect/references/stages.md");
     for want in [
         "`w_many` 8 (`w_many_lots` 16) when three or four (five or more) distinct functions add to the holder at run time",
         "`r_reset_only` 15 when every removal is a whole-container reset and something adds at run time",
@@ -1315,7 +1304,7 @@ fn the_texts_say_how_a_go_package_of_a_nested_module_is_driven_and_what_ranks_it
     ] {
         assert!(verify.contains(want), "VERIFY.md lacks the row: {want}");
     }
-    assert!(!read("skills/detect-leak-anywhere/SKILL.md").contains("go_support_dir"));
+    assert!(!read("skills/detect/SKILL.md").contains("go_support_dir"));
 }
 
 #[test]
@@ -1327,7 +1316,7 @@ fn the_texts_say_a_holder_kept_per_thread_needs_units_from_many_threads_and_a_se
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let refs = "skills/detect-leak-anywhere/references";
+    let refs = "skills/detect/references";
     let stages = read(&format!("{refs}/stages.md"));
     for want in [
         "A holder kept per thread (a thread-local, a container of a class that owns one, a container that a thread-local's initializer fills) is not settled by a flat run whose units came from one thread",
@@ -1405,7 +1394,7 @@ fn the_texts_say_a_holder_kept_per_thread_needs_units_from_many_threads_and_a_se
         verify.contains("| A JVM probe read static fields only, so a list held in an instance field read flat (a JVM library the tool had not been run on) | corrected |"),
         "VERIFY.md lacks the instance-field row"
     );
-    assert!(!read("skills/detect-leak-anywhere/SKILL.md").contains("kept per thread"));
+    assert!(!read("skills/detect/SKILL.md").contains("kept per thread"));
 }
 
 #[test]
@@ -1417,7 +1406,7 @@ fn the_texts_say_an_abort_needs_a_blocker_while_budget_is_left_and_keeps_the_ver
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let recovery = read("skills/detect-leak-anywhere/references/recovery.md");
+    let recovery = read("skills/detect/references/recovery.md");
     for want in [
         "`dla run abort` is refused (`budget-left`) while it is open unless `--blocker <kind> --reason \"<what blocks the run>\"` names something the run cannot pass",
         "`refusal` with `--code <the refusal's code>`",
@@ -1426,7 +1415,7 @@ fn the_texts_say_an_abort_needs_a_blocker_while_budget_is_left_and_keeps_the_ver
     ] {
         assert!(recovery.contains(want), "recovery.md lacks: {want}");
     }
-    let stages = read("skills/detect-leak-anywhere/references/stages.md");
+    let stages = read("skills/detect/references/stages.md");
     for want in [
         "except a verifier's record (`dla bundle F`, `dla ledger verify F`), which is still taken",
         "the abort is refused (`budget-left`) unless `--blocker user|tool|build|environment|privilege|refusal`",
@@ -1442,7 +1431,7 @@ fn the_texts_say_an_abort_needs_a_blocker_while_budget_is_left_and_keeps_the_ver
 
 #[test]
 fn every_reference_that_prints_an_abort_on_a_blocker_names_its_evidence() {
-    let refs = root().join("skills/detect-leak-anywhere/references");
+    let refs = root().join("skills/detect/references");
     for file in ["recovery.md", "stages.md"] {
         let text = fs::read_to_string(refs.join(file)).unwrap();
         assert!(
@@ -1468,12 +1457,11 @@ fn every_reference_that_prints_an_abort_on_a_blocker_names_its_evidence() {
 /// to read its columns, what no live instance means and where the probe stops.
 #[test]
 fn python_reference_says_how_an_instance_attribute_is_read() {
-    let python =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let python = fs::read_to_string(root().join("skills/detect/references/python.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for want in [
         "## Instance attributes",
         "gets a probe of its own, `py-instance`",
@@ -1495,12 +1483,11 @@ fn python_reference_says_how_an_instance_attribute_is_read() {
 /// a short series shows no flat line, and what a walk cut by the time limit needs.
 #[test]
 fn python_reference_says_a_capture_run_may_end_its_series_early() {
-    let python =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let python = fs::read_to_string(root().join("skills/detect/references/python.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for want in [
         "## A capture run that ends its series early",
         "The run says `SERIES STOPPED EARLY` and not `PROCESS CUT`",
@@ -1516,12 +1503,11 @@ fn python_reference_says_a_capture_run_may_end_its_series_early() {
 /// how a text field is sized and when a freeze hides nothing.
 #[test]
 fn python_reference_says_a_declared_field_is_read_from_the_instances() {
-    let python =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/python.md"))
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let python = fs::read_to_string(root().join("skills/detect/references/python.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for want in [
         "is read from the live instances",
         "A text or bytes field is read by its length",
@@ -1545,7 +1531,7 @@ fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_una
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let refs = "skills/detect-leak-anywhere/references/";
+    let refs = "skills/detect/references/";
     let python = read(&format!("{refs}python.md"));
     for want in [
         "traces three rounds of a smaller set of files",
@@ -1606,12 +1592,11 @@ fn the_texts_say_late_tracing_connected_pairs_the_detector_pass_and_when_env_una
 
 #[test]
 fn the_texts_say_the_ways_out_and_what_an_undone_unit_is() {
-    let stages =
-        fs::read_to_string(root().join("skills/detect-leak-anywhere/references/stages.md"))
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let stages = fs::read_to_string(root().join("skills/detect/references/stages.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for want in [
         "The `Ways out` line says some units must end an object's life another way; the `skipped`, `ends without a remover` and `adder runs when` lines under a target name where (by key).",
         "the Python agent counts each target's site, adding lines and up to 3 remover lines. `detail` carries `adders ran A times, removers R times` where counted, and adds `every add was undone` when removers ran as often as adders: a miss for a hook driver, not a flat reading.",

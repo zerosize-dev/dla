@@ -150,8 +150,8 @@ the prompt instead of the fixture's task; for checking the sandbox).
 | Ablation | What the session gets | Prompt |
 |---|---|---|
 | `no-skill` | no plugin | task + the `findings.json` instructions |
-| `prose` | the skill text of `ablations/prose/SKILL.md`, `references/`, no binary, hooks or agents | `/dla:detect-leak-anywhere ` + task + the `findings.json` instructions |
-| `gates` | the plugin without `hooks/`, without `agents/verifier.md`, with any `hooks:` block removed from the SKILL.md frontmatter; `DLA_BIN` points at `target/release/dla`. The gates are `dla` commands the session runs itself; the integrity seals stay (they are written by `dla`) | `/dla:detect-leak-anywhere ` + task + an unattended-run note |
+| `prose` | the skill text of `ablations/prose/SKILL.md`, `references/`, no binary, hooks or agents | `/dla:detect ` + task + the `findings.json` instructions |
+| `gates` | the plugin without `hooks/`, without `agents/verifier.md`, with any `hooks:` block removed from the SKILL.md frontmatter; `DLA_BIN` points at `target/release/dla`. The gates are `dla` commands the session runs itself; the integrity seals stay (they are written by `dla`) | `/dla:detect ` + task + an unattended-run note |
 | `full` | the plugin as it is: `hooks/` with the `hooks.json` gates (worker `SubagentStop`, the `if`-filtered `PreToolUse` write and read gates), the SKILL.md frontmatter hooks and `agents/verifier.md` | same as `gates` |
 
 The `findings.json` instructions of `no-skill` and `prose` runs say that `site` stays
