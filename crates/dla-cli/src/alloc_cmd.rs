@@ -436,11 +436,19 @@ fn test_column(
         favors,
         supports,
         note,
-        points_needed: wider_blind
-            .max(stair_need)
-            .or(rises.and_then(|r| r.points_needed)),
+        points_needed: column_need(wider_blind, stair_need, rises.and_then(|r| r.points_needed)),
         flat,
     })
+}
+
+/// The extra window a column's result names. A blind purge's undecided column (`blind`, which
+/// already holds the rises' need) asks for the longer of it and the stair's need; any other
+/// column keeps the order it always had: the rises' need, else the stair's.
+fn column_need(blind: Option<u32>, stair: Option<u32>, rises: Option<u32>) -> Option<u32> {
+    match blind {
+        Some(b) => Some(stair.map_or(b, |s| s.max(b))),
+        None => rises.or(stair),
+    }
 }
 
 /// The trend of the new series: every column over its post-warm-up points.
@@ -5454,6 +5462,19 @@ mod tests {
                 assert!(!r.purge.as_ref().unwrap().blind, "{r:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_column_that_is_not_blind_names_the_rises_need_before_the_stairs() {
+        // Any column but a blind purge's undecided one: the order it always had.
+        assert_eq!(column_need(None, Some(5), Some(9)), Some(9));
+        assert_eq!(column_need(None, Some(5), None), Some(5));
+        assert_eq!(column_need(None, None, Some(9)), Some(9));
+        assert_eq!(column_need(None, None, None), None);
+        // A blind one asks for the longer of its own window and the stair's.
+        assert_eq!(column_need(Some(12), Some(15), Some(9)), Some(15));
+        assert_eq!(column_need(Some(12), Some(5), None), Some(12));
+        assert_eq!(column_need(Some(12), None, None), Some(12));
     }
 
     #[test]
