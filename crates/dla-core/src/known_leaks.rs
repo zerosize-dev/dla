@@ -373,7 +373,7 @@ impl KnownLeaksFile {
 /// Opening sentence of the generated reference.
 pub const REFERENCE_OPENING: &str = "A row match opens a hypothesis and carries no verdict.";
 
-/// Renders `skills/detect-leak-anywhere/references/known-leaks.md` from the table. The
+/// Renders `skills/detect/references/known-leaks.md` from the table. The
 /// text is a pure function of the entries, so a test can compare it with the committed
 /// file.
 pub fn render_reference(file: &KnownLeaksFile) -> String {

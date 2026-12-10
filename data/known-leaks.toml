@@ -3,7 +3,7 @@
 # each entry against the project and writes the verdict to probe evidence. An entry
 # is context for the analysis; it never becomes a finding. `archetype` names the leak
 # archetype (an L-* ID) the behavior belongs to; the committed
-# skills/detect-leak-anywhere/references/known-leaks.md is generated from this file.
+# skills/detect/references/known-leaks.md is generated from this file.
 
 [[leak]]
 id = "go-timer-unstopped-before-1.23"

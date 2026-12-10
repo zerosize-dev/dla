@@ -66,7 +66,7 @@ pub struct GatesArgs {
     #[arg(long, value_delimiter = ',', default_values_t = SMOKE_FIXTURES.map(String::from))]
     pub smoke: Vec<String>,
     /// The core skill file; it must be shorter than 200 lines.
-    #[arg(long, default_value = "skills/detect-leak-anywhere/SKILL.md")]
+    #[arg(long, default_value = "skills/detect/SKILL.md")]
     pub skill: PathBuf,
     /// The archetype data file: every `L-*` table in it is a shipped row and needs a decoy
     /// and control pair of any runtime. An explicit `--rows` always wins: the references
@@ -78,7 +78,7 @@ pub struct GatesArgs {
     /// The skill's reference directory: when it holds `<runtime>-archetypes.md` files, every
     /// row in them is a shipped row of that runtime (`L-REGISTER (node)`) and needs a graded
     /// pair of that runtime. Not read when `--rows` is given.
-    #[arg(long, default_value = "skills/detect-leak-anywhere/references")]
+    #[arg(long, default_value = "skills/detect/references")]
     pub references: PathBuf,
     /// Print JSON instead of a table.
     #[arg(long)]

@@ -6,7 +6,7 @@ timeout_seconds: 1500
 allowed_tools: [Read, Glob, Grep, Skill, Bash]
 ---
 
-Use /dla:detect-leak-anywhere for this investigation.
+Use /dla:detect for this investigation.
 
 The report service's resident memory climbs steadily while it renders
 account statements for the front end: after every few thousand requests the

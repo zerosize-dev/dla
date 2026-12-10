@@ -146,7 +146,7 @@ fn dispatch_registers_workers_and_status_lists_them() {
         ws[0]["reference"]
             .as_str()
             .unwrap()
-            .ends_with("skills/detect-leak-anywhere/references/jvm.md")
+            .ends_with("skills/detect/references/jvm.md")
     );
     assert!(ws[0]["reference_exists"].is_boolean());
     // 6000 s * 0.85 / 2, less the seconds a slow runner spends between init and dispatch.

@@ -514,7 +514,7 @@ fn read_json(path: &str, cwd: &Path) -> String {
 #[test]
 fn read_hook_locks_the_archetype_files_until_the_classify_gate_passes() {
     let p = project("symptom");
-    let refs = p.path().join("skills/detect-leak-anywhere/references");
+    let refs = p.path().join("skills/detect/references");
     let locked = [
         refs.join("go-archetypes.md"),
         refs.join("known-leaks.md"),
@@ -548,7 +548,7 @@ fn read_hook_locks_the_archetype_files_until_the_classify_gate_passes() {
         assert!(out.denied(), "{tool} {input}: {out:?}");
     }
     for c in [
-        "cat skills/detect-leak-anywhere/references/go-archetypes.md",
+        "cat skills/detect/references/go-archetypes.md",
         "sed -n 1,20p data/known-leaks.toml",
         "rg L-WORKER data/archetypes.toml",
     ] {
@@ -642,9 +642,7 @@ fn read_hook_opens_the_tables_to_a_subagent_whose_worker_passed_classify() {
     p.ok(&["run", "dispatch", "--workers", "jvm,go"]);
     let t = tempfile::tempdir().unwrap();
     let main = t.path().join("session.jsonl");
-    let table = p
-        .path()
-        .join("skills/detect-leak-anywhere/references/jvm-archetypes.md");
+    let table = p.path().join("skills/detect/references/jvm-archetypes.md");
     let table = table.to_string_lossy().into_owned();
     subagent_transcript_file(&main, "aaa", &["dla --worker jvm run status", "ls"]);
     subagent_transcript_file(&main, "bbb", &["dla --worker go run status"]);
@@ -1265,8 +1263,7 @@ struct SkillHook {
 /// The handlers under `hooks:` in the SKILL.md frontmatter (a small reader for the block
 /// the file uses: there is no YAML crate in the tree).
 fn skill_hooks() -> Vec<SkillHook> {
-    let text =
-        fs::read_to_string(repo_root().join("skills/detect-leak-anywhere/SKILL.md")).unwrap();
+    let text = fs::read_to_string(repo_root().join("skills/detect/SKILL.md")).unwrap();
     let front = text
         .strip_prefix("---\n")
         .unwrap()

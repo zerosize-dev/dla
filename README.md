@@ -133,7 +133,7 @@ rate. The details are in [docs/VERIFY.md](docs/VERIFY.md#c-on-a-real-project).
 
 ## Status
 
-1.0.0, milestone M6 (archetype labels, strong findings, explanations, gates, hooks and
+1.0.1, milestone M6 (archetype labels, strong findings, explanations, gates, hooks and
 integrity seals, interventions and the blind verifier bundle, on top of the M5 evidence adapters,
 the M4 orchestration and entry paths, the M3 dynamic core, the M2
 static sweep, the M1 benchmark and the M0 foundation). What exists today: the data contracts and
@@ -210,7 +210,7 @@ covers a set of tiers, and tiers escalate by intrusiveness:
 
 Seeing raw values in summaries is a separate consent (`--raw-values`). The details, including the
 effects statement `dla sample --pid` prints before it starts, are in
-[safety-and-effects.md](skills/detect-leak-anywhere/references/safety-and-effects.md).
+[safety-and-effects.md](skills/detect/references/safety-and-effects.md).
 
 In a sandboxed Claude Code session on Linux or WSL2, a .NET capture of a harness writes no file.
 The .NET diagnostic tools reach the process over a Unix socket, and the sandbox blocks Unix sockets.
@@ -226,7 +226,7 @@ harness (manifest, probes, agent files, generated driver) under `.dla/<run>/harn
 `.dla/<run>/series/` and `trend/`. The scratch copy can be large; delete the run directory when you
 are done. The harness templates for each runtime are in [harness/](harness/README.md); the columns,
 the slope gate and the ledger rules are in
-[evidence-and-report.md](skills/detect-leak-anywhere/references/evidence-and-report.md). A worked
+[evidence-and-report.md](skills/detect/references/evidence-and-report.md). A worked
 example on a small Python project:
 
 ```
@@ -302,7 +302,7 @@ each confirmed finding, and renders `dla report`. With one runtime the core does
 itself (no dispatch); the verifier bundle step still applies to every confirmed finding.
 A heap-dump-only run needs a series of at least three dumps of one process to confirm anything,
 and never claims a source line. The stage detail, failure recovery and per-runtime notes are in
-[skills/detect-leak-anywhere/references/](skills/detect-leak-anywhere/references/).
+[skills/detect/references/](skills/detect/references/).
 
 ## Install
 
@@ -320,7 +320,7 @@ claude plugin marketplace add zerosize-dev/dla
 claude plugin install dla@zerosize
 ```
 
-Then start a session and run `/dla:detect-leak-anywhere`, or describe a memory problem and let
+Then start a session and run `/dla:detect`, or describe a memory problem and let
 the skill trigger.
 
 The plugin has three optional settings, asked for at install time or set later with
@@ -488,7 +488,7 @@ that tag already exists.
 
 ```
 .claude-plugin/   plugin and marketplace manifests
-skills/           the detect-leak-anywhere skill and its references
+skills/           the detect skill (`/dla:detect`) and its references
 agents/           worker and verifier subagents
 hooks/            SessionStart hook and downloader, SubagentStop and PreToolUse gates
 bin/dla           shim that locates and runs the binary

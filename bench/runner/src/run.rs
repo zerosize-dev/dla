@@ -559,7 +559,7 @@ pub fn build_variant(spec: &VariantSpec, dest: &Path) -> Res<()> {
     match spec.ablation {
         Ablation::Prose => {
             let prose = spec.ablations_dir.join("prose/SKILL.md");
-            let skill_dir = dest.join("skills/detect-leak-anywhere");
+            let skill_dir = dest.join("skills/detect");
             fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
             fs::copy(&prose, skill_dir.join("SKILL.md"))
                 .map_err(|e| format!("{}: {e}", prose.display()))?;
@@ -1169,9 +1169,9 @@ pub fn build_prompt(ablation: Ablation, task: &str) -> String {
     let task = task.trim();
     match ablation {
         Ablation::NoSkill => format!("{task}\n\n{FINDINGS_INSTRUCTIONS}"),
-        Ablation::Prose => format!("/dla:detect-leak-anywhere {task}\n\n{FINDINGS_INSTRUCTIONS}"),
+        Ablation::Prose => format!("/dla:detect {task}\n\n{FINDINGS_INSTRUCTIONS}"),
         Ablation::Gates | Ablation::Full => {
-            format!("/dla:detect-leak-anywhere {task}\n\n{UNATTENDED_NOTE}")
+            format!("/dla:detect {task}\n\n{UNATTENDED_NOTE}")
         }
     }
 }
@@ -2777,11 +2777,11 @@ mod tests {
         assert!(ns.starts_with("Find it.\n\nYou are in a local checkout"));
         assert!(ns.contains("./findings.json"));
         let prose = build_prompt(Ablation::Prose, t);
-        assert!(prose.starts_with("/dla:detect-leak-anywhere Find it."));
+        assert!(prose.starts_with("/dla:detect Find it."));
         assert!(prose.contains("./findings.json"));
         for a in [Ablation::Gates, Ablation::Full] {
             let p = build_prompt(a, t);
-            assert!(p.starts_with("/dla:detect-leak-anywhere Find it."));
+            assert!(p.starts_with("/dla:detect Find it."));
             assert!(p.ends_with("for raw values."));
             assert!(!p.contains("findings.json"));
         }

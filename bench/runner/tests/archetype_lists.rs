@@ -44,8 +44,7 @@ fn every_key_is_a_leak_or_a_non_leak_id() {
 
 /// The first-column IDs of the rows of every `references/<lang>-archetypes.md`.
 fn shipped_rows() -> BTreeSet<String> {
-    let refs =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/detect-leak-anywhere/references");
+    let refs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/detect/references");
     let mut rows = BTreeSet::new();
     let mut files = 0;
     for e in std::fs::read_dir(&refs).expect("references/").flatten() {

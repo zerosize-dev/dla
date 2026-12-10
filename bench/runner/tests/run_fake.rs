@@ -652,21 +652,15 @@ fn mini_repo(root: &Path) {
     );
     write(&root.join(".claude-plugin/marketplace.json"), "{}\n");
     write(
-        &root.join("skills/detect-leak-anywhere/SKILL.md"),
-        "---\nname: detect-leak-anywhere\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Bash\n---\nbody\n<!-- archetypes:begin -->\nlabel it with `dla ledger label`\n<!-- archetypes:end -->\nend\n",
+        &root.join("skills/detect/SKILL.md"),
+        "---\nname: detect\ndescription: d\nhooks:\n  PreToolUse:\n    - matcher: Bash\n---\nbody\n<!-- archetypes:begin -->\nlabel it with `dla ledger label`\n<!-- archetypes:end -->\nend\n",
     );
+    write(&root.join("skills/detect/references/jvm.md"), "jvm\n");
     write(
-        &root.join("skills/detect-leak-anywhere/references/jvm.md"),
-        "jvm\n",
-    );
-    write(
-        &root.join("skills/detect-leak-anywhere/references/jvm-archetypes.md"),
+        &root.join("skills/detect/references/jvm-archetypes.md"),
         "a\n",
     );
-    write(
-        &root.join("skills/detect-leak-anywhere/references/known-leaks.md"),
-        "k\n",
-    );
+    write(&root.join("skills/detect/references/known-leaks.md"), "k\n");
     write(
         &root.join("agents/verifier.md"),
         "v\n<!-- archetypes:begin -->\nL-COLLECT: a collection\nL-TLS: a thread local\n<!-- archetypes:end -->\nafter\n",
@@ -683,7 +677,7 @@ fn mini_repo(root: &Path) {
     );
     write(
         &root.join("bench/ablations/prose/SKILL.md"),
-        "---\nname: detect-leak-anywhere\ndescription: p\n---\nprose\n",
+        "---\nname: detect\ndescription: p\n---\nprose\n",
     );
 }
 
@@ -707,15 +701,12 @@ fn prose_variant_has_only_skill_and_references() {
     let d = t.path().join("v");
     variant(t.path(), Ablation::Prose, false, &d);
     assert_eq!(
-        fs::read_to_string(d.join("skills/detect-leak-anywhere/SKILL.md")).unwrap(),
-        "---\nname: detect-leak-anywhere\ndescription: p\n---\nprose\n"
+        fs::read_to_string(d.join("skills/detect/SKILL.md")).unwrap(),
+        "---\nname: detect\ndescription: p\n---\nprose\n"
     );
+    assert!(d.join("skills/detect/references/jvm.md").is_file());
     assert!(
-        d.join("skills/detect-leak-anywhere/references/jvm.md")
-            .is_file()
-    );
-    assert!(
-        d.join("skills/detect-leak-anywhere/references/jvm-archetypes.md")
+        d.join("skills/detect/references/jvm-archetypes.md")
             .is_file()
     );
     assert!(d.join(".claude-plugin/plugin.json").is_file());
@@ -725,18 +716,12 @@ fn prose_variant_has_only_skill_and_references() {
     }
     let d2 = t.path().join("v2");
     variant(t.path(), Ablation::Prose, true, &d2);
+    assert!(d2.join("skills/detect/references/jvm.md").is_file());
     assert!(
-        d2.join("skills/detect-leak-anywhere/references/jvm.md")
-            .is_file()
-    );
-    assert!(
-        !d2.join("skills/detect-leak-anywhere/references/jvm-archetypes.md")
+        !d2.join("skills/detect/references/jvm-archetypes.md")
             .exists()
     );
-    assert!(
-        !d2.join("skills/detect-leak-anywhere/references/known-leaks.md")
-            .exists()
-    );
+    assert!(!d2.join("skills/detect/references/known-leaks.md").exists());
 }
 
 #[test]
@@ -750,10 +735,10 @@ fn gates_variant_has_no_hooks_no_verifier_and_no_hooks_block() {
     assert!(d.join("agents/worker.md").is_file());
     assert!(d.join("bin/dla").is_file());
     assert!(d.join("data/archetypes.toml").is_file());
-    let skill = fs::read_to_string(d.join("skills/detect-leak-anywhere/SKILL.md")).unwrap();
+    let skill = fs::read_to_string(d.join("skills/detect/SKILL.md")).unwrap();
     assert_eq!(
         skill,
-        "---\nname: detect-leak-anywhere\ndescription: d\n---\nbody\n<!-- archetypes:begin -->\nlabel it with `dla ledger label`\n<!-- archetypes:end -->\nend\n"
+        "---\nname: detect\ndescription: d\n---\nbody\n<!-- archetypes:begin -->\nlabel it with `dla ledger label`\n<!-- archetypes:end -->\nend\n"
     );
     let mode = fs::metadata(d.join("bin/dla"))
         .unwrap()
@@ -771,7 +756,7 @@ fn full_variant_is_the_plugin_as_is_and_archetypes_off_strips_material() {
     assert!(d.join("hooks/hooks.json").is_file());
     assert!(d.join("agents/verifier.md").is_file());
     assert!(
-        fs::read_to_string(d.join("skills/detect-leak-anywhere/SKILL.md"))
+        fs::read_to_string(d.join("skills/detect/SKILL.md"))
             .unwrap()
             .contains("hooks:")
     );
@@ -781,17 +766,11 @@ fn full_variant_is_the_plugin_as_is_and_archetypes_off_strips_material() {
     assert!(!off.join("data/known-leaks.toml").exists());
     assert!(off.join("data/other.toml").is_file());
     assert!(
-        !off.join("skills/detect-leak-anywhere/references/jvm-archetypes.md")
+        !off.join("skills/detect/references/jvm-archetypes.md")
             .exists()
     );
-    assert!(
-        !off.join("skills/detect-leak-anywhere/references/known-leaks.md")
-            .exists()
-    );
-    assert!(
-        off.join("skills/detect-leak-anywhere/references/jvm.md")
-            .is_file()
-    );
+    assert!(!off.join("skills/detect/references/known-leaks.md").exists());
+    assert!(off.join("skills/detect/references/jvm.md").is_file());
     let det = fs::read_to_string(off.join("data/detectors/x.toml")).unwrap();
     assert!(det.contains("suggested_archetype = \"\""), "{det}");
     assert!(
@@ -857,7 +836,7 @@ fn gates_run_passes_the_plugin_dir_binary_and_consent() {
         args.windows(2)
             .any(|w| w[0] == "--plugin-dir" && w[1] == work.join("plugin").to_str().unwrap())
     );
-    assert!(args[1].starts_with("/dla:detect-leak-anywhere The service grows."));
+    assert!(args[1].starts_with("/dla:detect The service grows."));
     assert!(work.join("plugin/.claude-plugin/plugin.json").is_file());
     assert!(!work.join("plugin/hooks").exists());
     let rd = e.run_dir("gates", "off", "fx-a", 1);
@@ -877,7 +856,7 @@ fn full_variant_copies_the_hook_gates_and_the_verifier_and_gates_copies_neither(
     );
     assert!(full.join("agents/verifier.md").is_file());
     assert!(
-        fs::read_to_string(full.join("skills/detect-leak-anywhere/SKILL.md"))
+        fs::read_to_string(full.join("skills/detect/SKILL.md"))
             .unwrap()
             .contains("hooks:\n  PreToolUse:")
     );
@@ -886,7 +865,7 @@ fn full_variant_copies_the_hook_gates_and_the_verifier_and_gates_copies_neither(
     assert!(!gates.join("hooks").exists());
     assert!(!gates.join("agents/verifier.md").exists());
     assert!(
-        !fs::read_to_string(gates.join("skills/detect-leak-anywhere/SKILL.md"))
+        !fs::read_to_string(gates.join("skills/detect/SKILL.md"))
             .unwrap()
             .contains("hooks:")
     );
@@ -909,9 +888,8 @@ fn archetypes_off_strips_every_marked_block_of_every_markdown_file() {
         let off = t.path().join(format!("{abl:?}-off"));
         variant(t.path(), abl, false, &on);
         variant(t.path(), abl, true, &off);
-        let skill_on = fs::read_to_string(on.join("skills/detect-leak-anywhere/SKILL.md")).unwrap();
-        let skill_off =
-            fs::read_to_string(off.join("skills/detect-leak-anywhere/SKILL.md")).unwrap();
+        let skill_on = fs::read_to_string(on.join("skills/detect/SKILL.md")).unwrap();
+        let skill_off = fs::read_to_string(off.join("skills/detect/SKILL.md")).unwrap();
         if abl != Ablation::Prose {
             // The prose variant brings its own SKILL.md, which has no block here.
             assert!(skill_on.contains("archetypes:begin"), "{abl:?}");
@@ -960,8 +938,7 @@ fn unbalanced_archetype_markers_are_an_error() {
     let t = tempfile::tempdir().unwrap();
     mini_repo(t.path());
     write(
-        &t.path()
-            .join("skills/detect-leak-anywhere/references/jvm.md"),
+        &t.path().join("skills/detect/references/jvm.md"),
         "<!-- archetypes:begin -->\nnever closed\n",
     );
     let res = build_variant(

@@ -250,7 +250,7 @@ fn known_leak_archetypes_are_table_ids() {
 
 #[test]
 fn known_leaks_reference_is_generated_from_the_table() {
-    let path = root().join("skills/detect-leak-anywhere/references/known-leaks.md");
+    let path = root().join("skills/detect/references/known-leaks.md");
     let want = render_reference(&known_leaks());
     assert!(want.contains(REFERENCE_OPENING));
     if std::env::var("DLA_REGENERATE").is_ok_and(|v| v == "1") {
@@ -321,9 +321,7 @@ fn archetype_reference_files_follow_the_rules() {
     let t = table();
     let fixture_names: Vec<String> = fixtures().into_iter().map(|(n, _)| n).collect();
     for (lang, want_rows) in ROWS {
-        let path = root().join(format!(
-            "skills/detect-leak-anywhere/references/{lang}-archetypes.md"
-        ));
+        let path = root().join(format!("skills/detect/references/{lang}-archetypes.md"));
         let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{lang}: {e}"));
         let mut lines = text.lines();
         assert!(
@@ -396,7 +394,7 @@ fn archetype_reference_files_follow_the_rules() {
         }
     }
     // Every runtime file is covered by the list above.
-    let count = fs::read_dir(root().join("skills/detect-leak-anywhere/references"))
+    let count = fs::read_dir(root().join("skills/detect/references"))
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with("-archetypes.md"))
@@ -407,10 +405,8 @@ fn archetype_reference_files_follow_the_rules() {
 #[test]
 fn runtime_references_point_to_their_archetype_file() {
     for (lang, _) in ROWS {
-        let text = fs::read_to_string(
-            root().join(format!("skills/detect-leak-anywhere/references/{lang}.md")),
-        )
-        .unwrap();
+        let text =
+            fs::read_to_string(root().join(format!("skills/detect/references/{lang}.md"))).unwrap();
         assert!(
             text.contains(&format!("references/{lang}-archetypes.md"))
                 && text.contains("dla gate check --stage classify"),
