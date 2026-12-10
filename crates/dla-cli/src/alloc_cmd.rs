@@ -344,6 +344,8 @@ fn test_column(
     let purge = purge.map(|p| {
         if pick::purge_does_not_apply(name) {
             p.not_applicable()
+        } else if pick::purge_blind_to_growth(series.source.runtime, &p.kind, name) {
+            p.blind_to_growth()
         } else {
             p
         }
@@ -359,9 +361,25 @@ fn test_column(
         && purge
             .as_ref()
             .is_some_and(|p| p.applies && p.verdict == PurgeVerdict::Retained);
-    let rises = (kept && !counter)
+    // A purge that cannot give the column's growth back (the native trim of a JVM series) reads an undecided plateau as no leak
+    // and no non-leak: the window is what is missing, so the rises tell how long it must be.
+    let blind_undecided = matches!(
+        plateau.verdict,
+        PlateauVerdict::Inconclusive | PlateauVerdict::NotRun
+    ) && purge
+        .as_ref()
+        .is_some_and(|p| p.applies && p.blind && p.verdict == PurgeVerdict::Retained);
+    let rises = ((kept || blind_undecided) && !counter)
         .then(|| judge::rises(main, extra, warm_end(series, idx), plateau.noise?))
         .flatten();
+    // The window an undecided plateau of such a column is given: the one that expects the rises
+    // the main window shows (at least a doubling), since its own test names none.
+    let wider_blind = blind_undecided.then(|| {
+        let doubled = u32::try_from(extra.len().saturating_mul(2)).unwrap_or(u32::MAX);
+        rises
+            .and_then(|r| r.points_needed)
+            .map_or(doubled, |n| n.max(doubled))
+    });
     let (mut favors, mut supports) = judge::combine(
         plateau.verdict,
         purge.as_ref(),
@@ -390,7 +408,13 @@ fn test_column(
             "the purge kept the growth (held memory, not allocator or collector headroom); the main window rose {} time(s), so {:.1} rise(s) were expected in the extra window",
             r.count, r.expected
         );
-        if favors == Favors::NonLeak {
+        if blind_undecided {
+            format!(
+                "the native trim cannot give back the growth of a JVM's whole-process memory (the Java heap is the JVM's own), so it kept the growth whether this is a warm-up or a leak; the plateau test could not decide with {} extra points, so the column is inconclusive until a longer window can (an extra window of {} points)",
+                extra.len(),
+                wider_blind.unwrap_or_default()
+            )
+        } else if favors == Favors::NonLeak {
             format!(
                 "{main_part}, none showed (at least {} are needed): the plateau stands",
                 judge::MIN_EXPECTED_RISES
@@ -412,7 +436,9 @@ fn test_column(
         favors,
         supports,
         note,
-        points_needed: rises.and_then(|r| r.points_needed).or(stair_need),
+        points_needed: wider_blind
+            .max(stair_need)
+            .or(rises.and_then(|r| r.points_needed)),
         flat,
     })
 }
@@ -5314,6 +5340,157 @@ mod tests {
         let r = heap_column(flat, true, Some((88e6, 60e6)));
         assert_eq!(r.favors, Favors::Inconclusive, "{r:?}");
         assert!(r.supports.is_empty(), "{r:?}");
+    }
+
+    /// `col` of a series of `runtime` over 2 warm-up, 6 main and 6 extra points (`ys`, 14 values) of a 500 MB process,
+    /// with the purge record `kind` that read `before` and `after` for it at the last point.
+    fn rss_column(
+        runtime: Option<dla_core::runtime::Runtime>,
+        col_name: &str,
+        ys: [f64; 14],
+        kind: &str,
+        before: f64,
+        after: f64,
+    ) -> ColumnResult {
+        let mut s = series(&[]);
+        s.source.runtime = runtime;
+        if col_name == "os.rss" {
+            s.columns = vec![col("os.rss")];
+            for (i, p) in s.points.iter_mut().enumerate() {
+                p.values = vec![Some(ys[i])];
+            }
+        } else {
+            s.columns = vec![col("os.rss"), col(col_name)];
+            for (i, p) in s.points.iter_mut().enumerate() {
+                p.values = vec![Some(500e6), Some(ys[i])];
+            }
+        }
+        s.events.push(dla_core::series::SeriesEvent {
+            after_point: 13,
+            kind: format!("purge:{kind}"),
+            detail: Some(format!(
+                r#"{{"kind":"{kind}","before":{{"{col_name}":{before}}},"after":{{"{col_name}":{after}}}}}"#
+            )),
+        });
+        let ev = purge_event(&s).unwrap();
+        test_column(&s, col_name, true, false, 6, Some(&ev), &mut Vec::new()).unwrap()
+    }
+
+    const JVM: Option<dla_core::runtime::Runtime> = Some(dla_core::runtime::Runtime::Jvm);
+
+    /// A JVM warm-up that is still rising a little: 1 MB a step in the main window, 0.8 MB in the
+    /// extra one, under the 1% of the process that counts as growth.
+    fn warming_rss() -> [f64; 14] {
+        let mut v = vec![500e6, 500e6];
+        v.extend(ramp(500e6, 1e6, 6, 1.0));
+        v.extend(ramp(506e6, 0.8e6, 6, 1.0));
+        v.try_into().unwrap()
+    }
+
+    #[test]
+    fn a_jvm_warm_up_that_a_native_trim_cannot_release_is_not_read_as_a_leak_and_asks_for_more_window()
+     {
+        // The trim gave back almost nothing of the 12.8 MB the column holds over its warm-up.
+        let r = rss_column(
+            JVM,
+            "os.rss",
+            warming_rss(),
+            "trim-native-heap",
+            510.8e6,
+            510.7e6,
+        );
+        assert_eq!(r.plateau.verdict, PlateauVerdict::Inconclusive, "{r:?}");
+        assert_eq!(r.purge.as_ref().unwrap().verdict, PurgeVerdict::Retained);
+        assert_eq!(r.favors, Favors::Inconclusive, "{r:?}");
+        assert!(r.supports.is_empty(), "{r:?}");
+        assert!(r.points_needed.is_some_and(|n| n > 6), "{r:?}");
+        // The same series with a purge that can release it (a collection of a Node process, or
+        // a trim of a native one) still reads the retained growth as a leak.
+        let r = rss_column(JVM, "os.rss", warming_rss(), "trim", 510.8e6, 510.7e6);
+        assert_eq!(r.favors, Favors::Leak, "{r:?}");
+        // A JVM column the trim is not blind to is judged as it was.
+        let r = rss_column(
+            JVM,
+            "jvm.nonheap_used",
+            warming_rss(),
+            "trim-native-heap",
+            510.8e6,
+            510.7e6,
+        );
+        assert_eq!(r.favors, Favors::Leak, "{r:?}");
+        // A column that keeps growing is a leak under the same purge.
+        let mut v = vec![500e6, 500e6];
+        v.extend(ramp(500e6, 10e6, 12, 1.0));
+        let r = rss_column(
+            JVM,
+            "os.rss_anon",
+            v.try_into().unwrap(),
+            "trim-native-heap",
+            620e6,
+            619.9e6,
+        );
+        assert_eq!(r.plateau.verdict, PlateauVerdict::Continues, "{r:?}");
+        assert_eq!(r.favors, Favors::Leak, "{r:?}");
+    }
+
+    #[test]
+    fn the_native_trim_of_a_series_that_is_not_a_jvm_one_still_reads_retained_growth_as_a_leak() {
+        // The same readings as the JVM warm-up above, from a Python or .NET run that chose the
+        // native trim, and from a series that records no runtime: only the JVM's trim was measured
+        // to say nothing about its growth, so what the trim kept is read as before.
+        use dla_core::runtime::Runtime;
+        for runtime in [None, Some(Runtime::Python), Some(Runtime::Dotnet)] {
+            for name in ["os.rss", "os.rss_anon"] {
+                let r = rss_column(
+                    runtime,
+                    name,
+                    warming_rss(),
+                    "trim-native-heap",
+                    510.8e6,
+                    510.7e6,
+                );
+                assert_eq!(r.plateau.verdict, PlateauVerdict::Inconclusive, "{r:?}");
+                assert_eq!(r.favors, Favors::Leak, "{runtime:?} {name}: {r:?}");
+                assert!(!r.purge.as_ref().unwrap().blind, "{r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_whole_process_columns_read_leak_and_non_leak_by_a_trim_ask_for_the_wider_window() {
+        // The first CI reading: os.rss undecided with the purge kept (read as a leak), os.rss_anon
+        // a plateau the main window's rises can stand on. The result is inconclusive, and the
+        // window the undecided column needs is the one asked for.
+        let warming = |name: &str| {
+            let mut r = rss_column(
+                JVM,
+                name,
+                warming_rss(),
+                "trim-native-heap",
+                510.8e6,
+                510.7e6,
+            );
+            r.name = name.to_owned();
+            r
+        };
+        let rss = warming("os.rss");
+        let mut anon = warming("os.rss_anon");
+        anon.plateau.verdict = PlateauVerdict::Plateau;
+        anon.favors = Favors::NonLeak;
+        anon.points_needed = None;
+        let picked = pick::Picked {
+            voting: vec!["os.rss".to_owned(), "os.rss_anon".to_owned()],
+            ..Default::default()
+        };
+        let results = vec![rss, anon];
+        assert_eq!(decide(&results, &picked).0, Favors::Inconclusive);
+        let n = deciding_need(&results, &picked).unwrap();
+        assert_eq!(wider_window(&results, &picked, &[], 6, 48), Some(n));
+        assert_eq!(wider_window(&results, &picked, &[], 6, 6), None);
+        // The second CI reading: both undecided. Before, both were leaks and nothing was asked for.
+        let both = vec![warming("os.rss"), warming("os.rss_anon")];
+        assert_eq!(decide(&both, &picked).0, Favors::Inconclusive);
+        assert_eq!(wider_window(&both, &picked, &[], 6, 48), Some(n));
     }
 
     #[test]

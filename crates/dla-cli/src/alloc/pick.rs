@@ -5,6 +5,7 @@ use std::{fs, path::Path};
 use dla_core::{
     Finding, FindingId, Ledger,
     error::codes,
+    runtime::Runtime,
     series::{
         IN_RUN_LIVE_HEAP_COLUMNS, SeriesFile, SeriesRegion, SeriesSourceKind, in_run_base, numbered,
     },
@@ -70,6 +71,24 @@ pub fn purge_cannot_release(name: &str) -> bool {
 /// purge gave nothing back.
 pub fn purge_does_not_apply(name: &str) -> bool {
     PURGE_CANNOT_CONTRADICT.contains(&name) || purge_cannot_release(name)
+}
+/// The purge kind a JVM series uses. Its purge step is a native trim (glibc `malloc_trim`); the
+/// Java heap, most of what a JVM's resident memory grows by in a warm-up, is mapped by the JVM
+/// itself and a trim leaves it alone. Measured (docs/VERIFY.md): what a trim returns of a JVM
+/// does not depend on whether the growth is a warm-up or a leak.
+const JVM_PURGE: &str = "trim-native-heap";
+/// Whole-process anonymous memory, the columns the Java heap shows up in.
+const ANON_WHOLE_PROCESS: &[&str] = &["os.rss", "os.rss_anon"];
+/// Whether the purge `kind` of a series of `runtime` is blind to the growth of column `name`: the
+/// native trim of a JVM against whole-process anonymous memory. A retained reading of it says
+/// nothing about the column, so an undecided plateau of it is not read as a leak. The purge kind
+/// is the user's to choose and the Python and .NET harnesses accept the same one, but what a trim
+/// returns there was never measured against warm-ups and leaks, so only a series that records the
+/// JVM runtime is blind; any other series, or one with no runtime, keeps the reading it had. The JVM's
+/// own columns (heap pools, `jvm.nmt_*`) are not in this: the trim cannot release them either,
+/// but they are not what a warm-up moves this way, and their verdicts stay as they were.
+pub fn purge_blind_to_growth(runtime: Option<Runtime>, kind: &str, name: &str) -> bool {
+    runtime == Some(Runtime::Jvm) && kind == JVM_PURGE && ANON_WHOLE_PROCESS.contains(&name)
 }
 /// Most tied columns tested for a bound finding.
 const MAX_TIED: usize = 6;
@@ -1075,6 +1094,47 @@ mod tests {
         );
         assert!(p.voting.iter().any(|c| c == "os.rss"), "{:?}", p.voting);
         assert_eq!(PURGE_CANNOT_CONTRADICT, ["os.rss_file"]);
+    }
+
+    #[test]
+    fn only_the_jvm_native_trim_is_blind_to_whole_process_anonymous_memory() {
+        let jvm = Some(Runtime::Jvm);
+        for name in ["os.rss", "os.rss_anon"] {
+            assert!(purge_blind_to_growth(jvm, "trim-native-heap", name));
+            assert!(!purge_blind_to_growth(jvm, "trim", name));
+            assert!(!purge_blind_to_growth(jvm, "gc", name));
+        }
+        for name in [
+            "os.rss_file",
+            "os.vm_hwm",
+            "jvm.nonheap_used",
+            "jvm.nmt_committed",
+        ] {
+            assert!(
+                !purge_blind_to_growth(jvm, "trim-native-heap", name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_trim_of_a_series_that_is_not_a_jvm_one_is_not_blind() {
+        // The purge kind is the user's to choose and the Python and .NET harnesses take it too.
+        let others = [
+            None,
+            Some(Runtime::Python),
+            Some(Runtime::Dotnet),
+            Some(Runtime::Native),
+            Some(Runtime::Go),
+        ];
+        for runtime in others {
+            for name in ["os.rss", "os.rss_anon"] {
+                assert!(
+                    !purge_blind_to_growth(runtime, "trim-native-heap", name),
+                    "{runtime:?} {name}"
+                );
+            }
+        }
     }
 
     #[test]

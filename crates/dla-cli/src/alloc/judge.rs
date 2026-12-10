@@ -432,6 +432,12 @@ pub struct Purge {
     /// the reading stays in the evidence, but it says nothing about the column, so the
     /// column is judged on its plateau alone (see [`combine`]).
     pub applies: bool,
+    /// Whether this purge kind cannot give back the growth of this column even where it
+    /// applies (see `pick::purge_blind_to_growth`: a native trim of a JVM's whole-process
+    /// anonymous memory, most of which is the heap the JVM maps itself). A retained reading
+    /// then says nothing about whether an undecided plateau goes on, so it is not read as a
+    /// leak (see [`combine`]); it still holds a plateau against too short a window.
+    pub blind: bool,
 }
 
 /// The purge test: `drop` against `growth` (`before` minus the end-of-warm-up value).
@@ -473,6 +479,7 @@ pub fn purge(
         drop,
         verdict,
         applies: true,
+        blind: false,
     }
 }
 
@@ -490,7 +497,16 @@ impl Purge {
         if !self.applies {
             v["applies"] = json!(false);
         }
+        if self.blind {
+            v["blind"] = json!(true);
+        }
         v
+    }
+
+    /// The same reading marked as one of a purge that cannot give this column's growth back.
+    pub fn blind_to_growth(mut self) -> Self {
+        self.blind = true;
+        self
     }
 
     /// The same reading marked as one that does not apply to its column.
@@ -576,7 +592,10 @@ pub fn gc(pre: &[(f64, f64)], post: &[(f64, f64)], reference: f64) -> Option<Gc>
 /// [`MIN_EXPECTED_RISES`] more would have shown; below that, or with no count (`None`), the
 /// plateau window may be too short to have shown one and the two are inconclusive. A purge
 /// that does not apply to the column (`Purge::applies`: a region no purge gives back) is left
-/// out altogether: the column is its plateau's, an `Inconclusive` one included.
+/// out altogether: the column is its plateau's, an `Inconclusive` one included. A purge that
+/// cannot give the column's growth back whatever the program holds (`Purge::blind`) is not
+/// read as a leak either when it kept the growth and the plateau could not decide: that stays
+/// inconclusive, so a longer window can decide it.
 pub fn combine(
     plateau: PlateauVerdict,
     purge: Option<&Purge>,
@@ -629,7 +648,7 @@ pub fn combine(
         PlateauVerdict::Continues => (Favors::Leak, vec!["leak".to_owned()]),
         PlateauVerdict::NeverGrew => (Favors::Inconclusive, Vec::new()),
         PlateauVerdict::Inconclusive | PlateauVerdict::NotRun => {
-            if purge.is_some_and(|p| p.verdict == PurgeVerdict::Retained) {
+            if purge.is_some_and(|p| p.verdict == PurgeVerdict::Retained && !p.blind) {
                 (Favors::Leak, vec!["leak".to_owned()])
             } else {
                 (Favors::Inconclusive, Vec::new())
@@ -1309,6 +1328,48 @@ mod tests {
             combine(PlateauVerdict::Plateau, Some(&kept), None, Some(0.0)).0,
             Favors::NonLeak
         );
+        // A purge blind to the column's growth (a native trim of a JVM's whole-process memory)
+        // that kept it does not read an undecided plateau as a leak either: it stays open for a
+        // longer window. A plateau, a continuing one and a release read as they did.
+        let blind =
+            purge("trim-native-heap", Some(100.0), Some(99.0), Some(20.0), 0.0).blind_to_growth();
+        assert_eq!(blind.verdict, PurgeVerdict::Retained);
+        for plateau in [PlateauVerdict::Inconclusive, PlateauVerdict::NotRun] {
+            assert_eq!(
+                combine(plateau, Some(&blind), None, None),
+                (Favors::Inconclusive, Vec::new()),
+                "{plateau:?}"
+            );
+        }
+        assert_eq!(
+            combine(PlateauVerdict::Continues, Some(&blind), None, None).0,
+            Favors::Leak
+        );
+        assert_eq!(
+            combine(PlateauVerdict::Plateau, Some(&blind), None, None).0,
+            Favors::Inconclusive
+        );
+        assert_eq!(
+            combine(
+                PlateauVerdict::Plateau,
+                Some(&blind),
+                None,
+                Some(MIN_EXPECTED_RISES)
+            )
+            .0,
+            Favors::NonLeak
+        );
+        // The two CI readings of an unbound JVM warm-up: one column leak, one non-leak; and both
+        // leak. Neither is a verdict now.
+        let rss = combine(PlateauVerdict::Inconclusive, Some(&blind), None, None);
+        let anon = combine(
+            PlateauVerdict::Plateau,
+            Some(&blind),
+            None,
+            Some(MIN_EXPECTED_RISES),
+        );
+        assert_eq!(overall(&[rss.clone(), anon]).0, Favors::Inconclusive);
+        assert_eq!(overall(&[rss.clone(), rss]).0, Favors::Inconclusive);
         // A release that cannot be the purge's does not turn growth into a non-leak.
         let released = purge("trim", Some(100.0), Some(40.0), Some(20.0), 0.0).not_applicable();
         assert_eq!(
