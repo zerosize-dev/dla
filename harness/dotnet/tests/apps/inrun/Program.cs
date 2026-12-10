@@ -18,6 +18,10 @@ using System.Threading;
 // window, as a collection of the sampler does; only a test of the gate wait sets it.
 // INRUN_FINE=<kb> makes each pass add one array of that many KB and sleep 1 ms, so the bytes allocated grow in
 // small steps; only a test of the request time for a small target sets it.
+// INRUN_FILL=<kb> makes Main add that many KB in arrays of 4 KB to the list at once, before the first pass and without a
+// sleep, so the list already holds that much when the agent's first capture (100 ms after the agent clock started) is
+// requested, and what a dump that freezes early or late sees depends on the count and not on how many passes a slow
+// machine got through; only the test of the in-run capture on the default schedule sets it.
 // INRUN_QUAD=<n> makes Main do n passes instead: pass i spins for i units and adds one array of 1 KB, so its bytes grow
 // linearly and its time quadratically with n, as the price-feed fixture's does; only the tests of the dump-only process
 // (it ends when its heap dump is taken) and of the share targets set it.
@@ -42,6 +46,13 @@ public static class Program
             }
             GC.KeepAlive(bag);
             return 0;
+        }
+        if (int.TryParse(Environment.GetEnvironmentVariable("INRUN_FILL"), out int fillKb) && fillKb > 0)
+        {
+            for (int i = 0; i < fillKb / 4; i++)
+            {
+                bag.Items.Add(new byte[4096]);
+            }
         }
         DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
         int passes = int.TryParse(Environment.GetEnvironmentVariable("INRUN_PASSES"), out int np) && np > 0 ? np : 0;

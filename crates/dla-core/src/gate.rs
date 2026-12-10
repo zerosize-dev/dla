@@ -792,7 +792,12 @@ fn tied_findings<'a>(view: &'a RunView, t: &TrendReport, c: &ColumnTrend) -> Vec
     // finding that cites the growth evidence of the series (it covers every count column of
     // the trend) is not tied to it by that.
     let at_line = crate::grown::is_alloc_site_column(&c.name);
-    if at_line && let Some(site) = crate::grown::column_site(c) {
+    // A finding at the site of any per-site column (`native.live_blocks@f.rs:9`) is a candidate
+    // of it, as `dla trend` lists it. The trend file keeps the candidates of the moment it ran,
+    // so a finding added from this very column afterwards is read here, as it is for a line.
+    if (at_line || c.name.contains('@'))
+        && let Some(site) = crate::grown::column_site(c)
+    {
         ids.extend(
             view.ledger
                 .findings()
@@ -2151,6 +2156,9 @@ fn classify(view: &RunView, is_final: bool, out: &mut Out) {
     // covered by a resolved open item.
     let mut captured: BTreeMap<(String, String), Vec<(&TrendReport, &ColumnTrend)>> =
         BTreeMap::new();
+    // The sites a bare add command is already named for in this list: the count of blocks and the
+    // bytes of one line are two columns, and one finding at the line ties both.
+    let mut site_added: BTreeSet<String> = BTreeSet::new();
     for t in &view.trends {
         // The trend of a series `dla gap` derived measures the accounting, not the target:
         // its gap.unexplained growth is governed by the residual rows of the source series.
@@ -2290,6 +2298,17 @@ fn classify(view: &RunView, is_final: bool, out: &mut Out) {
                 .map(|f| f.id.to_string())
                 .collect();
             let fix = match evidence_for_column(view, t, c) {
+                // Tied to findings that have no disposition: another finding would tie the same
+                // column; the items of those findings name what closes them.
+                _ if !tied.is_empty() && by_holder.is_empty() && c.name.contains('@') => format!(
+                    "dla gate check --final   # after {} has a disposition (its own item in this list names the command): it is at {}",
+                    tied.iter()
+                        .filter(|f| !f.state.is_dispositioned())
+                        .map(|f| f.id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    readable_column(&c.name)
+                ),
                 _ if !tied.is_empty() && !by_holder.is_empty() => format!(
                     "dla gate check --final   # after {} has a disposition (its own item in this list names the command): its holder keeps the objects of {}",
                     by_holder.join(", "),
@@ -2303,14 +2322,17 @@ fn classify(view: &RunView, is_final: bool, out: &mut Out) {
                             .and_then(|site| crate::grown::site_column_add(&c.name, site, &e))
                     })
                     .flatten()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "dla ledger add --origin growth-series --evidence {e}   # column {}",
-                            c.name
-                        )
-                    }),
+                    .unwrap_or_else(|| untied_site_add(c, &tied, &e)),
                 None => format!("dla trend {}", t.series),
             };
+            if tied.is_empty()
+                && !crate::grown::is_alloc_site_column(&c.name)
+                && fix.contains(" --site ")
+                && let Some(site) = crate::grown::column_site(c)
+                && !site_added.insert(site.to_owned())
+            {
+                continue;
+            }
             let why = if tied.is_empty() {
                 "is tied to no finding"
             } else {
@@ -2337,6 +2359,27 @@ fn classify(view: &RunView, is_final: bool, out: &mut Out) {
     for (_, cols) in captured {
         capture_item(view, &cols, out);
     }
+}
+
+/// The add command of a growing column that no finding is tied to. A column with a site names
+/// it: without `--site` the finding takes the site of the largest passing column of the
+/// evidence, which is another column's when several grow, and the named column is then tied
+/// only by the evidence of this one trend. Every later trend of the harness (each alloc-test
+/// writes one) lists it again and asks for one more finding, which is made at the same other
+/// site. A finding at the column's own site is tied to it in every trend (the candidates of
+/// `dla trend`), so one add ends the obligation.
+fn untied_site_add(c: &ColumnTrend, tied: &[&Finding], evidence: &str) -> String {
+    let site = tied
+        .is_empty()
+        .then(|| crate::grown::column_site(c))
+        .flatten()
+        .filter(|_| c.name.contains('@'))
+        .map(|s| format!(" --site {s}"))
+        .unwrap_or_default();
+    format!(
+        "dla ledger add --origin growth-series --evidence {evidence}{site}   # column {}",
+        c.name
+    )
 }
 
 /// Whether the untied growing columns of the capture summary evidence `evidence` of trend `t`
@@ -5848,5 +5891,187 @@ mod install_parked_tests {
         assert!(u[0].parked.is_none());
         assert!(u[0].install_first.is_empty());
         assert!(parked_items(&v).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod site_column_add_tests {
+    use super::*;
+    use crate::{
+        Ledger, NewFinding, Origin,
+        evidence::{Authority, EvidenceCoverage, NewEvidence, Source, Tool},
+    };
+
+    /// A run whose trend T1 of series S1 (harness H1) has the non-flat native allocation-site
+    /// counts of `sites` and the bytes of `byte_sites`, with the unit-count record E1 and the growth
+    /// record E3 of that trend, and one finding at each of `findings`.
+    fn native_scene(sites: &[&str], byte_sites: &[&str], findings: &[&str]) -> RunView {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = Ledger::create(dir.path()).unwrap();
+        l.add_evidence(NewEvidence {
+            source: Source::Repo {
+                commit: "c".into(),
+                path: None,
+            },
+            tool: Tool {
+                name: "dla".into(),
+                version: "1".into(),
+            },
+            authority: Authority::Test,
+            kind: EvidenceKind::UnitCountSeries,
+            result: serde_json::json!({ "trend": "T1" }),
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+        // The findings cite a record of no trend: only their site ties them to a column.
+        l.add_evidence(NewEvidence {
+            source: Source::Repo {
+                commit: "c".into(),
+                path: None,
+            },
+            tool: Tool {
+                name: "t".into(),
+                version: "1".into(),
+            },
+            authority: Authority::Static,
+            kind: EvidenceKind::StaticHit,
+            result: serde_json::json!({}),
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+        l.add_evidence(NewEvidence {
+            source: Source::Repo {
+                commit: "c".into(),
+                path: None,
+            },
+            tool: Tool {
+                name: "dla".into(),
+                version: "1".into(),
+            },
+            authority: Authority::Test,
+            kind: EvidenceKind::GrowthSeries,
+            result: serde_json::json!({ "trend": "T1" }),
+            raw: None,
+            coverage: EvidenceCoverage::default(),
+            limitations: vec![],
+            unknowns: vec![],
+        })
+        .unwrap();
+        for site in findings {
+            let mut nf = NewFinding::new(
+                Origin::parse("growth-series").unwrap(),
+                vec![crate::EvidenceId::new(2)],
+            );
+            nf.site = Some((*site).into());
+            l.add_finding(nf).unwrap();
+        }
+        let state =
+            crate::state::RunState::init("/p", None, 3600, None, crate::state::now_utc()).unwrap();
+        let mut view = RunView::new(state, l, None);
+        let col = |name: String| -> ColumnTrend {
+            let bytes = name.starts_with("native.live_bytes@");
+            serde_json::from_value(serde_json::json!({
+                "name": name, "unit": if bytes { "bytes" } else { "count" },
+                "kind": if bytes { "gauge" } else { "counter" }, "region": "heap",
+                "n": 8, "noise": 0.0, "rise": 100.0, "shape": "steady", "gate": "pass",
+                "gate_failed": [],
+            }))
+            .unwrap()
+        };
+        view.trends = vec![TrendReport {
+            schema_version: 1,
+            id: "T1".into(),
+            series: "S1".into(),
+            thresholds: dla_stats::GateThresholds::default(),
+            columns: sites
+                .iter()
+                .map(|s| col(format!("native.live_blocks@{s}")))
+                .chain(
+                    byte_sites
+                        .iter()
+                        .map(|s| col(format!("native.live_bytes@{s}"))),
+                )
+                .collect(),
+            targets: vec![],
+        }];
+        view.series_harness.insert("S1".into(), "H1".into());
+        drop(dir);
+        view
+    }
+
+    /// The add command an untied native site column prints must make the finding at that column's
+    /// own site. Without `--site` the finding takes the site of the largest passing column of the
+    /// evidence, which is another column's when several grow: the named column is then tied
+    /// only by the evidence of that one trend, every later trend of the harness (each alloc-test
+    /// writes one) lists it again, and the close-out never ends.
+    #[test]
+    fn an_untied_native_site_column_names_its_own_site_in_the_add_command() {
+        let v = native_scene(&["src/orders.rs:28", "src/task.rs:24"], &[], &[]);
+        let all = missing(&v, GateTarget::Final, None);
+        for site in ["src/orders.rs:28", "src/task.rs:24"] {
+            let id = format!("T1:native.live_blocks@{site}");
+            let item = all
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap_or_else(|| panic!("{all:?}"));
+            assert!(
+                item.fix.starts_with(&format!(
+                    "dla ledger add --origin growth-series --evidence E1 --site {site}"
+                )),
+                "{item:?}"
+            );
+        }
+    }
+    /// A finding added from a column after the trend ran (the trend file lists the candidates it
+    /// had then) is at the column's site and ties it, so the gate does not ask for another one in
+    /// the next round.
+    #[test]
+    fn a_finding_at_the_site_of_a_native_column_ties_it_although_the_trend_listed_none() {
+        let v = native_scene(
+            &["src/orders.rs:28", "src/task.rs:24"],
+            &[],
+            &["src/orders.rs:28"],
+        );
+        let all = missing(&v, GateTarget::Final, None);
+        let item = |site: &str| {
+            all.iter()
+                .find(|m| m.id == format!("T1:native.live_blocks@{site}"))
+                .unwrap_or_else(|| panic!("{all:?}"))
+        };
+        let tied = item("src/orders.rs:28");
+        assert!(
+            tied.description
+                .contains("tied only to findings that have no disposition"),
+            "{tied:?}"
+        );
+        // It names the finding's own disposition, not one more finding for the same column.
+        assert!(
+            tied.fix.starts_with("dla gate check --final") && tied.fix.contains("F1"),
+            "{tied:?}"
+        );
+        assert!(
+            item("src/task.rs:24")
+                .description
+                .contains("tied to no finding")
+        );
+    }
+    /// The blocks and the bytes of one line are two columns with two evidence records; one finding
+    /// at the line ties both, so the list names the line once. A second add would make a
+    /// duplicate at the same site.
+    #[test]
+    fn the_blocks_and_the_bytes_of_one_line_ask_for_one_finding() {
+        let v = native_scene(&["src/orders.rs:28"], &["src/orders.rs:28"], &[]);
+        let all = missing(&v, GateTarget::Final, None);
+        let adds: Vec<&Missing> = all
+            .iter()
+            .filter(|m| m.kind == "trend_column" && m.fix.contains(" --site src/orders.rs:28"))
+            .collect();
+        assert_eq!(adds.len(), 1, "{all:?}");
     }
 }

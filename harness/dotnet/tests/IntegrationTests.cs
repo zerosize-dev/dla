@@ -503,8 +503,13 @@ namespace DlaDotnet.Tests
         {
             string outFile = Temp("inrun-capture.jsonl");
             string capDir = Temp("captures-inrun");
+            // This test keeps the default capture schedule (first capture at 100 ms), and with a dump tool that is slow to
+            // start the dump freezes the run after only a few passes of 200 KB. INRUN_FILL puts 2 MB in the list before the
+            // first pass, so the list holds more than the 1 MB asked for below whenever the dump freezes, however slow the
+            // machine is. A first capture requested before the fill ends cannot matter: the dump freezes the process
+            // 0.2 s or more after the request, and the fill takes a few milliseconds.
             var r = Proc.Run("dotnet", new[] { apps.InRun, "6000" },
-                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"),
+                env: Proc.HookEnv("command", "inrun", outFile, ("DLA_ITER", "1"), ("INRUN_FILL", "2000"),
                     ("DLA_CAPTURE", "heap,histogram"), ("DLA_CAPTURE_DIR", capDir), ("DLA_DOTNET_TOOLS", apps.Tools)));
             Assert.True(r.Code == 0, r.Err);
             JsonElement rec = Assert.Single(Proc.Records(outFile));

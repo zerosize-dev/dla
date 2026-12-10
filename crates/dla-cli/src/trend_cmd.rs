@@ -1335,6 +1335,13 @@ fn suggestions(
             None if unbound < 3 => {
                 unbound += 1;
                 let mut cmd = format!("dla ledger add --origin growth-series --evidence {e}");
+                // The finding is at the column's own site, not at the largest passing column's
+                // (the default), so that every later trend of the harness ties the column to it.
+                if c.name.contains('@')
+                    && let Some(site) = dla_core::grown::column_site(c)
+                {
+                    cmd.push_str(&format!(" --site {site}"));
+                }
                 if let Some(r) = finding_region(c.region) {
                     cmd.push_str(&format!(" --region {r}"));
                 }
