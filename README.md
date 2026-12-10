@@ -1,3 +1,5 @@
+![DLA, Detect Leak Anywhere: a Claude Code plugin for evidence-gated memory leak diagnosis. A growth series shows a leak that keeps rising, confirmed, beside a warm-up that levels off on a plateau.](.github/social-card.png)
+
 # DLA: Detect Leak Anywhere
 
 DLA is a Claude Code plugin that diagnoses memory leaks in JVM, Go, Rust, Node.js/TypeScript,
