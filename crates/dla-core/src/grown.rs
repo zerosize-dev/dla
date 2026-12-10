@@ -1233,12 +1233,21 @@ pub fn grown_unmeasured(view: &RunView) -> Vec<Grown> {
                 harness: harness.clone(),
                 series: t.series.clone(),
                 column,
+                // The record of this very trend, else the finding's own passing growth record:
+                // a trend of an alloc-test's series has no record of its own, and the route
+                // would print a placeholder that cannot run.
                 growth: view
                     .ledger
                     .evidence_in_order()
                     .filter(|e| e.kind == want)
                     .find(|e| e.result.get("trend").and_then(|v| v.as_str()) == Some(t.id.as_str()))
-                    .map(|e| e.evidence_id.to_string()),
+                    .map(|e| e.evidence_id.to_string())
+                    .or_else(|| {
+                        let records: Vec<&EvidenceRecord> =
+                            view.ledger.evidence_in_order().collect();
+                        growth_evidence(&records, rf, std::slice::from_ref(&t.series))
+                            .map(|e| e.to_string())
+                    }),
                 workload: view
                     .ledger
                     .evidence_in_order()
@@ -3166,6 +3175,62 @@ mod tests {
         let mut view = view_with(l, serde_json::json!({"name": "probe:x", "finding": "F1"}));
         view.run_dir = Some(dir.path().to_path_buf());
         (dir, view)
+    }
+
+    #[test]
+    fn a_trend_without_a_growth_record_of_its_own_cites_the_growth_record_of_the_finding() {
+        // F2 sits at a.py:10 (no sibling), is closed unresolved and cites a passing growth
+        // record of the earlier series S2. A later trend of S1 (an alloc-test's series) shows
+        // the column at its site grown, and no growth record is made from that trend.
+        let (_d, mut l) = scene();
+        let g = add_ev(
+            &mut l,
+            EvidenceKind::UnitCountSeries,
+            serde_json::json!({"gate": "pass", "series": "S2", "passed": [
+                {"column": "py.blocks@a.py:10", "site": "a.py:10", "candidates": ["F2"]}]}),
+        );
+        l.transition(
+            &FindingId::new(2),
+            FindingState::Unresolved,
+            Some(crate::finding::UnresolvedReason::Inconclusive),
+            Some("x".into()),
+            vec![],
+            "t",
+        )
+        .unwrap();
+        let view = view_with(
+            l,
+            serde_json::json!({"name": "py.blocks@a.py:10", "site": "a.py:10"}),
+        );
+        let found = grown_unmeasured(&view)
+            .into_iter()
+            .find(|x| x.finding == FindingId::new(2))
+            .unwrap();
+        assert_eq!(found.growth.as_deref(), Some(g.to_string().as_str()));
+        let cmds = found.commands();
+        assert!(
+            cmds[0].ends_with(&format!("--evidence {g}")),
+            "the route names the finding's growth record: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c.contains("<growth evidence")),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn a_finding_with_no_growth_record_keeps_the_placeholder_in_its_route() {
+        let (_d, l) = scene();
+        let view = view_with(
+            l,
+            serde_json::json!({"name": "py.blocks@a.py:10", "site": "a.py:10"}),
+        );
+        let found = grown_unmeasured(&view)
+            .into_iter()
+            .find(|x| x.finding == FindingId::new(2))
+            .unwrap();
+        assert_eq!(found.growth, None);
+        assert!(found.commands()[0].contains("<growth evidence of dla trend>"));
     }
 
     fn junit_loop() -> serde_json::Value {
